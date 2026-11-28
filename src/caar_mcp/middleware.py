@@ -1,0 +1,314 @@
+"""MCP client and server middleware.
+
+Attestation rides the official ``_meta.caar`` field. This module does not
+fork the protocol. Server middleware is the provisional ``MCPServer`` hook
+``async (ctx, call_next)``. The client helper builds that same object and
+passes it to ``Client.call_tool(..., meta=)``, which is the SDK's public
+request-metadata argument. The SDK has no client middleware list.
+
+``mcp`` 2.3 exposes the live tool function on ``MCPServer._tool_manager``.
+That attribute is private. v0 is pinned to this SDK so the code digest is
+taken from the function the server will actually call.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from mcp.server import MCPServer
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS
+
+from caar_mcp.binding import tool_binding_digest
+from caar_mcp.canonical import json_digest
+from caar_mcp.capcert import TrustAnchor, verify_capcert
+from caar_mcp.errors import CaarError, Malformed, ReceiptInvalid, ScopeViolation, ToolPoisoned
+from caar_mcp.hop import DEFAULT_FUTURE_SKEW, VerifiedHop, sign_hop, verify_hop
+from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
+from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, NonceCache, NonceStore
+from caar_mcp.receipt import result_digest_from_client, sign_receipt, verify_receipt
+from caar_mcp.timeutil import utc_now
+
+META_VERSION = "caar.mcp/v0"
+NowFn = Callable[[], datetime]
+
+
+class AttestedTools:
+    """Tools whose live description, schema, and code are what CapCert pins."""
+
+    def __init__(self, server: MCPServer) -> None:
+        self.server = server
+        self.required_scopes: dict[str, frozenset[str]] = {}
+
+    def tool(
+        self,
+        *scopes: str,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        if not all(isinstance(scope, str) and scope for scope in scopes):
+            raise Malformed("tool scopes must be non-empty strings")
+
+        def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+            tool_name = name or fn.__name__
+            self.server.add_tool(fn, name=name, description=description)
+            self.required_scopes[tool_name] = frozenset(scopes)
+            return fn
+
+        return decorate
+
+    def live(self, name: str) -> Any:
+        tool = self.server._tool_manager.get_tool(name)
+        if tool is None:
+            raise ScopeViolation(f"tool {name!r} is not registered on this server")
+        return tool
+
+    def digest(self, name: str) -> str:
+        tool = self.live(name)
+        return tool_binding_digest(
+            name=tool.name,
+            description=tool.description,
+            input_schema=tool.parameters,
+            fn=tool.fn,
+        )
+
+
+def caar_server_middleware(
+    *,
+    anchor: TrustAnchor,
+    attested: AttestedTools,
+    server_private_key: Ed25519PrivateKey,
+    server_capcert: dict[str, Any],
+    nonce_cache: NonceStore | None = None,
+    now: NowFn | None = None,
+    max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+    revoked: set[str] | None = None,
+) -> Callable[..., Awaitable[Any]]:
+    """Return middleware that refuses ``tools/call`` unless the hop verifies.
+
+    On success it runs the tool and appends a signed receipt to the result's
+    ``_meta.caar``. On failure it raises ``MCPError`` and does not call the tool.
+    """
+    clock = now or utc_now
+    cache = nonce_cache or NonceCache()
+    server_body = verify_capcert(server_capcert, anchor, clock(), revoked=revoked)
+    if not same_public_key(server_body["subject_public_key"], public_key_b64u(server_private_key)):
+        raise ReceiptInvalid("server signing key is not the CapCert subject")
+
+    async def middleware(ctx: Any, call_next: Callable[[Any], Awaitable[Any]]) -> Any:
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+        try:
+            params = dict(ctx.params or {})
+            hop = _hop_from_meta(_caar_object(ctx))
+            arguments = params.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                raise Malformed("tools/call arguments must be an object")
+            if params.get("name") != hop.get("tool_name"):
+                raise ScopeViolation("tools/call name does not match the signed hop")
+            verified = verify_hop(
+                hop,
+                anchor=anchor,
+                now=clock(),
+                nonce_cache=cache,
+                arguments=arguments,
+                max_future_skew=max_future_skew,
+                freshness_window=freshness_window,
+                revoked=revoked,
+            )
+            server_now = verify_capcert(server_capcert, anchor, clock(), revoked=revoked)
+            _enforce_server_policy(attested, server_now, verified)
+            result = await call_next(ctx)
+            if not isinstance(result, dict):
+                raise Malformed("tools/call result was not a wire object")
+            receipt = sign_receipt(
+                private_key=server_private_key,
+                server_subject_public_key=server_now["subject_public_key"],
+                server_cert_id=server_now["cert_id"],
+                hop=verified,
+                result=result,
+                now=clock(),
+            )
+            meta = dict(result.get("_meta") or {})
+            meta["caar"] = {
+                "v": META_VERSION,
+                "receipt": receipt,
+                "server_capcert": server_capcert,
+            }
+            result["_meta"] = meta
+            return result
+        except CaarError as exc:
+            raise MCPError(
+                INVALID_PARAMS,
+                f"caar: {exc.code}: {exc}",
+                data={"caar_code": exc.code},
+            ) from exc
+
+    return middleware
+
+
+class CaarClientMiddleware:
+    """Attach a signed hop to ``tools/call`` and verify the server receipt."""
+
+    def __init__(
+        self,
+        *,
+        private_key: Ed25519PrivateKey,
+        capcert: dict[str, Any],
+        anchor: TrustAnchor,
+        server_capcert: dict[str, Any],
+        now: NowFn | None = None,
+        hop_ttl: timedelta = timedelta(seconds=60),
+        max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+        revoked: set[str] | None = None,
+    ) -> None:
+        self._private_key = private_key
+        self._capcert = capcert
+        self._anchor = anchor
+        self._server_capcert = server_capcert
+        self._now = now or utc_now
+        self._hop_ttl = hop_ttl
+        self._max_future_skew = max_future_skew
+        self._revoked = revoked
+        caller = verify_capcert(capcert, anchor, self._now(), revoked=revoked)
+        if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
+            raise ReceiptInvalid("client signing key is not the CapCert subject")
+        verify_capcert(server_capcert, anchor, self._now(), revoked=revoked)
+
+    def build_meta(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        scopes: list[str],
+        downstream: dict[str, Any] | None = None,
+        parent_hop: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        server = verify_capcert(self._server_capcert, self._anchor, self._now(), revoked=self._revoked)
+        pinned = server["tool_digests"].get(tool_name)
+        if not isinstance(pinned, str):
+            raise ToolPoisoned(f"server CapCert does not pin tool {tool_name!r}")
+        hop = sign_hop(
+            private_key=self._private_key,
+            capcert=self._capcert,
+            anchor=self._anchor,
+            tool_name=tool_name,
+            scopes=scopes,
+            arguments=arguments,
+            tool_digest=pinned,
+            now=self._now(),
+            ttl=self._hop_ttl,
+            downstream=downstream,
+            parent_hop=parent_hop,
+            max_future_skew=self._max_future_skew,
+        )
+        return {"caar": {"v": META_VERSION, "hop": hop}}
+
+    async def call_tool(
+        self,
+        client: Any,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        scopes: list[str],
+        downstream: dict[str, Any] | None = None,
+        parent_hop: dict[str, Any] | None = None,
+        extra_meta: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        meta = self.build_meta(
+            tool_name=name,
+            arguments=arguments,
+            scopes=scopes,
+            downstream=downstream,
+            parent_hop=parent_hop,
+        )
+        if extra_meta:
+            if "caar" in extra_meta:
+                raise Malformed("extra_meta must not contain caar")
+            meta = {**extra_meta, **meta}
+        result = await client.call_tool(name, arguments, meta=meta, **kwargs)
+        self.verify_result(result, meta["caar"]["hop"])
+        return result
+
+    def verify_result(self, result: Any, hop: dict[str, Any]) -> dict[str, Any]:
+        meta = result.meta or {}
+        if not isinstance(meta, dict):
+            raise ReceiptInvalid("tool result meta is not an object")
+        caar = meta.get("caar")
+        if not isinstance(caar, dict):
+            raise ReceiptInvalid("tool result is missing _meta.caar")
+        presented = caar.get("server_capcert")
+        if not isinstance(presented, dict):
+            raise ReceiptInvalid("tool result is missing the server CapCert")
+        if not same_digest(json_digest(presented), json_digest(self._server_capcert)):
+            raise ReceiptInvalid("server CapCert does not match the pinned cert")
+        server = verify_capcert(self._server_capcert, self._anchor, self._now(), revoked=self._revoked)
+        receipt = caar.get("receipt")
+        if not isinstance(receipt, dict):
+            raise ReceiptInvalid("tool result is missing a receipt")
+        body = verify_receipt(
+            receipt,
+            server_subject_public_key=server["subject_public_key"],
+            server_cert_id=server["cert_id"],
+            hop=hop,
+            result_digest=result_digest_from_client(result),
+            now=self._now(),
+            max_future_skew=self._max_future_skew,
+        )
+        status = "error" if result.is_error else "ok"
+        if body["status"] != status:
+            raise ReceiptInvalid("receipt status does not match the tool result")
+        return body
+
+
+def _caar_object(ctx: Any) -> dict[str, Any]:
+    meta = getattr(ctx, "meta", None)
+    if isinstance(meta, dict) and isinstance(meta.get("caar"), dict):
+        return meta["caar"]
+    params = getattr(ctx, "params", None) or {}
+    raw = params.get("_meta") if isinstance(params, dict) else None
+    if isinstance(raw, dict) and isinstance(raw.get("caar"), dict):
+        return raw["caar"]
+    raise Malformed("tools/call is missing _meta.caar")
+
+
+def _hop_from_meta(caar: dict[str, Any]) -> dict[str, Any]:
+    if caar.get("v") != META_VERSION:
+        raise Malformed("unsupported _meta.caar version")
+    hop = caar.get("hop")
+    if not isinstance(hop, dict):
+        raise Malformed("_meta.caar.hop must be an object")
+    return hop
+
+
+def _enforce_server_policy(
+    attested: AttestedTools,
+    server_cert: dict[str, Any],
+    hop: VerifiedHop,
+) -> None:
+    if hop.tool_name not in attested.required_scopes:
+        raise ScopeViolation(f"tool {hop.tool_name!r} is not an attested tool")
+    required = attested.required_scopes[hop.tool_name]
+    if not required <= set(hop.scopes):
+        raise ScopeViolation("hop is missing a scope this tool requires")
+    if hop.tool_name not in server_cert["allowed_tools"]:
+        raise ScopeViolation("server CapCert does not allow this tool")
+    if not set(hop.scopes) <= set(server_cert["allowed_scopes"]):
+        raise ScopeViolation("hop scopes are not allowed by the server CapCert")
+    tool = attested.live(hop.tool_name)
+    live = tool_binding_digest(
+        name=tool.name,
+        description=tool.description,
+        input_schema=tool.parameters,
+        fn=tool.fn,
+    )
+    pinned = server_cert["tool_digests"].get(hop.tool_name)
+    if not isinstance(pinned, str) or not same_digest(pinned, live):
+        raise ToolPoisoned("live tool does not match the server CapCert tool digest")
+    if not same_digest(hop.tool_digest, live):
+        raise ToolPoisoned("hop tool_digest does not match the live tool")

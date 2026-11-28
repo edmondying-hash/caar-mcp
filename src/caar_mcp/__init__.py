@@ -1,0 +1,53 @@
+"""CAAR-MCP: CapCert, signed hops, and receipts for MCP tool calls."""
+
+from caar_mcp.binding import tool_binding_digest, tool_binding_material
+from caar_mcp.canonical import canonicalize, json_digest
+from caar_mcp.capcert import (
+    DEFAULT_CAPCERT_LIFETIME,
+    TrustAnchor,
+    issue_capcert,
+    load_revocation_list,
+    verify_capcert,
+)
+from caar_mcp.hop import VerifiedHop, args_digest, sign_hop, verify_hop
+from caar_mcp.keys import (
+    generate_private_key,
+    load_issuer_private_key,
+    load_issuer_public_key,
+    public_key_b64u,
+    write_issuer_keypair,
+)
+from caar_mcp.middleware import AttestedTools, CaarClientMiddleware, caar_server_middleware
+from caar_mcp.nonce import MemoryNonceStore, NonceCache, SqliteNonceStore
+from caar_mcp.receipt import sign_receipt, verify_receipt
+
+__all__ = [
+    "AttestedTools",
+    "CaarClientMiddleware",
+    "DEFAULT_CAPCERT_LIFETIME",
+    "MemoryNonceStore",
+    "NonceCache",
+    "SqliteNonceStore",
+    "TrustAnchor",
+    "VerifiedHop",
+    "args_digest",
+    "caar_server_middleware",
+    "canonicalize",
+    "generate_private_key",
+    "issue_capcert",
+    "json_digest",
+    "load_issuer_private_key",
+    "load_issuer_public_key",
+    "load_revocation_list",
+    "public_key_b64u",
+    "sign_hop",
+    "sign_receipt",
+    "tool_binding_digest",
+    "tool_binding_material",
+    "verify_capcert",
+    "verify_hop",
+    "verify_receipt",
+    "write_issuer_keypair",
+]
+
+__version__ = "0.2.0"

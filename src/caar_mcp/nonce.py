@@ -1,0 +1,168 @@
+"""Nonce stores for hop replay protection.
+
+``NonceStore.check_and_record(nonce, issued_at)`` returns True when this call
+inserts the nonce and False when that nonce is already recorded. Rows older
+than the freshness window are pruned, so the store only has to remember
+nonces that can still be fresh.
+
+``MemoryNonceStore`` is process-local. ``SqliteNonceStore`` keeps the same
+contract in a SQLite file (WAL, PRIMARY KEY on nonce) so a new process that
+opens the file still rejects a replay. It is not a multi-server store: two
+hosts do not share the file unless you provide that yourself. Redis is out of
+scope.
+
+``NonceCache`` is the v0 name of the in-memory store. ``remember`` is kept so
+callers of that method still get ``ReplayError`` and ``NonceCacheFull``.
+Hop verification uses ``check_and_record``.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Protocol
+
+from caar_mcp.errors import NonceCacheFull, ReplayError
+from caar_mcp.timeutil import ensure_utc, format_time, utc_now
+
+DEFAULT_FRESHNESS_WINDOW = timedelta(seconds=300)
+
+
+class NonceStore(Protocol):
+    def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        """Insert ``nonce`` at ``issued_at``. False means it was already stored."""
+
+
+class MemoryNonceStore:
+    """In-memory ``NonceStore``. Lost on restart. Bounded; full means fail closed."""
+
+    def __init__(
+        self,
+        max_entries: int = 10_000,
+        *,
+        window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError("max_entries must be a positive integer")
+        if window <= timedelta(0):
+            raise ValueError("window must be positive")
+        self.max_entries = max_entries
+        self.window = window
+        self._now = now or utc_now
+        self._entries: dict[str, datetime] = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        issued_at = ensure_utc(issued_at, what="issued_at")
+        with self._lock:
+            self._purge_locked(self._reference(issued_at))
+            if nonce in self._entries:
+                return False
+            if len(self._entries) >= self.max_entries:
+                raise NonceCacheFull(
+                    f"process-local nonce cache is full ({self.max_entries} unexpired entries)"
+                )
+            self._entries[nonce] = issued_at
+            return True
+
+    def _reference(self, issued_at: datetime) -> datetime:
+        """Wall clock, unless ``issued_at`` is outside that window.
+
+        Tests and verifiers pass an injected ``now``. A nonce recorded at that
+        time must still be a replay on the next call, not pruned because the
+        wall clock has moved on.
+        """
+        wall = ensure_utc(self._now(), what="now")
+        if abs(wall - issued_at) > self.window:
+            return issued_at
+        return wall
+
+    def _purge_locked(self, now: datetime) -> None:
+        cutoff = now - self.window
+        expired = [item for item, stamp in self._entries.items() if stamp < cutoff]
+        for item in expired:
+            del self._entries[item]
+
+
+class NonceCache(MemoryNonceStore):
+    """v0 name for the in-memory store.
+
+    ``remember`` still raises ``ReplayError`` / ``NonceCacheFull`` and retains
+    entries until the hop ``expires_at`` you pass. Prefer ``check_and_record``
+    for the freshness-window contract.
+    """
+
+    def remember(self, nonce: str, expires_at: datetime, now: datetime) -> None:
+        expires_at = ensure_utc(expires_at, what="nonce expiry")
+        now = ensure_utc(now, what="now")
+        with self._lock:
+            expired = [item for item, until in self._entries.items() if until <= now]
+            for item in expired:
+                del self._entries[item]
+            if nonce in self._entries:
+                raise ReplayError("nonce was already used in this process")
+            if len(self._entries) >= self.max_entries:
+                raise NonceCacheFull(
+                    f"process-local nonce cache is full ({self.max_entries} unexpired entries)"
+                )
+            self._entries[nonce] = expires_at
+
+
+class SqliteNonceStore:
+    """File-backed ``NonceStore``. UNIQUE nonce; a second insert loses the race."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        if window <= timedelta(0):
+            raise ValueError("window must be positive")
+        self.path = str(path)
+        self.window = window
+        self._now = now or utc_now
+        with self._connect() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS nonces ("
+                "nonce TEXT PRIMARY KEY, issued_at TEXT NOT NULL)"
+            )
+            conn.commit()
+
+    def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        issued_at = ensure_utc(issued_at, what="issued_at")
+        wall = ensure_utc(self._now(), what="now")
+        reference = issued_at if abs(wall - issued_at) > self.window else wall
+        cutoff = format_time(reference - self.window)
+        stamp = format_time(issued_at)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM nonces WHERE issued_at < ?", (cutoff,))
+            try:
+                conn.execute(
+                    "INSERT INTO nonces (nonce, issued_at) VALUES (?, ?)",
+                    (nonce, stamp),
+                )
+            except sqlite3.IntegrityError:
+                conn.execute("ROLLBACK")
+                return False
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn

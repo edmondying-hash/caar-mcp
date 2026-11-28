@@ -1,0 +1,101 @@
+"""Typed failures for CapCert, hop, and receipt verification.
+
+``code`` is stable for tests and for the MCP error ``data.caar_code`` field.
+Messages stay short and never include key material.
+"""
+
+
+class CaarError(Exception):
+    code = "caar_error"
+
+    def __init__(self, message: str) -> None:
+        self.code = type(self).code
+        super().__init__(message)
+
+
+class Malformed(CaarError):
+    code = "malformed"
+
+
+class CanonicalizationError(CaarError):
+    code = "canonicalization"
+
+
+class CapCertSignatureInvalid(CaarError):
+    code = "capcert_signature_invalid"
+
+
+class CapCertExpired(CaarError):
+    code = "capcert_expired"
+
+
+class CapCertNotYetValid(CaarError):
+    code = "capcert_not_yet_valid"
+
+
+class CapCertRevoked(CaarError):
+    code = "revoked"
+
+
+class CapCertEpochMismatch(CaarError):
+    code = "capcert_epoch_mismatch"
+
+
+class CapCertKeyMismatch(CaarError):
+    code = "capcert_key_mismatch"
+
+
+class HopSignatureInvalid(CaarError):
+    code = "hop_signature_invalid"
+
+
+class HopExpired(CaarError):
+    code = "hop_expired"
+
+
+class HopNotYetValid(CaarError):
+    code = "hop_not_yet_valid"
+
+
+class HopStale(CaarError):
+    """Hop ``issued_at`` is older than the freshness window."""
+
+    code = "stale"
+
+
+class HopFuture(CaarError):
+    """Hop ``issued_at`` is further ahead than the allowed clock skew."""
+
+    code = "future"
+
+
+class IssuerKeyError(CaarError):
+    code = "issuer_key"
+
+
+class ReplayError(CaarError):
+    code = "replay"
+
+
+class NonceCacheFull(CaarError):
+    code = "nonce_cache_full"
+
+
+class ScopeViolation(CaarError):
+    code = "scope_violation"
+
+
+class DownstreamViolation(CaarError):
+    code = "downstream_violation"
+
+
+class ToolPoisoned(CaarError):
+    code = "tool_poisoned"
+
+
+class ArgsDigestMismatch(CaarError):
+    code = "args_digest_mismatch"
+
+
+class ReceiptInvalid(CaarError):
+    code = "receipt_invalid"
