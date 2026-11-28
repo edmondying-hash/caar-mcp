@@ -4,7 +4,7 @@ Prototype library (v0.4) for two slices of CAAR attestation: **MCP tool calls** 
 
 White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 
-This is a v0.4 research prototype, not audited.
+This is a v0.4 research prototype, not audited. Report a vulnerability privately; see [SECURITY.md](SECURITY.md).
 
 A caller proves it holds the private key named by an issuer-signed CapCert. The hop signature is checked against that key. The server runs a tool or function only when the live description, JSON schema, and code still match the digest the issuer signed. The server then returns a receipt signed by its own CapCert subject key.
 
@@ -172,3 +172,7 @@ A hop's signed `issued_at` must be no older than 300 seconds and no more than 30
 * **What a receipt means.** It means this process's server key signed "this hop, this tool digest, this argument digest, this result digest" after the checks above. It does not mean a human approved the call, that the host is uncompromised, or that another machine would agree.
 
 Details and the deliberate cuts from the v3 draft are in `DESIGN.md`.
+
+## Security
+
+Supported versions and private vulnerability reports are in [SECURITY.md](SECURITY.md). Do not file security reports as public GitHub issues.
