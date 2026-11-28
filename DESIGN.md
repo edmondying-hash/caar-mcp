@@ -90,9 +90,9 @@ Scope strings are not hierarchical. The draft's sample code, where a signature w
 * After a verified hop is accepted, a later policy failure (for example a poisoned tool) has already consumed the nonce. The client must sign a new hop. The tool still does not run.
 * Clock rollback can make a purged nonce acceptable again on a newly signed hop. The old envelope still fails if it is outside the freshness window. Hop `issued_at` may sit at most 30 seconds in the future. Receipts still use their own 60 second skew and 5 minute age.
 
-## Function calling (v0.3)
+## Function calling (v0.4)
 
-Function calling reuses the v0.2 documents. It does not add a CapCert, hop, or receipt version. `caar.functions/v0` is only the outer request and response. Provider JSON is not signed as a blob; the signed bytes are still RFC 8785 of the hop, the CapCert, the binding document, and the result document.
+Function calling reuses the v0.2 documents. It does not add a CapCert, hop, or receipt version. `caar.functions/v0` is the outer call. `caar.tool-manifest/v0` is the signed fingerprint a service publishes for a gateway. Provider JSON is not signed as a blob; the signed bytes are still RFC 8785 of the hop, the CapCert, the binding document, the manifest, and the result document.
 
 CapCert fields keep their names:
 
@@ -107,7 +107,9 @@ Tool list, checked by `verify_tool_list` before the bytes are eligible to be sho
 * OpenAI: `{type: "function", function: {name, description, parameters}}`
 * Anthropic: `{name, description, input_schema}`
 
-`parameters` and `input_schema` are the schema inside the binding digest. The digest is recomputed from those three fields plus the registered callable (source, bytecode, constants). A description edit, a hidden schema property, or any extra key is `tool_poisoned`. A name absent from the cert is `scope_violation`. The trust anchor verifies the CapCert before the pin is read. The check runs in the process that holds the callables. A client that only has the JSON and the cert cannot recompute the code half, and MCP `tools/list` is still unsigned.
+`parameters` and `input_schema` are the schema inside the binding digest. The digest is recomputed from those three fields plus the registered callable (source, bytecode, constants). A description edit, a hidden schema property, or any extra key is `tool_poisoned`. A name absent from the cert is `scope_violation`. The trust anchor verifies the CapCert before the pin is read. This check runs in the process that holds the callables. MCP `tools/list` is still unsigned.
+
+A gateway that does not hold the callables verifies `caar.tool-manifest/v0` instead. The service signs it with the CapCert subject key over RFC 8785 bytes. The body is `service_id`, `issued_at`, `not_after`, the embedded service CapCert, and one entry per tool: `name`, `description`, `input_schema`, `binding_digest`, and the three code hashes from the binding document. The gateway rebuilds the binding digest from the model-facing name, description, and schema plus those hashes, and requires the issuer pin. `unknown_tool`, `tool_poisoned`, `manifest_signature_invalid`, `manifest_expired`, `manifest_not_yet_valid`, `revoked`, and the existing CapCert codes are the refusals. `GET /manifest` on the function HTTP and ASGI apps returns the document `publish_manifest` last signed. At call time the service recomputes the live digest and refuses when it differs from that published entry.
 
 Model output is parsed, not trusted. OpenAI `function.arguments` is a JSON string. Anthropic `input` is an object. The hop's `args_digest` is SHA-256 of the JCS object, so the raw string is not what is signed.
 
@@ -117,12 +119,12 @@ Request:
 {v: caar.functions/v0, name, arguments, hop}
 ```
 
-`hop` is `caar.hop/v0`. `tool_name` is the function name. `tool_digest` is the server cert's pin, not a digest the caller recomputes from a swapped function. The signature is the caller CapCert subject key. Freshness, replay (`NonceStore`, including `SqliteNonceStore`), and scope checks are the hop checks. The verifier then requires the registered function's scopes and recomputes the live binding digest. Mismatch is `tool_poisoned` and the callable is not invoked. That is what catches a code swap after a clean listing.
+`hop` is `caar.hop/v0`. `tool_name` is the function name. `tool_digest` is the server cert's pin, not a digest the caller recomputes from a swapped function. The signature is the caller CapCert subject key. Freshness, replay (`NonceStore`, including `SqliteNonceStore`), and scope checks are the hop checks. The verifier then requires the registered function's scopes and recomputes the live binding digest. Mismatch with the CapCert pin, or with the published manifest when one exists, is `tool_poisoned` and the callable is not invoked. That is what catches a code swap after a clean listing or after publication.
 
 Response on success: `{v, ok: true, name, result, is_error, receipt, server_capcert}`. The receipt is `caar.receipt/v0`. `result_digest` covers `caar.result/v0` with the return value in `structured_content.result` and a text block. `verify_response` binds that digest to the result and binds `args_digest` to the arguments on the signed request. The receipt key is the pinned server subject, not a key carried on the receipt.
 
-`FunctionVerifier.handle_request` returns that object, or `{v, ok: false, caar_code, message}`, and does not raise `CaarError`. `POST /call` on `function_http_server` (stdlib) and `function_asgi_app` speak that JSON. The HTTP body is not the signed bytes. The server does not terminate TLS.
+`FunctionVerifier.handle_request` returns that object, or `{v, ok: false, caar_code, message}`, and does not raise `CaarError`. `POST /call` and `GET /manifest` on `function_http_server` (stdlib) and `function_asgi_app` speak JSON. The HTTP body is not the signed bytes. The server does not terminate TLS.
 
-Codes are the existing ones: `tool_poisoned`, `scope_violation`, `replay`, `stale`, `future`, `hop_signature_invalid`, `args_digest_mismatch`, `receipt_invalid`, `malformed`. There is no new `caar_code`.
+Hop and receipt codes are unchanged: `tool_poisoned`, `scope_violation`, `replay`, `stale`, `future`, `hop_signature_invalid`, `args_digest_mismatch`, `receipt_invalid`, `malformed`. The manifest adds `unknown_tool`, `manifest_signature_invalid`, `manifest_expired`, and `manifest_not_yet_valid`. Issuer, revocation, and certificate lifetime keep the CapCert codes.
 
-Limits that are specific to this path: the listing check is not a detached signature a stranger can verify; the dispatcher does not run a full JSON Schema validator on arguments; OpenAI `strict` and Anthropic `cache_control` are rejected rather than signed; return values must be RFC 8785 values. Key custody, the local nonce file, and the lack of a measured runtime are the v0.2 limits above.
+Limits that are specific to this path: the local listing check still needs the callables; the manifest's code commitment is a hash, not the source; a description that was already poisoned when the issuer signed the digest is not something the gateway can detect; the dispatcher does not run a full JSON Schema validator on arguments; OpenAI `strict` and Anthropic `cache_control` are rejected rather than signed; return values must be RFC 8785 values. Key custody, the local nonce file, and the lack of a measured runtime are the v0.2 limits above.

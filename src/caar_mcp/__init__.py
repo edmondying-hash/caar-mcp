@@ -27,7 +27,10 @@ from caar_mcp.functions import (
     attested_function,
     issue_function_capcert,
     parse_model_call,
+    sign_tool_manifest,
+    verify_published_tool_list,
     verify_tool_list,
+    verify_tool_manifest,
 )
 
 __all__ = [
@@ -57,13 +60,16 @@ __all__ = [
     "public_key_b64u",
     "sign_hop",
     "sign_receipt",
+    "sign_tool_manifest",
     "tool_binding_digest",
     "tool_binding_material",
     "verify_capcert",
     "verify_hop",
+    "verify_published_tool_list",
     "verify_receipt",
     "verify_tool_list",
+    "verify_tool_manifest",
     "write_issuer_keypair",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

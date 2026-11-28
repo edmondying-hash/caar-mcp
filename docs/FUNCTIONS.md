@@ -1,19 +1,22 @@
-# Function calling (v0.3)
+# Function calling (v0.4)
 
-Plain LLM function calling, with no MCP session. A process registers Python functions, an issuer pins each function's binding digest in a CapCert, and two checks use that pin:
+Plain LLM function calling, with no MCP session. A process registers Python functions, an issuer pins each function's binding digest in a CapCert, and three checks use that pin:
 
-1. **Before model exposure.** `verify_tool_list` refuses a tool definition whose name, description, or JSON Schema does not match the digest. That is the listing gap in the white paper (section 9.2): v0.2 MCP only recomputes the digest when the tool is called, so a model can still read a poisoned `tools/list`.
-2. **At call time.** The caller signs a hop over the model's parsed arguments. `FunctionVerifier` checks the hop, then the live function, and only then calls it. The response carries a receipt over the argument digest and the result digest.
+1. **Before model exposure, on the host that has the code.** `verify_tool_list` refuses a tool definition whose name, description, or JSON Schema does not match the digest. That is the listing gap in the white paper (section 9.2): v0.2 MCP only recomputes the digest when the tool is called, so a model can still read a poisoned `tools/list`.
+2. **Before model exposure, at a gateway that does not host the code.** Each tool service publishes a signed manifest. `verify_published_tool_list` checks the model-facing list against that manifest.
+3. **At call time.** The caller signs a hop over the model's parsed arguments. `FunctionVerifier` checks the hop, then the live function against the CapCert pin and, when a manifest was published, against that manifest. Only then does it call the function. The response carries a receipt over the argument digest and the result digest.
 
-No code in this package calls OpenAI, Anthropic, or any other model API. Those names are the JSON shapes below. `examples/function_calling.py` and the tests use fixtures.
+No code in this package calls OpenAI, Anthropic, or any other model API. Those names are the JSON shapes below. `examples/function_calling.py`, `examples/gateway_manifests.py`, and the tests use fixtures.
 
 MCP `tools/list` is unchanged. This check applies to functions registered with `FunctionRegistry`.
 
 ## Who can run the listing check
 
-The binding digest is `tool_binding_digest` from `caar_mcp.binding` (`caar.tool-binding/v0`). It covers the function name, description, JSON Schema, source text, bytecode, and constants. `verify_tool_list` recomputes it from the definition's name, description, and schema plus the registered callable's code.
+The binding digest is `tool_binding_digest` from `caar_mcp.binding` (`caar.tool-binding/v0`). It covers the function name, description, JSON Schema, source text, bytecode, and constants.
 
-The process that is about to send the list to a model has to hold those callables. A gateway that only stores a CapCert and a JSON tool list cannot recompute the code half of the digest, and this prototype will not treat that list as verified. Remote execution is a separate step: the model host signs a hop and posts it to a process that does hold the function.
+`verify_tool_list` recomputes it from the definition's name, description, and schema plus the registered callable. That path is for the process that holds the functions.
+
+A gateway that does not host the functions uses a signed tool manifest instead. The service puts the code commitment (the three hashes inside the binding document) in the manifest and signs it. The gateway rebuilds `caar.tool-binding/v0` from the model-facing name, description, and schema plus that commitment, and compares the result to the CapCert pin. It never sees the callable. `examples/gateway_manifests.py` is two services and one gateway.
 
 ## CapCert
 
@@ -166,23 +169,79 @@ Success response:
 
 `dispatch` raises instead. Use `dispatch` in process. Use `handle_request` at a boundary.
 
+## Tool manifest
+
+`caar.tool-manifest/v0` is signed by the service CapCert subject key. The signature is Ed25519 over the RFC 8785 bytes of the document with `signature` removed, the same rule as a CapCert and a receipt. `FunctionVerifier.publish_manifest` builds it from the live registry. `GET /manifest` returns that document.
+
+```json
+{
+  "v": "caar.tool-manifest/v0",
+  "service_id": "ledger-service",
+  "issued_at": "2026-11-28T12:00:00Z",
+  "not_after": "2026-11-28T13:00:00Z",
+  "capcert": {},
+  "tools": [
+    {
+      "name": "ledger_balance",
+      "description": "Posted balance for a demo account.",
+      "input_schema": {"type": "object"},
+      "binding_digest": "<sha256 hex>",
+      "code_sha256": "<sha256 hex>",
+      "bytecode_sha256": "<sha256 hex>",
+      "consts_sha256": "<sha256 hex>"
+    }
+  ],
+  "signature": "<base64url>"
+}
+```
+
+`service_id` is the CapCert `subject_id`. `capcert` is the service certificate, embedded so the gateway can verify the issuer chain without another fetch. `not_after` cannot pass the certificate's `not_after`. Default life is one hour, shortened to the certificate end when that is sooner. `issued_at` more than 30 seconds ahead of the verifier is `manifest_not_yet_valid`. `now >= not_after` is `manifest_expired`.
+
+Each tool entry is sorted by name. `binding_digest` is `tool_binding_digest`. The three `*_sha256` fields are the code commitment inside that digest. Verification recomputes
+
+```text
+sha256(JCS({
+  v: caar.tool-binding/v0,
+  name, description, input_schema,
+  code_sha256, bytecode_sha256, consts_sha256
+}))
+```
+
+and requires it to equal both `binding_digest` and `capcert.tool_digests[name]`. A service that rewrites the description and resigns with its own key still fails that check, because the issuer pin was computed from the original description.
+
+`verify_published_tool_list(defs, manifests, anchor=...)` takes one or more manifests and a model-facing list in either provider shape. For each definition:
+
+* the name must appear in exactly one manifest (`unknown_tool` otherwise; the same name from two manifests is `malformed`)
+* the description string and the schema (JCS equality) must match the manifest entry (`tool_poisoned`)
+* the digest recomputed from those list fields and the manifest's code commitment must match the entry
+
+The CapCert is verified first: issuer key, epoch, revocation (`revoked`), and the certificate window (`capcert_expired`, `capcert_not_yet_valid`, `capcert_signature_invalid`, `capcert_key_mismatch`). The manifest signature is then checked under that certificate's subject key (`manifest_signature_invalid`). A bad issuer fails on the certificate, before the manifest signature is treated as the caller's key.
+
+At call time, after `publish_manifest`, `FunctionVerifier` recomputes the live binding digest and refuses the call when it differs from the published entry (`tool_poisoned`). Publishing again after a code swap fails, because the new digest no longer matches the CapCert pin, so `GET /manifest` keeps the earlier document. A hop that was signed against the old pin cannot run the swapped function.
+
 ## Remote boundary
 
-`function_http_server` serves `POST /call` with the stdlib HTTP server. `function_asgi_app` is the same contract as an ASGI callable. The body is a JSON encoding of the request above. Signatures are over the JCS documents inside it, not over the HTTP bytes, so whitespace in the HTTP body does not matter. Bodies larger than 1 MiB are refused.
+`function_http_server` serves `POST /call` and `GET /manifest` with the stdlib HTTP server. `function_asgi_app` is the same pair of routes as an ASGI callable. The call body is a JSON encoding of the request above. `GET /manifest` is the signed manifest, or 404 with `caar_code: malformed` when nothing has been published. Signatures are over the JCS documents inside the JSON, not over the HTTP bytes, so whitespace in the body does not matter. Call bodies larger than 1 MiB are refused.
 
 This HTTP server does not terminate TLS and does not authenticate the connection. Put it on a network you already trust, or behind TLS. The hop is what tells the function runtime which caller key was used.
 
 ## Codes
 
-No new codes. The function path uses the codes in `caar_mcp.errors`.
-
 | `caar_code` | When |
 | --- | --- |
-| `tool_poisoned` | Listing digest mismatch, extra listing field, or live function digest mismatch |
+| `tool_poisoned` | Listing or manifest description, schema, or binding digest does not match the pin; live function differs from the published manifest or the CapCert |
+| `unknown_tool` | Model-facing name is not in any signed manifest |
+| `manifest_signature_invalid` | Manifest signature was not made by the service CapCert subject key |
+| `manifest_expired` | Manifest `not_after` has passed |
+| `manifest_not_yet_valid` | Manifest `issued_at` is more than 30 seconds ahead |
+| `revoked` | Embedded service CapCert id is in the revocation set |
+| `capcert_signature_invalid` | Embedded CapCert was not signed by the trust anchor (wrong issuer) |
+| `capcert_expired` / `capcert_not_yet_valid` | Embedded CapCert is outside its own window |
+| `capcert_key_mismatch` | `service_id` is not the CapCert subject, or a signing key is not that subject |
 | `scope_violation` | Function not on the cert, not registered, or hop missing a required scope |
 | `replay` | Nonce already recorded |
-| `stale` | `issued_at` older than 300 seconds |
-| `future` | `issued_at` more than 30 seconds ahead |
+| `stale` | Hop `issued_at` older than 300 seconds |
+| `future` | Hop `issued_at` more than 30 seconds ahead |
 | `hop_signature_invalid` | Hop signature was not made by the caller CapCert subject key |
 | `args_digest_mismatch` | Request arguments do not match the signed digest |
 | `receipt_invalid` | Receipt signature, hop binding, argument digest, or result digest failed |
@@ -190,11 +249,12 @@ No new codes. The function path uses the codes in `caar_mcp.errors`.
 
 ## Limits
 
-* The listing check needs the registered callables. It is not a signature over `tools/list` that a stranger can check from the JSON alone.
-* MCP listings are still unsigned.
+* `verify_tool_list` still needs the registered callables. The manifest is what a gateway can check without them. The code commitment in the manifest is a hash of source, bytecode, and constants, not the source text.
+* A service that holds its subject key can sign a new manifest, and publication still has to match the issuer pin. A stolen service key plus a stolen issuer key is a full compromise. The gateway does not detect a description that was already poisoned when the issuer signed the digest.
+* MCP listings are still unsigned. The manifest is not an MCP `tools/list` signature.
 * The digest does not prove what the function does at runtime, and it does not see a change the interpreter does not reflect in source, `co_code`, or `co_consts`.
 * Argument JSON Schema is part of the digest. The dispatcher does not run a full JSON Schema validator before the call. It passes the signed object as keyword arguments.
 * Return values have to be RFC 8785 values (or strings).
 * OpenAI `strict` and Anthropic `cache_control` are not signed fields. They are rejected so they are not silently shown to the model.
-* Keys, the nonce file, revocation, and epoch have the same limits as the rest of v0.3. See `DESIGN.md`.
+* Keys, the nonce file, revocation, and epoch have the same limits as v0.2. See `DESIGN.md`. The manifest lifetime is its own `not_after`, not the 300 second hop freshness window.
 * Not audited. `generate_private_key()` in the example is not an issuer you should keep.

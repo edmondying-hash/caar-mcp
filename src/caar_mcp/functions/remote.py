@@ -24,6 +24,7 @@ from caar_mcp.functions.dispatch import FUNCTIONS_VERSION, FunctionVerifier
 
 MAX_HTTP_BODY = 1_048_576
 CALL_PATH = "/call"
+MANIFEST_PATH = "/manifest"
 
 
 def boundary_error(code: str, message: str) -> dict[str, Any]:
@@ -41,7 +42,7 @@ def function_http_server(
     host: str = "127.0.0.1",
     port: int = 0,
 ) -> Iterator[str]:
-    """Serve ``POST /call`` on localhost. Yields the request URL."""
+    """Serve ``POST /call`` and ``GET /manifest`` on localhost. Yields the call URL."""
     if not isinstance(verifier, FunctionVerifier):
         raise Malformed("verifier must be a FunctionVerifier")
     httpd = _make_server(verifier, host, port)
@@ -69,6 +70,9 @@ def function_asgi_app(verifier: FunctionVerifier) -> Any:
 
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
+            return
+        if scope.get("method") == "GET" and scope.get("path") == MANIFEST_PATH:
+            await _asgi_send(send, *_manifest_response(verifier))
             return
         if scope.get("method") != "POST" or scope.get("path") != CALL_PATH:
             await _asgi_send(send, 404, boundary_error("malformed", "function boundary path is /call"))
@@ -120,6 +124,40 @@ def post_function_call(
     return status, body
 
 
+def service_manifest_url(call_url: str) -> str:
+    """``GET /manifest`` URL for a ``function_http_server`` call URL."""
+    suffix = CALL_PATH
+    if not isinstance(call_url, str) or not call_url.endswith(suffix):
+        raise Malformed("function call URL must end with /call")
+    return call_url[: -len(suffix)] + MANIFEST_PATH
+
+
+def get_manifest(url: str, *, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+    """GET a published tool manifest. Returns ``(http_status, body)``."""
+    http_request = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(http_request, timeout=timeout) as response:
+            status = response.status
+            payload = response.read()
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        payload = exc.read()
+    try:
+        body = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Malformed("function boundary did not return JSON") from exc
+    if not isinstance(body, dict):
+        raise Malformed("function boundary did not return an object")
+    return status, body
+
+
+def _manifest_response(verifier: FunctionVerifier) -> tuple[int, dict[str, Any]]:
+    manifest = verifier.published_manifest()
+    if manifest is None:
+        return 404, boundary_error("malformed", "no tool manifest has been published")
+    return 200, manifest
+
+
 def _outcome(verifier: FunctionVerifier, raw: bytes) -> tuple[dict[str, Any], int]:
     if len(raw) > MAX_HTTP_BODY:
         return boundary_error("malformed", "request body is too large"), 400
@@ -137,6 +175,13 @@ def _outcome(verifier: FunctionVerifier, raw: bytes) -> tuple[dict[str, Any], in
 def _make_server(verifier: FunctionVerifier, host: str, port: int) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] != MANIFEST_PATH:
+                _send(self, 404, boundary_error("malformed", "function boundary path is /manifest"))
+                return
+            status, body = _manifest_response(verifier)
+            _send(self, status, body)
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path.split("?", 1)[0] != CALL_PATH:

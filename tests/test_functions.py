@@ -166,10 +166,10 @@ class World:
         )
 
 
-def test_package_version_is_0_3_0() -> None:
+def test_package_version_is_0_4_0() -> None:
     import caar_mcp
 
-    assert caar_mcp.__version__ == "0.3.0"
+    assert caar_mcp.__version__ == "0.4.0"
 
 
 def test_registry_digest_matches_tool_binding_digest() -> None:

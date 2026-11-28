@@ -1,20 +1,20 @@
 # caar-mcp
 
-Prototype library (v0.3) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **signed hop envelopes**, and **receipts**.
+Prototype library (v0.4) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **signed hop envelopes**, and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function.
 
 White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 
-This is a v0.3 research prototype, not audited.
+This is a v0.4 research prototype, not audited.
 
 A caller proves it holds the private key named by an issuer-signed CapCert. The hop signature is checked against that key. The server runs a tool or function only when the live description, JSON schema, and code still match the digest the issuer signed. The server then returns a receipt signed by its own CapCert subject key.
 
-On MCP, attestation sits in the official `_meta.caar` field. The package uses the `mcp` Python SDK as a dependency and does not fork the protocol. Function calling does not use MCP. The host checks the tool list against that same digest before the list can be sent to a model, which is the listing gap v0.2 leaves open for `tools/list`.
+On MCP, attestation sits in the official `_meta.caar` field. The package uses the `mcp` Python SDK as a dependency and does not fork the protocol. Function calling does not use MCP. The host that has the code checks the tool list against the binding digest before the list can be sent to a model. A gateway that does not have the code checks the same list against a manifest the tool service signed. That is the listing gap v0.2 leaves open for `tools/list`.
 
 ## What this is not
 
 This is not the full CAAR runtime. There is no shell sandbox, no SQL hash chain, no federation, and no AI self-healing. A passing test here does not mean a shell command or a database write is safe.
 
-It does not call OpenAI, Anthropic, or any other model API. Tests and `examples/function_calling.py` use fixture tool calls in those providers' JSON shapes.
+It does not call OpenAI, Anthropic, or any other model API. Tests and the examples use fixture tool calls in those providers' JSON shapes.
 
 It is also not a production authority service. See the checklist below.
 
@@ -27,9 +27,10 @@ pip install -e ".[dev]"
 pytest
 PYTHONPATH=src python examples/roundtrip.py
 PYTHONPATH=src python examples/function_calling.py
+PYTHONPATH=src python examples/gateway_manifests.py
 ```
 
-`pytest` runs the attack tests: description, schema, and code tampering, replay, scope and downstream violations, expired CapCerts, and a hop signed by a key that is not the CapCert subject. `examples/roundtrip.py` connects an in-process MCP client and server, calls one demo tool, and prints the receipt. It does not open a port. `examples/function_calling.py` checks an OpenAI-style and an Anthropic-style tool list, posts one signed call to a localhost function boundary, and prints two refused attacks. It does not call a model.
+`pytest` runs the attack tests: description, schema, and code tampering, replay, scope and downstream violations, expired CapCerts, a hop signed by a key that is not the CapCert subject, and manifest checks (unknown tool, bad signature, expired, revoked, wrong issuer). `examples/roundtrip.py` connects an in-process MCP client and server, calls one demo tool, and prints the receipt. It does not open a port. `examples/function_calling.py` checks an OpenAI-style and an Anthropic-style tool list, posts one signed call to a localhost function boundary, and prints two refused attacks. `examples/gateway_manifests.py` checks one tool list against manifests from two services and refuses a poisoned description. Neither function-calling example calls a model.
 
 ## Issuer key
 
@@ -141,7 +142,14 @@ receipt = caller.verify_response(response, request=request)
 
 `verifier.handle_request(request)` is the same check as a dict in, dict out, for a process boundary. `function_http_server` and `function_asgi_app` in `caar_mcp.functions` are that function behind stdlib HTTP and ASGI. They do not terminate TLS.
 
-The listing check needs the registered function objects, because the digest includes the code. A process that only holds JSON and a CapCert cannot recompute it. MCP `tools/list` is still not signed.
+The local listing check needs the registered function objects, because the digest includes the code. A gateway uses `verify_published_tool_list` and the service's signed manifest (`GET /manifest` on the same HTTP and ASGI apps). The manifest carries the code commitment so the gateway can recompute the binding digest without the callable. See [docs/FUNCTIONS.md](docs/FUNCTIONS.md). MCP `tools/list` is still not signed.
+
+```python
+from caar_mcp import verify_published_tool_list
+
+manifest = verifier.publish_manifest()
+verify_published_tool_list(openai_or_anthropic_defs, [manifest], anchor=anchor)
+```
 
 A hop's signed `issued_at` must be no older than 300 seconds and no more than 30 seconds ahead. CapCerts carry signed `not_before` and `not_after` (default life 24 hours). `expires_at` is the same instant, still accepted. `revoked.json` is either `{"revoked": ["cert-id"]}` or a JSON list of ids.
 
@@ -155,7 +163,7 @@ A hop's signed `issued_at` must be no older than 300 seconds and no more than 30
 
 * **Epoch.** A CapCert is accepted only when its `epoch` equals the epoch configured on the `TrustAnchor`. That integer is local configuration, not a distributed clock. Rolling it is how you invalidate old certs, and every verifier has to move together.
 
-* **Tool binding.** One SHA-256 covers the JCS encoding of name, description, JSON schema, source text (`inspect.getsource`), bytecode (`co_code`), and a fingerprint of `co_consts`. Changing any of those changes the digest. This is not a measured boot. MCP `tools/list` is not signed; a listing can still display a lie, and the MCP call is refused when the live tool does not match the server CapCert. For plain function calling, `verify_tool_list` refuses a poisoned description or schema before that list is shown to a model. The call path still recomputes the live digest, so a code swap after a clean listing is refused before the function runs.
+* **Tool binding.** One SHA-256 covers the JCS encoding of name, description, JSON schema, source text (`inspect.getsource`), bytecode (`co_code`), and a fingerprint of `co_consts`. Changing any of those changes the digest. This is not a measured boot. MCP `tools/list` is not signed; a listing can still display a lie, and the MCP call is refused when the live tool does not match the server CapCert. For plain function calling, `verify_tool_list` refuses a poisoned description or schema before that list is shown to a model when the host has the code. A gateway checks the list against a signed manifest instead. The call path still recomputes the live digest, including against the published manifest, so a code swap after publication is refused before the function runs.
 
 * **Scopes.** Membership is exact string equality. `ledger` does not imply `ledger.read`. A downstream hop may only narrow the parent grant.
 

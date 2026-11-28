@@ -29,6 +29,12 @@ from caar_mcp.errors import (
     ScopeViolation,
     ToolPoisoned,
 )
+from caar_mcp.functions.manifest import (
+    DEFAULT_MANIFEST_TTL,
+    published_binding_digest,
+    sign_tool_manifest,
+    verify_tool_manifest,
+)
 from caar_mcp.functions.registry import FunctionRegistry
 from caar_mcp.hop import (
     DEFAULT_FUTURE_SKEW,
@@ -255,6 +261,7 @@ class FunctionVerifier:
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
         self._revoked = revoked
+        self._published_manifest: dict[str, Any] | None = None
         server = verify_capcert(server_capcert, anchor, self._now(), revoked=revoked)
         if not same_public_key(server["subject_public_key"], public_key_b64u(server_private_key)):
             raise CapCertKeyMismatch("server signing key is not the CapCert subject")
@@ -282,7 +289,7 @@ class FunctionVerifier:
             raise ScopeViolation("function name does not match the signed hop")
         server = verify_capcert(self.server_capcert, self.anchor, now, revoked=self._revoked)
         # Call the same object the live digest just covered.
-        fn = self._enforce(server, verified)
+        fn = self._enforce(server, verified, now)
         value = fn(**arguments)
         wire = function_result_wire(value, is_error=False)
         receipt = sign_receipt(
@@ -322,7 +329,37 @@ class FunctionVerifier:
                 "message": str(exc),
             }
 
-    def _enforce(self, server: dict[str, Any], hop: VerifiedHop) -> Callable[..., Any]:
+    def publish_manifest(
+        self,
+        *,
+        service_id: str | None = None,
+        ttl: timedelta = DEFAULT_MANIFEST_TTL,
+    ) -> dict[str, Any]:
+        """Sign the live functions and keep that document for ``GET /manifest`` and call checks.
+
+        Publication refuses a live digest that already differs from the CapCert
+        pin. A later code swap does not rewrite this document.
+        """
+        now = self._now()
+        server = verify_capcert(self.server_capcert, self.anchor, now, revoked=self._revoked)
+        manifest = sign_tool_manifest(
+            private_key=self._server_private_key,
+            capcert=self.server_capcert,
+            anchor=self.anchor,
+            registry=self.registry,
+            service_id=service_id or server["subject_id"],
+            now=now,
+            ttl=ttl,
+            revoked=self._revoked,
+        )
+        self._published_manifest = manifest
+        return manifest
+
+    def published_manifest(self) -> dict[str, Any] | None:
+        """The manifest last published by this process, or ``None``."""
+        return self._published_manifest
+
+    def _enforce(self, server: dict[str, Any], hop: VerifiedHop, now: datetime) -> Callable[..., Any]:
         spec = self.registry.get(hop.tool_name)
         if not set(spec.scopes) <= set(hop.scopes):
             raise ScopeViolation("hop is missing a scope this function requires")
@@ -337,6 +374,18 @@ class FunctionVerifier:
             input_schema=spec.parameters,
             fn=fn,
         )
+        if self._published_manifest is not None:
+            # Re-verify so a mutated in-memory document cannot change the pin.
+            manifest = verify_tool_manifest(
+                self._published_manifest,
+                anchor=self.anchor,
+                now=now,
+                revoked=self._revoked,
+                max_future_skew=self._max_future_skew,
+            )
+            published = published_binding_digest(manifest, hop.tool_name)
+            if not same_digest(published, live):
+                raise ToolPoisoned("live function does not match the published manifest binding digest")
         pinned = server["tool_digests"].get(hop.tool_name)
         if not isinstance(pinned, str) or not same_digest(pinned, live):
             raise ToolPoisoned("live function does not match the server CapCert binding digest")

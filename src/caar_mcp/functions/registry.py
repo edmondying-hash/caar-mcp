@@ -8,8 +8,9 @@ the list when the name, description, or schema does not match the CapCert.
 
 The digest is ``tool_binding_digest`` (``caar.tool-binding/v0``). The
 definition contributes name, description, and JSON Schema. The registered
-callable contributes source, bytecode, and constants. A process that does not
-hold those callables cannot recompute the pin.
+callable contributes source, bytecode, and constants. A gateway that does not
+hold the callables verifies a signed tool manifest instead. That manifest
+carries the code commitment so the gateway can recompute this same digest.
 """
 
 from __future__ import annotations

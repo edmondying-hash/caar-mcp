@@ -16,6 +16,12 @@ from caar_mcp.functions.dispatch import (
     function_result_wire,
     parse_model_call,
 )
+from caar_mcp.functions.manifest import (
+    MANIFEST_VERSION,
+    sign_tool_manifest,
+    verify_published_tool_list,
+    verify_tool_manifest,
+)
 from caar_mcp.functions.registry import (
     ANTHROPIC_FORMAT,
     OPENAI_FORMAT,
@@ -25,7 +31,13 @@ from caar_mcp.functions.registry import (
     issue_function_capcert,
     verify_tool_list,
 )
-from caar_mcp.functions.remote import function_asgi_app, function_http_server, post_function_call
+from caar_mcp.functions.remote import (
+    function_asgi_app,
+    function_http_server,
+    get_manifest,
+    post_function_call,
+    service_manifest_url,
+)
 
 __all__ = [
     "ANTHROPIC_FORMAT",
@@ -33,14 +45,20 @@ __all__ = [
     "FunctionCaller",
     "FunctionRegistry",
     "FunctionVerifier",
+    "MANIFEST_VERSION",
     "OPENAI_FORMAT",
     "RegisteredFunction",
     "attested_function",
     "function_asgi_app",
     "function_http_server",
     "function_result_wire",
+    "get_manifest",
     "issue_function_capcert",
     "parse_model_call",
     "post_function_call",
+    "service_manifest_url",
+    "sign_tool_manifest",
+    "verify_published_tool_list",
     "verify_tool_list",
+    "verify_tool_manifest",
 ]
