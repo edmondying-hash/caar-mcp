@@ -465,7 +465,7 @@ Wiring it into a server takes a few lines: register tools through `AttestedTools
 
 ### 7.2 Method
 
-All results were produced on one Linux machine with Python 3.13.5 and the pinned dependencies, against prototype commit `2330947fc8cb06a9c8bd685f99f8552cfedfb9a3`. They are **functional security checks**: each attack is attempted and the outcome is recorded. Tampering is simulated by changing the live tool object inside the server process after the certificate was issued, which is what a rug pull looks like to the middleware. We did not measure performance, and we make no latency or throughput claims. The tests were written alongside the code by the same team, so this is not an independent evaluation.
+All results were produced on one Linux machine with Python 3.13.5 and the pinned dependencies, against commit `fce11fd9bb94367b2b690d5fca3dd76d3946022d` (the v0.2.0 release in this repository). They are **functional security checks**: each attack is attempted and the outcome is recorded. Tampering is simulated by changing the live tool object inside the server process after the certificate was issued, which is what a rug pull looks like to the middleware. We did not measure performance, and we make no latency or throughput claims. The tests were written alongside the code by the same team, so this is not an independent evaluation.
 
 ### 7.3 Results
 
@@ -639,6 +639,6 @@ Only sources the author opened and checked are listed.
 
 ## Availability
 
-The `caar-mcp` source, tests and example are licensed under the Apache-2.0 licence. Prototype commit: `2330947fc8cb06a9c8bd685f99f8552cfedfb9a3`. Repository link: https://github.com/edmondying-hash/caar-mcp.
+The `caar-mcp` source, tests and example are licensed under the Apache-2.0 licence. v0.2.0 is at commit `fce11fd9bb94367b2b690d5fca3dd76d3946022d`. Repository link: https://github.com/edmondying-hash/caar-mcp.
 
 *© 2026 Edmond Ying.*
