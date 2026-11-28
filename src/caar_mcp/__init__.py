@@ -1,4 +1,4 @@
-"""CAAR-MCP: CapCert, signed hops, and receipts for MCP tool calls."""
+"""CAAR-MCP: CapCert, signed hops, and receipts for MCP and function calls."""
 
 from caar_mcp.binding import tool_binding_digest, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest
@@ -20,25 +20,40 @@ from caar_mcp.keys import (
 from caar_mcp.middleware import AttestedTools, CaarClientMiddleware, caar_server_middleware
 from caar_mcp.nonce import MemoryNonceStore, NonceCache, SqliteNonceStore
 from caar_mcp.receipt import sign_receipt, verify_receipt
+from caar_mcp.functions import (
+    FunctionCaller,
+    FunctionRegistry,
+    FunctionVerifier,
+    attested_function,
+    issue_function_capcert,
+    parse_model_call,
+    verify_tool_list,
+)
 
 __all__ = [
     "AttestedTools",
     "CaarClientMiddleware",
     "DEFAULT_CAPCERT_LIFETIME",
+    "FunctionCaller",
+    "FunctionRegistry",
+    "FunctionVerifier",
     "MemoryNonceStore",
     "NonceCache",
     "SqliteNonceStore",
     "TrustAnchor",
     "VerifiedHop",
     "args_digest",
+    "attested_function",
     "caar_server_middleware",
     "canonicalize",
     "generate_private_key",
     "issue_capcert",
+    "issue_function_capcert",
     "json_digest",
     "load_issuer_private_key",
     "load_issuer_public_key",
     "load_revocation_list",
+    "parse_model_call",
     "public_key_b64u",
     "sign_hop",
     "sign_receipt",
@@ -47,7 +62,8 @@ __all__ = [
     "verify_capcert",
     "verify_hop",
     "verify_receipt",
+    "verify_tool_list",
     "write_issuer_keypair",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

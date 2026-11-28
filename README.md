@@ -1,16 +1,20 @@
 # caar-mcp
 
-Prototype library (v0.2) for one slice of CAAR on MCP: **CapCert**, **signed hop envelopes**, and **receipts**.
+Prototype library (v0.3) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **signed hop envelopes**, and **receipts**.
 
-White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf).
+White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 
-This is a v0.2 research prototype, not audited.
+This is a v0.3 research prototype, not audited.
 
-A caller proves it holds the private key named by an issuer-signed CapCert. The hop signature is checked against that key. The server runs a tool only when the live description, JSON schema, and code still match the digest the issuer signed. The server then returns a receipt signed by its own CapCert subject key. Attestation sits in the official MCP `_meta.caar` field. The package uses the `mcp` Python SDK as a dependency and does not fork the protocol.
+A caller proves it holds the private key named by an issuer-signed CapCert. The hop signature is checked against that key. The server runs a tool or function only when the live description, JSON schema, and code still match the digest the issuer signed. The server then returns a receipt signed by its own CapCert subject key.
+
+On MCP, attestation sits in the official `_meta.caar` field. The package uses the `mcp` Python SDK as a dependency and does not fork the protocol. Function calling does not use MCP. The host checks the tool list against that same digest before the list can be sent to a model, which is the listing gap v0.2 leaves open for `tools/list`.
 
 ## What this is not
 
 This is not the full CAAR runtime. There is no shell sandbox, no SQL hash chain, no federation, and no AI self-healing. A passing test here does not mean a shell command or a database write is safe.
+
+It does not call OpenAI, Anthropic, or any other model API. Tests and `examples/function_calling.py` use fixture tool calls in those providers' JSON shapes.
 
 It is also not a production authority service. See the checklist below.
 
@@ -22,9 +26,10 @@ Python 3.11+. Direct dependencies are pinned in `pyproject.toml` (`cryptography`
 pip install -e ".[dev]"
 pytest
 PYTHONPATH=src python examples/roundtrip.py
+PYTHONPATH=src python examples/function_calling.py
 ```
 
-`pytest` runs the attack tests: description, schema, and code tampering, replay, scope and downstream violations, expired CapCerts, and a hop signed by a key that is not the CapCert subject. `examples/roundtrip.py` connects an in-process MCP client and server, calls one demo tool, and prints the receipt. It does not open a port.
+`pytest` runs the attack tests: description, schema, and code tampering, replay, scope and downstream violations, expired CapCerts, and a hop signed by a key that is not the CapCert subject. `examples/roundtrip.py` connects an in-process MCP client and server, calls one demo tool, and prints the receipt. It does not open a port. `examples/function_calling.py` checks an OpenAI-style and an Anthropic-style tool list, posts one signed call to a localhost function boundary, and prints two refused attacks. It does not call a model.
 
 ## Issuer key
 
@@ -95,6 +100,49 @@ On the wire the client sends `params._meta.caar.hop`. The server answers with `r
 
 Catch `mcp.shared.exceptions.MCPError` inside the client context. `data["caar_code"]` is the stable reason (`tool_poisoned`, `replay`, `stale`, `future`, `revoked`, `capcert_expired`, `capcert_not_yet_valid`, `capcert_key_mismatch`, and the others in `caar_mcp.errors`).
 
+## Function calling
+
+The runnable copy is `examples/function_calling.py`. The wire format and the OpenAI and Anthropic JSON shapes are in [docs/FUNCTIONS.md](docs/FUNCTIONS.md). The shape is:
+
+```python
+from caar_mcp import (
+    FunctionCaller,
+    FunctionRegistry,
+    FunctionVerifier,
+    TrustAnchor,
+    issue_function_capcert,
+)
+
+registry = FunctionRegistry()
+
+@registry.attested_function(
+    "ledger.read",
+    description="Posted balance for a demo account.",
+    parameters={"type": "object", "properties": {"account": {"type": "string"}}},
+)
+def ledger_balance(account: str) -> str:
+    ...
+
+# Issue server_cert and caller_cert. Both pin registry.digest(name).
+defs = registry.expose(server_cert, anchor=anchor, format="openai")
+# defs is safe to place in a model request. "anthropic" is the other format.
+# A poisoned description or a hidden schema field raises tool_poisoned here.
+
+caller = FunctionCaller(
+    private_key=caller_key, capcert=caller_cert, anchor=anchor, server_capcert=server_cert
+)
+verifier = FunctionVerifier(
+    registry=registry, anchor=anchor, server_private_key=server_key, server_capcert=server_cert
+)
+request = caller.sign_model_call(model_tool_call, scopes=["ledger.read"])
+response = verifier.dispatch(request)
+receipt = caller.verify_response(response, request=request)
+```
+
+`verifier.handle_request(request)` is the same check as a dict in, dict out, for a process boundary. `function_http_server` and `function_asgi_app` in `caar_mcp.functions` are that function behind stdlib HTTP and ASGI. They do not terminate TLS.
+
+The listing check needs the registered function objects, because the digest includes the code. A process that only holds JSON and a CapCert cannot recompute it. MCP `tools/list` is still not signed.
+
 A hop's signed `issued_at` must be no older than 300 seconds and no more than 30 seconds ahead. CapCerts carry signed `not_before` and `not_after` (default life 24 hours). `expires_at` is the same instant, still accepted. `revoked.json` is either `{"revoked": ["cert-id"]}` or a JSON list of ids.
 
 ## Production checklist
@@ -107,7 +155,7 @@ A hop's signed `issued_at` must be no older than 300 seconds and no more than 30
 
 * **Epoch.** A CapCert is accepted only when its `epoch` equals the epoch configured on the `TrustAnchor`. That integer is local configuration, not a distributed clock. Rolling it is how you invalidate old certs, and every verifier has to move together.
 
-* **Tool binding.** One SHA-256 covers the JCS encoding of name, description, JSON schema, source text (`inspect.getsource`), bytecode (`co_code`), and a fingerprint of `co_consts`. Changing any of those changes the digest. This is not a measured boot. `tools/list` is not signed; a listing can still display a lie. The call is refused when the live tool does not match the server CapCert.
+* **Tool binding.** One SHA-256 covers the JCS encoding of name, description, JSON schema, source text (`inspect.getsource`), bytecode (`co_code`), and a fingerprint of `co_consts`. Changing any of those changes the digest. This is not a measured boot. MCP `tools/list` is not signed; a listing can still display a lie, and the MCP call is refused when the live tool does not match the server CapCert. For plain function calling, `verify_tool_list` refuses a poisoned description or schema before that list is shown to a model. The call path still recomputes the live digest, so a code swap after a clean listing is refused before the function runs.
 
 * **Scopes.** Membership is exact string equality. `ledger` does not imply `ledger.read`. A downstream hop may only narrow the parent grant.
 

@@ -1,7 +1,8 @@
 """Typed failures for CapCert, hop, and receipt verification.
 
-``code`` is stable for tests and for the MCP error ``data.caar_code`` field.
-Messages stay short and never include key material.
+``code`` is stable for tests, for the MCP error ``data.caar_code`` field, and
+for the function-calling boundary's ``caar_code`` field. The function-calling
+path reuses these codes. Messages stay short and never include key material.
 """
 
 
