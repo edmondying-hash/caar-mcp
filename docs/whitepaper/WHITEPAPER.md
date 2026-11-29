@@ -7,7 +7,9 @@
 | **Author** | Edmond Ying |
 | **Date** | November 2026 |
 | **Document version** | 1.1 |
-| **Describes** | CAAR-MCP prototype v0.4 (`caar-mcp` 0.4.0, Python, Apache-2.0 licence) |
+| **Describes** | CAAR-MCP prototype v0.4.0 (`caar-mcp` 0.4.0, Python, Apache-2.0 license) |
+| **Repository** | <https://github.com/edmondying-hash/caar-mcp> |
+| **Security policy** | `SECURITY.md` (private vulnerability reporting; `0.4.x` supported line) |
 | **Status** | Prototype. Not independently audited. Not production-ready as shipped. |
 
 ---
@@ -18,7 +20,7 @@ AI agents are being connected to real tools through the Model Context Protocol (
 
 This paper describes **CAAR-MCP**, a small attestation layer that sits in MCP middleware without forking the protocol, and extends the same cryptographic primitives to plain LLM function calling (`caar_mcp.functions`). An issuer signs **capability certificates (CapCerts)** that bind a subject's Ed25519 key, role (`caller` or `server`), and allowed tools and scopes. Every tool call carries a **signed hop envelope** bound to a target server (`audience`) and verified against the key *inside the CapCert*, never against a key the caller supplies. The server runs a tool only if its live **name, description, JSON schema and Python code** (source text, bytecode, recursive code metadata, defaults, and closure bindings) still match a single SHA-256 digest the issuer signed. For plain function calling, `verify_tool_list` and signed **tool manifests** (`caar.tool-manifest/v0`) also close the pre-exposure listing gap before a model ever reads a tool description. The server answers with a signed **receipt** binding the request, the tool version and the result. On MCP, all of it travels in the `_meta.caar` field and is canonicalized with RFC 8785 JSON.
 
-We built a working prototype (v0.4) and tested it. The 100-test suite passes (the 45 original v0.2 tests untouched, plus 55 tests covering plain function calling, signed tool manifests, audience binding, role separation, strengthened Python code binding, manifest expiry/refresh, replica manifests, and operational hardening). A tampered tool description, a hidden extra schema field, or an in-memory swap of bytecode, `co_names`, default arguments, nested code constants, or closure cells are all refused before the tool runs. A replayed request is refused, including across server targets (`audience_mismatch`) and after a process restart. Twenty concurrent OS processes presenting the same nonce against a shared SQLite store produce exactly one accepted call, verified directly inside `pytest`. Expired, not-yet-valid, revoked, wrong-role, and forged-issuer certificates are all rejected. In a reproducible single-machine microbenchmark (Python 3.12.3, Linux x86_64), a full sign + verify + receipt round trip takes 1.274 ms median (2.395 ms p99) with `MemoryNonceStore` and 1.798 ms median (3.122 ms p99) with `SqliteNonceStore`, while gateway manifest verification takes 0.354 ms median (0.455 ms p99).
+We built a working prototype (v0.4.0) and tested it. The 100-test suite passes (all 45 v0.2.0 test cases retained and updated for required `role` and `audience`, plus 55 new v0.4.0 tests covering plain function calling, signed tool manifests, audience binding, role separation, strengthened Python code binding, manifest expiry/refresh, replica manifests, and operational hardening). A tampered tool description, a hidden extra schema field, or an in-memory swap of bytecode, `co_names`, default arguments, nested code constants, or closure cells are all refused before the tool runs. A replayed request is refused, including across server targets (`audience_mismatch`) and after a process restart. Twenty concurrent OS processes presenting the same nonce against a shared SQLite store produce exactly one accepted call, verified directly inside `pytest`. Expired, not-yet-valid, revoked, wrong-role, and forged-issuer certificates are all rejected. In a reproducible single-machine microbenchmark (Linux 6.12.113+ `x86_64`, 4 vCPU Intel Xeon, Python 3.12.3), a full sign + verify + receipt round trip takes 1.267 ms median (1.433 ms p99) with `MemoryNonceStore` and 1.862 ms median (2.947 ms p99) with `SqliteNonceStore`, while gateway manifest verification takes 0.435 ms median (0.722 ms p99).
 
 The prototype has real limits, and this paper states them: the root key lives in an encrypted file, not in hardware; replay state is local to one server; the tool digest cannot prove what code does at runtime; and MCP `tools/list` itself is still unsigned (though the `caar.tool-manifest/v0` pattern maps directly to `tools/list` `_meta.caar`). Our position is that a layer like this should exist *before* agent tool use is deployed at scale, because identity and integrity are far cheaper to build in early than to retrofit.
 
@@ -126,7 +128,7 @@ CAAR-MCP does **not** try to defend against:
 5. **Least privilege, attenuating only.** A certificate lists the tools and scopes it allows. A delegated call can only narrow them.
 6. **Verifiable results.** A signed receipt binds the request, the tool version and the result.
 7. **Fail closed, with stable error codes and strict schemas.** A failed check or an unknown top-level field stops the call and returns a machine-readable reason.
-8. **Small enough to review.** The prototype is a few thousand lines, including tests, with three runtime dependencies.
+8. **Small enough to review.** The prototype is under four thousand lines of library code (about seven thousand including tests), with three runtime dependencies.
 
 ### Non-goals (for this version)
 
@@ -200,13 +202,13 @@ digest = SHA-256( JCS({
 
 The server takes this from the **live** tool object, the same function it will actually call. If the description is edited, a field is added to the schema, or the function changes, the digest changes. The issuer has signed the *old* digest into the server certificate, so the call is refused with `tool_poisoned` and the tool does not run.
 
-In v0.4, `consts_sha256` was strengthened without altering the three-hash wire shape. It computes a type-tagged canonical fingerprint recursively over `fn.__code__` and every nested `CodeType` inside `co_consts` — covering `co_code`, `co_consts`, `co_names`, `co_freevars`, `co_cellvars`, and `co_varnames` — together with `fn.__defaults__`, `fn.__kwdefaults__`, and `fn.__closure__` cell contents (handling uninitialized closure cells and self-referential cycles safely). This closes in-memory tampering vectors that leave source text and top-level `co_code` untouched, such as swapping a symbol in `co_names`, mutating default arguments, patching a constant inside a nested function, or rewriting a captured closure cell. The digest still does not defeat every possible runtime manipulation (Section 9.2).
+In v0.4.0, `consts_sha256` was strengthened without altering the three-hash wire shape. It computes a type-tagged canonical fingerprint recursively over `fn.__code__` and every nested `CodeType` inside `co_consts` — covering `co_code`, `co_consts`, `co_names`, `co_freevars`, `co_cellvars`, and `co_varnames` — together with `fn.__defaults__`, `fn.__kwdefaults__`, and `fn.__closure__` cell contents (handling uninitialized closure cells and self-referential cycles safely). This closes in-memory tampering vectors that leave source text and top-level `co_code` untouched, such as swapping a symbol in `co_names`, mutating default arguments, patching a constant inside a nested function, or rewriting a captured closure cell. The digest still does not defeat every possible runtime manipulation (Section 9.2).
 
 ### 4.5 Signed hop envelope
 
 Each tool call carries a **hop** (`caar.hop/v0`), a signed statement by the caller: "I, the holder of this caller CapCert, am calling this tool on this target server, with these scopes and exactly these arguments, right now." Its signature is Ed25519 over the canonical JSON of the hop with `hop_signature` removed.
 
-The central rule: **the verification key is the `subject_public_key` inside the issuer-signed CapCert.** If a hop also carries a `signer_public_key` or `public_key` field, that value must equal the subject key or the hop is rejected with `capcert_key_mismatch`. It is never used to verify the signature. Unknown top-level fields on the hop are rejected with `malformed`.
+The central rule: **the verification key is the `subject_public_key` inside the issuer-signed CapCert.** If a hop also carries a `signer_public_key` or `public_key` field, that value must equal the subject key or the hop is rejected with `capcert_key_mismatch`. It is never used to verify the signature. Both fields remain in the hop's strict top-level field allowlist solely to preserve that `capcert_key_mismatch` error; any other unknown top-level field on the hop is rejected with `malformed`.
 
 A hop contains the full CapCert, so the signature covers which certificate was presented. It binds the tool name, the requested scopes, a digest of the arguments (`args_digest`), the tool's digest as the caller expects it (`tool_digest`), the required target server identifier (`audience`), a unique `hop_id`, a random `nonce` of at least 128 bits, and its own `issued_at` and `expires_at`. A hop cannot outlive the CapCert that authorizes it.
 
@@ -264,8 +266,8 @@ On `tools/call` (and equivalently in `FunctionVerifier.dispatch`), the verifier 
 11. Any parent hop verifies and the delegation only narrows.
 12. The received arguments match the signed `args_digest`.
 13. The nonce is recorded (`replay` on duplicate).
-14. Server policy: the server's own CapCert verifies (`expected_role="server"`), the tool requires scopes that the hop carries, the server CapCert allows the tool, and the **live tool digest equals the digest pinned in the server CapCert, the digest in any published manifest, and the digest in the hop**.
-15. On `FunctionVerifier`, arguments are bound against `inspect.signature(fn)` (missing or unexpected argument names fail cleanly with `malformed` instead of a 500 error).
+14. Server policy: the server's own CapCert verifies (`expected_role="server"`), the tool requires scopes that the hop carries, the server CapCert allows the tool, and the **live tool digest equals the digest pinned in the server CapCert, the digest in any published manifest (re-verified with `check_expiry=False` while keeping full CapCert validity, revocation, and role checks), and the digest in the hop**.
+15. On `FunctionVerifier`, arguments are bound against `inspect.signature(fn).bind(**arguments)` before calling `fn` (missing or unexpected argument names fail cleanly with `malformed` without masking any `TypeError` raised inside the function body).
 16. Only then does the tool run, and a receipt is signed.
 
 A failure raises an MCP error with the JSON-RPC invalid-params code and a stable `data.caar_code` string (or returns `{v, ok: false, caar_code, message}` at the function-calling boundary).
@@ -307,14 +309,16 @@ sequenceDiagram
 
 ### 4.12 Plain LLM function calling and signed tool manifests (`caar.functions/v0` and `caar.tool-manifest/v0`)
 
-Many enterprise agents invoke functions through OpenAI-style or Anthropic-style tool definitions rather than an MCP session. `caar_mcp.functions` reuses the exact same CapCert, hop, binding, and receipt documents on this path and closes the pre-exposure listing gap in two topologies:
+Many enterprise agents invoke functions through OpenAI-style or Anthropic-style tool definitions rather than an MCP session. `caar_mcp.functions` reuses the exact same CapCert, hop, binding, and receipt documents on this path (`caar.functions/v0`) via `FunctionRegistry`, `FunctionCaller`, `FunctionVerifier`, and two minimal remote boundaries — `function_http_server` (stdlib HTTP) and `function_asgi_app` (an ASGI callable that handles `http.disconnect` cleanly while reading the request body) — and closes the pre-exposure listing gap in two topologies:
 
-1. **In-process listing check (`verify_tool_list` / `FunctionRegistry.expose`).** When the host holds the registered Python callables, it exports the OpenAI or Anthropic tool list and recomputes `tool_binding_digest` from each definition's name, description, and schema plus the live callable before the list can be sent to a model. Any description edit, hidden schema property, or extra unsigned key (`strict`, `cache_control`) fails closed with `tool_poisoned`.
-2. **Gateway listing check (`caar.tool-manifest/v0` and `verify_published_tool_list`).** When a gateway or orchestrator assembles tools from remote services without hosting the Python callables, each service signs a tool manifest (`FunctionVerifier.publish_manifest`, served at `GET /manifest` on the HTTP and ASGI boundaries) with its `role="server"` CapCert subject key. Each manifest entry carries `name`, `description`, `input_schema`, `binding_digest`, and the three code commitment hashes (`code_sha256`, `bytecode_sha256`, `consts_sha256`). The gateway verifies the embedded server CapCert under the trust anchor (requiring `role="server"`), checks the manifest signature and lifetime (default 1 hour, capped at the CapCert's `not_after`), rebuilds `caar.tool-binding/v0` from the model-facing definition plus the published code hashes, and confirms equality with both `binding_digest` and the issuer-signed `capcert.tool_digests` pin. Identical tool definitions published by multiple replicas of the same `service_id` are accepted; conflicting definitions across manifests raise `malformed`.
+1. **In-process listing check (`verify_tool_list` / `FunctionRegistry.expose`).** When the host holds the registered synchronous Python callables (`async def` functions are rejected with `malformed` at registration), it exports the OpenAI or Anthropic tool list and recomputes `tool_binding_digest` from each definition's name, description, and schema plus the live callable before the list can be sent to a model. Any description edit, hidden schema property, or extra unsigned key (`strict`, `cache_control`) fails closed with `tool_poisoned`.
+2. **Gateway listing check (`caar.tool-manifest/v0` and `verify_published_tool_list`).** When a gateway or orchestrator assembles tools from remote services without hosting the Python callables, each service signs a tool manifest (`FunctionVerifier.publish_manifest`, served at `GET /manifest` on both `function_http_server` and `function_asgi_app`) with its `role="server"` CapCert subject key. Each manifest entry carries `name`, `description`, `input_schema`, `binding_digest`, and the three code commitment hashes (`code_sha256`, `bytecode_sha256`, `consts_sha256`). The gateway verifies the embedded server CapCert under the trust anchor (requiring `role="server"`), checks the manifest signature and lifetime (default 1 hour, capped at the CapCert's `not_after`), rebuilds `caar.tool-binding/v0` from the model-facing definition plus the published code hashes, and confirms equality with both `binding_digest` and the issuer-signed `capcert.tool_digests` pin. Identical tool definitions published by multiple replicas of the same `service_id` (matching `service_id`, `binding_digest`, `description`, `input_schema`, and all three code commitment hashes) are accepted; conflicting definitions across manifests raise `malformed`.
 
-**Manifest expiry vs. call availability.** A manifest's 1-hour TTL is intentionally shorter than the 24-hour default CapCert lifetime so gateways refresh listings regularly. At call time, `FunctionVerifier._enforce` re-verifies the stored published manifest's signature, issuer CapCert (full window and revocation), and binding integrity with `check_expiry=False`, so valid calls do not fail after one hour while `server_capcert` is still valid, yet any code swap after publication is still refused with `tool_poisoned`. On `GET /manifest`, if the published manifest has expired while `server_capcert` is still valid, `published_manifest(refresh_if_expired=True)` automatically re-signs a fresh manifest only if the live registry still matches both the CapCert pin and the previous published pin; if live code drifted, `GET /manifest` refuses with HTTP 503 and `caar_code="tool_poisoned"` instead of serving an expired or poisoned manifest.
+At call time, `FunctionCaller` parses OpenAI/Anthropic model calls and signs a `caar.functions/v0` request targeting the server CapCert's `subject_id`; `FunctionVerifier.dispatch` runs the full verification pipeline, binds arguments with `inspect.signature(fn).bind(**arguments)` (returning `malformed` on bad argument names without masking any `TypeError` raised inside `fn`), invokes the function, and returns a signed receipt.
 
-MCP `tools/list` itself remains unsigned in v0.4. However, the `caar.tool-manifest/v0` document was designed so the exact same manifest format can ride in MCP `tools/list` `result._meta.caar` in a future release without changing the trust model or the binding digest.
+**Manifest expiry vs. call availability.** A manifest's 1-hour TTL is intentionally shorter than the 24-hour default CapCert lifetime so gateways refresh listings regularly. At call time, `FunctionVerifier._enforce` re-verifies the stored published manifest's signature, issuer CapCert (full window, revocation, and `role="server"`), and binding integrity with `check_expiry=False`, so valid calls do not fail after one hour while `server_capcert` is still valid, yet any code swap after publication is still refused with `tool_poisoned`. On `GET /manifest`, if the published manifest has expired while `server_capcert` is still valid, `published_manifest(refresh_if_expired=True)` automatically re-signs a fresh manifest only if the live registry still matches both the CapCert pin and the previous published pin; if live code drifted, `GET /manifest` refuses with HTTP 503 and `caar_code="tool_poisoned"` instead of serving an expired or poisoned manifest.
+
+MCP `tools/list` itself remains unsigned in v0.4.0. However, the `caar.tool-manifest/v0` document was designed so the exact same manifest format can ride in MCP `tools/list` `result._meta.caar` in a future release without changing the trust model or the binding digest.
 
 ---
 
@@ -426,7 +430,7 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 
 | `caar_code` | Meaning |
 |---|---|
-| `malformed` | Structure, encoding, field type, unknown top-level field, nonce-window misconfiguration, or bad function arguments |
+| `malformed` | Invalid structure, encoding, or field type; missing/invalid `role` or `audience`; unknown top-level field; conflicting manifests; `async def` registration; nonce-window misconfiguration; or bad function arguments |
 | `canonicalization` | A value cannot be encoded as RFC 8785 JSON |
 | `capcert_signature_invalid` | CapCert signature does not verify under the trust anchor |
 | `capcert_expired` / `capcert_not_yet_valid` | Outside the CapCert's validity window |
@@ -460,7 +464,7 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 
 ### 6.1 Attack and defense
 
-| Attack | Defense in CAAR-MCP v0.4 | Error code | What it does *not* cover |
+| Attack | Defense in CAAR-MCP v0.4.0 | Error code | What it does *not* cover |
 |---|---|---|---|
 | **Tool description tampered** (hidden instructions added) | Refused before model exposure for plain function calling (`verify_tool_list` and gateway `verify_published_tool_list`) and before execution on both MCP and function calling | `tool_poisoned` | A description that was already malicious when the issuer signed it; MCP `tools/list` itself is still unsigned (see 9.2) |
 | **Hidden schema field or extra provider key added** (e.g. `exfiltrate_to`, `strict`, `cache_control`) | Schema and strict provider shapes are checked before exposure (function calling) and at call time | `tool_poisoned` | As above |
@@ -510,19 +514,19 @@ The issuer decides which servers and clients get certificates, what roles they h
 
 ### 7.1 The prototype
 
-`caar-mcp` 0.4.0 is a Python library (Apache-2.0 licence) built on the official `mcp` SDK. It provides CapCert issuance and verification (with role separation), signed hops (with audience binding), receipts, strengthened Python tool binding, two nonce stores (`MemoryNonceStore` and `SqliteNonceStore`), an encrypted issuer-key CLI (`python -m caar_mcp.keygen`), MCP server and client middleware, and the plain function-calling module `caar_mcp.functions` (registry, OpenAI/Anthropic pre-exposure listing checks, signed tool manifests, and stdlib HTTP + ASGI remote boundaries). Dependencies are pinned: `cryptography` 50.0.2, `mcp` 2.3.0, `rfc8785` 0.1.4, with `pytest` 9.2.0 for development.
+`caar-mcp` 0.4.0 is a Python library (Apache-2.0 license) built on the official `mcp` SDK. It provides CapCert issuance and verification (with role separation), signed hops (with audience binding), receipts, strengthened Python tool binding, two nonce stores (`MemoryNonceStore` and `SqliteNonceStore`), an encrypted issuer-key CLI (`python -m caar_mcp.keygen`), MCP server and client middleware, and the plain function-calling module `caar_mcp.functions` (`FunctionRegistry`, `FunctionCaller`, `FunctionVerifier`, OpenAI/Anthropic pre-exposure listing checks, signed tool manifests, and `function_http_server` + `function_asgi_app` remote boundaries). Dependencies are pinned: `cryptography` 50.0.2, `mcp` 2.3.0, `rfc8785` 0.1.4, with `pytest` 9.2.0 for development. Supported versions (`0.4.x`) and private vulnerability reporting are documented in `SECURITY.md`.
 
 Runnable examples are included for each integration path: `examples/roundtrip.py` (in-process MCP client/server), `examples/function_calling.py` (plain function calling over localhost HTTP), `examples/gateway_manifests.py` (two services and one callable-free gateway), and `examples/benchmark.py` (reproducible latency microbenchmark).
 
 ### 7.2 Method
 
-Functional security tests and microbenchmarks were run on Linux (`x86_64`) with Python 3.12.3 and the pinned dependencies, with continuous integration running the full test suite across Python 3.11, 3.12, and 3.13. Security checks are **functional tests**: each attack is attempted and the outcome is asserted, including tampering with live tool descriptions, schemas, source/bytecode/metadata/defaults/closures, replaying across processes and across servers, and forging roles or manifests. The tests were written alongside the code by the same team, so this is not an independent evaluation.
+Functional security tests and microbenchmarks were run on Linux `6.12.113+` (`x86_64`, 4 vCPU Intel(R) Xeon(R) Processor) with Python 3.12.3 and the pinned dependencies, with continuous integration running the full test suite across Python 3.11, 3.12, and 3.13. Security checks are **functional tests**: each attack is attempted and the outcome is asserted, including tampering with live tool descriptions, schemas, source/bytecode/metadata/defaults/closures, replaying across processes and across servers, and forging roles or manifests. The tests were written alongside the code by the same team, so this is not an independent evaluation.
 
 ### 7.3 Results
 
 | # | Check | Outcome |
 |---|---|---|
-| 1 | Full test suite (100 tests: 45 original v0.2 + 55 v0.4) | **100 of 100 pass**, no warnings |
+| 1 | Full test suite (100 tests: 45 retained v0.2.0 + 55 new v0.4.0) | **100 of 100 pass**, no warnings |
 | 2 | MCP demo round trip (`examples/roundtrip.py`) | Returns `1280.00` with verified receipt (`status=ok`) |
 | 3 | Plain function-calling HTTP + ASGI round trips and gateway manifests (`examples/function_calling.py`, `examples/gateway_manifests.py`) | Clean lists accepted; poisoned descriptions, hidden schema fields, and extra provider keys refused before exposure (`tool_poisoned`); unknown tools refused (`unknown_tool`) |
 | 4 | Tool **description**, **schema**, or **code** altered after signing (including `co_names`, `__defaults__`, `__kwdefaults__`, nested `CodeType` constants, and `__closure__` cells) | Refused with `tool_poisoned`; call counter stays at zero |
@@ -539,34 +543,34 @@ Functional security tests and microbenchmarks were run on Linux (`x86_64`) with 
 
 | Area | Tests | Examples |
 |---|---|---|
-| Canonical JSON (`test_canonical.py`, v0.2) | 3 | RFC 8785 section 3.3 vector; UTF-16 versus code-point key order |
-| CapCert (`test_capcert.py`, v0.2) | 7 | Subject-key binding; swapped key breaks signature; epoch; self-signed rejection |
-| CapCert lifetime (`test_capcert_lifetime.py`, v0.2) | 3 | 24 h default; not-yet-valid; revocation list from JSON |
-| Freshness (`test_freshness.py`, v0.2) | 3 | `stale`, `future`, in-window hop verifies |
-| Hop security (`test_hop_security.py`, v0.2) | 11 | Envelope-key mismatch; unlisted key; replay; full cache; scope; downstream; one digest |
-| Issuer key (`test_issuer_key.py`, v0.2) | 4 | Encrypted round trip; wrong passphrase; public-key-only verifier; keygen CLI |
-| Middleware over real MCP (`test_middleware.py`, v0.2) | 10 | Description, schema and code tamper; replay; expired cert; scope; argument swap; unbound key; missing attestation |
-| Nonce store (`test_nonce_store.py`, v0.2) | 4 | Persistence across store instances; concurrent threaded duplicate; pruning; in-memory forgetting |
-| Function calling (`test_functions.py`, v0.4) | 24 | OpenAI & Anthropic tool lists and fixtures; pre-exposure tampering; code swap; HTTP & ASGI boundaries; receipts |
-| Signed tool manifests (`test_manifest.py`, v0.4) | 16 | Multi-service gateway verification without callables; tamper, expiry, revocation, wrong issuer; `GET /manifest` |
-| Hardening & operational (`test_hardening.py`, v0.4) | 15 | Cross-server `audience_mismatch`; `role_violation`; `co_names`/defaults/nested-code/closure binding; manifest expiry/refresh; ASGI `http.disconnect`; strict allowlists; 20-process SQLite race & index; `0o600` key file; `async def` & bad-arg handling; replica manifests |
-| **Total** | **100** | *(45 original v0.2 untouched + 55 v0.4)* |
+| Canonical JSON (`test_canonical.py`, v0.2.0) | 3 | RFC 8785 section 3.3 vector; UTF-16 versus code-point key order |
+| CapCert (`test_capcert.py`, v0.2.0) | 7 | Subject-key binding; swapped key breaks signature; epoch; self-signed rejection |
+| CapCert lifetime (`test_capcert_lifetime.py`, v0.2.0) | 3 | 24 h default; not-yet-valid; revocation list from JSON |
+| Freshness (`test_freshness.py`, v0.2.0) | 3 | `stale`, `future`, in-window hop verifies |
+| Hop security (`test_hop_security.py`, v0.2.0) | 11 | Envelope-key mismatch; unlisted key; replay; full cache; scope; downstream; one digest |
+| Issuer key (`test_issuer_key.py`, v0.2.0) | 4 | Encrypted round trip; wrong passphrase; public-key-only verifier; keygen CLI |
+| Middleware over real MCP (`test_middleware.py`, v0.2.0) | 10 | Description, schema and code tamper; replay; expired cert; scope; argument swap; unbound key; missing attestation |
+| Nonce store (`test_nonce_store.py`, v0.2.0) | 4 | Persistence across store instances; concurrent threaded duplicate; pruning; in-memory forgetting |
+| Function calling (`test_functions.py`, v0.4.0) | 24 | OpenAI & Anthropic tool lists and fixtures; pre-exposure tampering; code swap; HTTP & ASGI boundaries; receipts |
+| Signed tool manifests (`test_manifest.py`, v0.4.0) | 16 | Multi-service gateway verification without callables; tamper, expiry, revocation, wrong issuer; `GET /manifest` |
+| Hardening & operational (`test_hardening.py`, v0.4.0) | 15 | Cross-server `audience_mismatch`; `role_violation`; `co_names`/defaults/nested-code/closure binding; manifest expiry/refresh; ASGI `http.disconnect`; strict allowlists; 20-process SQLite race & index; `0o600` key file; `async def` & bad-arg handling; replica manifests |
+| **Total** | **100** | *(45 retained v0.2.0 test cases updated for required `role` and `audience` + 55 new v0.4.0 tests)* |
 
 ### 7.5 Performance microbenchmark
 
 To provide a baseline order-of-magnitude cost for attestation overhead, `examples/benchmark.py` measures in-process wall-clock latency over 500 iterations after 20 warmup iterations (no network I/O, ephemeral keys, one registered function):
 
 ```bash
-PYTHONPATH=src python examples/benchmark.py
+PYTHONPATH=src python3 examples/benchmark.py
 ```
 
-Observed results on Linux `x86_64`, Python 3.12.3, `cryptography` 50.0.2, `rfc8785` 0.1.4:
+Observed results on Linux `6.12.113+` (`x86_64`), 4 vCPU Intel(R) Xeon(R) Processor, Python 3.12.3, `cryptography` 50.0.2, `rfc8785` 0.1.4:
 
 | Benchmark | Median (ms) | p99 (ms) | What is measured |
 |---|---:|---:|---|
-| `sign + verify + receipt` (`MemoryNonceStore`) | 1.274 | 2.395 | `FunctionCaller.sign_call` + `FunctionVerifier.dispatch` (hop verify, live digest, call, receipt sign) + `verify_response` |
-| `sign + verify + receipt` (`SqliteNonceStore`, WAL) | 1.798 | 3.122 | Same full round trip with durable SQLite WAL nonce insert + prune on local disk |
-| Gateway manifest verification (1 tool) | 0.354 | 0.455 | `verify_published_tool_list` (CapCert + manifest signature + commitment digest recomputation, no callables) |
+| `sign + verify + receipt` (`MemoryNonceStore`) | 1.267 | 1.433 | `FunctionCaller.sign_call` + `FunctionVerifier.dispatch` (hop verify, live digest, call, receipt sign) + `verify_response` |
+| `sign + verify + receipt` (`SqliteNonceStore`, WAL) | 1.862 | 2.947 | Same full round trip with durable SQLite WAL nonce insert + prune on local disk |
+| Gateway manifest verification (1 tool) | 0.435 | 0.722 | `verify_published_tool_list` (CapCert + manifest signature + commitment digest recomputation, no callables) |
 
 These numbers are single-machine microbenchmarks, not throughput claims at scale or across networks. Compared to typical LLM round-trip latencies (hundreds to thousands of milliseconds), sub-2 ms local attestation overhead is small, though multi-host storage and larger tool catalogs will add cost.
 
@@ -620,15 +624,15 @@ We list these plainly because a security tool that overstates what it does is wo
 
 ### 9.1 Maturity
 
-- It is a **v0.4 prototype and has not been audited** by any independent party. The authors wrote the tests. It should not guard production systems as shipped.
+- It is a **v0.4.0 prototype and has not been audited** by any independent party. The authors wrote the tests. It should not guard production systems as shipped.
 - Formal verification has not been attempted.
 
 ### 9.2 What the digest does and does not prove
 
 - The tool digest covers name, description, schema and code **as deployed**. It **cannot prove what code does at runtime**. A compromised host, a modified interpreter, a mutated module-level global variable, or a patched C extension / third-party library that does not alter the function's hashed fields is not detected.
 - The check is performed by the server's own middleware or verifier. A server whose operator has removed the verifier, or whose process is fully compromised, could still sign a receipt that claims the pinned digest. Defending against that requires hardware-backed remote attestation.
-- **MCP `tools/list` is still not signed.** For plain LLM function calling, v0.4 closes the pre-exposure listing gap via `verify_tool_list` (in-process) and `caar.tool-manifest/v0` (`verify_published_tool_list` at remote gateways). On MCP, however, `tools/list` itself is still unsigned: the call path re-checks the live tool before execution, but a model may still read a poisoned MCP `tools/list` description before any call is made, enabling description-only shadowing attacks. Carrying `caar.tool-manifest/v0` inside MCP `tools/list` `_meta.caar` is the natural next step (Section 11).
-- Source-text hashing relies on Python's `inspect.getsource`. Bytecode, recursive `CodeType` metadata (`co_names`, `co_consts`, `co_freevars`, `co_cellvars`, `co_varnames`), `__defaults__`, `__kwdefaults__`, and `__closure__` cells provide a much stronger second line of defense than v0.2, but changes outside those structures (such as replacing an imported module attribute at runtime) are not covered.
+- **MCP `tools/list` is still not signed.** For plain LLM function calling, v0.4.0 closes the pre-exposure listing gap via `verify_tool_list` (in-process) and `caar.tool-manifest/v0` (`verify_published_tool_list` at remote gateways). On MCP, however, `tools/list` itself is still unsigned: the call path re-checks the live tool before execution, but a model may still read a poisoned MCP `tools/list` description before any call is made, enabling description-only shadowing attacks. Carrying `caar.tool-manifest/v0` inside MCP `tools/list` `_meta.caar` is the natural next step (Section 11).
+- Source-text hashing relies on Python's `inspect.getsource`. Bytecode, recursive `CodeType` metadata (`co_names`, `co_consts`, `co_freevars`, `co_cellvars`, `co_varnames`), `__defaults__`, `__kwdefaults__`, and `__closure__` cells provide a much stronger second line of defense than v0.2.0, but changes outside those structures (such as replacing an imported module attribute at runtime) are not covered.
 
 ### 9.3 Keys
 
@@ -655,7 +659,7 @@ We list these plainly because a security tool that overstates what it does is wo
 - On MCP, only `tools/call` is gated; **`resources/read` and `prompts/get` are out of scope** and pass through unchanged.
 - The `_meta` key is the bare name `caar`. A prefixed name would reduce collision risk in a public specification.
 - Scope strings are exact, not hierarchical.
-- `FunctionRegistry` supports synchronous Python callables only (`async def` functions are rejected at registration). `FunctionVerifier` checks parameter binding via `inspect.signature` (returning `malformed` on missing/unexpected keys) but does not run a full JSON Schema type validator on arguments.
+- `FunctionRegistry` supports synchronous Python callables only (`async def` functions are rejected with `malformed` at registration). `FunctionVerifier` checks parameter binding via `inspect.signature(fn).bind(**arguments)` before invoking `fn` (returning `malformed` on missing/unexpected keys without masking any internal `TypeError`), but it does not run a full JSON Schema type validator on arguments.
 - Receipts are produced but **not stored or chained** by the library, so on its own it provides signed evidence per call, not a tamper-evident log. Note also that `verify_receipt` defaults to 60 s future skew / 5 min age unless overridden (as `CaarClientMiddleware` and `FunctionCaller` do with their 30 s `max_future_skew`).
 - The prototype assumes an authenticated, encrypted transport (the stdlib HTTP and ASGI examples do not terminate TLS). It does not protect argument confidentiality, and an impersonated server receives the request before the client can check its receipt.
 - Python only; the code-binding method is language-specific.
@@ -699,11 +703,11 @@ The broader CAAR design also contemplated gated shells, SQL hash chains, federat
 
 MCP and LLM function calling made it easy to connect agents to tools. The security story has not kept pace: the identity of a server, the version of a tool and the provenance of a result are mostly taken on trust. Public demonstrations show that this trust can be abused [3], and the exposure grows with every privilege we delegate.
 
-CAAR-MCP v0.4 shows that a narrow, reviewable layer can change that across both MCP and plain function calling. A tool that no longer matches what was approved is refused before it runs (and, for plain function calling, before the model even reads its description, locally or at a remote gateway); a captured request cannot be replayed on the same server or diverted to another server; caller and server roles cannot be conflated; a caller cannot step outside its grant; and a response is tied to a certified key. It does this inside MCP's own extension field and plain JSON envelopes, with standard primitives (Ed25519, SHA-256 and RFC 8785 canonical JSON) at roughly 1–2 ms per local round trip.
+CAAR-MCP v0.4.0 shows that a narrow, reviewable layer can change that across both MCP and plain function calling. A tool that no longer matches what was approved is refused before it runs (and, for plain function calling, before the model even reads its description, locally or at a remote gateway); a captured request cannot be replayed on the same server or diverted to another server; caller and server roles cannot be conflated; a caller cannot step outside its grant; and a response is tied to a certified key. It does this inside MCP's own extension field and plain JSON envelopes, with standard primitives (Ed25519, SHA-256 and RFC 8785 canonical JSON) at roughly 1–2 ms per local round trip.
 
 It is also unfinished: unaudited, single-server for replay state, software-keyed, and still leaving MCP `tools/list` unsigned. We publish it with those limits visible, as a concrete starting point. The case we are making is not that this particular code should be deployed, but that **something with these properties should exist before agent tool use is deployed widely**, while building it in is still cheap.
 
-Comments, attacks and corrections are welcome.
+Comments, attacks and corrections are welcome. Suspected security vulnerabilities should be reported privately according to the security policy in `SECURITY.md` rather than in public issues.
 
 ---
 
@@ -722,8 +726,10 @@ Only sources the author opened and checked are listed.
 
 ---
 
-## Availability
+## Availability and security policy
 
-The `caar-mcp` source, tests, benchmarks, and examples are licensed under the Apache-2.0 licence. v0.2.0 is at commit `fce11fd9bb94367b2b690d5fca3dd76d3946022d`; v0.4.0 builds on the same repository: https://github.com/edmondying-hash/caar-mcp.
+The `caar-mcp` source, tests, benchmarks, and examples are licensed under the **Apache-2.0** license. The current v0.4.0 prototype and earlier releases (historical v0.2.0 at commit `fce11fd9bb94367b2b690d5fca3dd76d3946022d`) are published at <https://github.com/edmondying-hash/caar-mcp>.
+
+Security policy, supported versions (`0.4.x`), and private vulnerability reporting instructions are in `SECURITY.md` (<https://github.com/edmondying-hash/caar-mcp/security/advisories/new>).
 
 *© 2026 Edmond Ying.*
