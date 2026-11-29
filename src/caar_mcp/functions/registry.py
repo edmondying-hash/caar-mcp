@@ -23,7 +23,14 @@ from typing import Any
 
 from caar_mcp.binding import tool_binding_digest
 from caar_mcp.canonical import canonicalize
-from caar_mcp.capcert import DEFAULT_CAPCERT_LIFETIME, TrustAnchor, issue_capcert, verify_capcert
+from caar_mcp.capcert import (
+    DEFAULT_CAPCERT_LIFETIME,
+    ROLE_SERVER,
+    VALID_ROLES,
+    TrustAnchor,
+    issue_capcert,
+    verify_capcert,
+)
 from caar_mcp.errors import Malformed, ScopeViolation, ToolPoisoned
 from caar_mcp.keys import same_digest
 
@@ -120,6 +127,8 @@ class FunctionRegistry:
             raise Malformed("function name must be a non-empty string")
         if name in self._functions:
             raise Malformed(f"function {name!r} is already registered")
+        if inspect.iscoroutinefunction(fn):
+            raise Malformed("async functions are not supported by synchronous FunctionVerifier")
         if not isinstance(description, str) or not description:
             raise Malformed("function description must be a non-empty string")
         schema = _schema(parameters)
@@ -266,6 +275,7 @@ def issue_function_capcert(
     not_after: datetime | None = None,
     lifetime: timedelta = DEFAULT_CAPCERT_LIFETIME,
     cert_id: str | None = None,
+    role: str = ROLE_SERVER,
 ) -> dict[str, Any]:
     """Issue a CapCert whose tools are these functions and whose digests pin them.
 
@@ -276,6 +286,8 @@ def issue_function_capcert(
     """
     if not isinstance(registry, FunctionRegistry):
         raise Malformed("registry must be a FunctionRegistry")
+    if not isinstance(role, str) or role not in VALID_ROLES:
+        raise Malformed("CapCert role must be 'caller' or 'server'")
     if allowed_functions is None:
         names = registry.names()
     else:
@@ -313,6 +325,7 @@ def issue_function_capcert(
         allowed_scopes=list(scopes),
         tool_digests={fn_name: registry.digest(fn_name) for fn_name in names},
         cert_id=cert_id,
+        role=role,
     )
 
 

@@ -80,12 +80,14 @@ def main() -> None:
         registry,
         subject_id="ledger-server",
         subject_public_key=public_key_b64u(server_key),
+        role="server",
         **common,
     )
     caller_cert = issue_function_capcert(
         registry,
         subject_id="ledger-client",
         subject_public_key=public_key_b64u(caller_key),
+        role="caller",
         **common,
     )
     caller = FunctionCaller(

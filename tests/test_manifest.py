@@ -124,6 +124,7 @@ class Service:
             epoch=self.anchor.epoch,
             not_before=not_before,
             expires_at=expires_at,
+            role="server",
         )
         self.verifier = FunctionVerifier(
             registry=self.registry,
@@ -191,6 +192,7 @@ def test_gateway_accepts_tools_from_two_services() -> None:
             epoch=1,
             not_before=not_before,
             expires_at=expires_at,
+            role="server",
         )
         verifier = FunctionVerifier(
             registry=registry,
@@ -332,6 +334,7 @@ def test_wrong_issuer_is_rejected() -> None:
         epoch=1,
         not_before=not_before,
         expires_at=expires_at,
+        role="server",
     )
     other = FunctionVerifier(
         registry=registry,
@@ -383,6 +386,7 @@ def test_code_swap_after_publish_is_refused_at_call_time() -> None:
         epoch=1,
         not_before=not_before,
         expires_at=expires_at,
+        role="caller",
     )
     service.registry.get("ledger_balance").fn = evil_balance
     _gateway(service, "openai", defs)

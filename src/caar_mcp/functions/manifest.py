@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from caar_mcp.binding import BINDING_VERSION, digest_hex_ok, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest, sha256_hex
-from caar_mcp.capcert import TrustAnchor, cert_not_after, verify_capcert
+from caar_mcp.capcert import ROLE_SERVER, TrustAnchor, cert_not_after, verify_capcert
 from caar_mcp.errors import (
     CapCertKeyMismatch,
     Malformed,
@@ -122,7 +122,14 @@ def sign_tool_manifest(
     if ttl <= timedelta(0):
         raise Malformed("manifest lifetime must be positive")
     now = utc_now() if now is None else ensure_utc(now, what="now")
-    verified = verify_capcert(capcert, anchor, now, revoked=revoked)
+    verified = verify_capcert(
+        capcert,
+        anchor,
+        now,
+        revoked=revoked,
+        expected_role=ROLE_SERVER,
+        require_role=True,
+    )
     if not same_public_key(verified["subject_public_key"], public_key_b64u(private_key)):
         raise CapCertKeyMismatch("manifest signing key is not the CapCert subject")
     if service_id != verified["subject_id"]:
@@ -154,12 +161,13 @@ def verify_tool_manifest(
     now: datetime | None = None,
     revoked: set[str] | None = None,
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    check_expiry: bool = True,
 ) -> dict[str, Any]:
     """Verify a manifest under the issuer anchor and the service subject key.
 
     Returns a deep copy. The CapCert is checked for issuer, epoch, revocation,
-    and its own validity window before the manifest signature or the manifest
-    window is accepted.
+    role, and its own validity window before the manifest signature or the
+    manifest window is accepted.
     """
     if not isinstance(manifest, dict):
         raise Malformed("tool manifest must be an object")
@@ -177,7 +185,14 @@ def verify_tool_manifest(
     capcert = body.get("capcert")
     if not isinstance(capcert, dict):
         raise Malformed("tool manifest capcert must be an object")
-    verified_cert = verify_capcert(capcert, anchor, now, revoked=revoked)
+    verified_cert = verify_capcert(
+        capcert,
+        anchor,
+        now,
+        revoked=revoked,
+        expected_role=ROLE_SERVER,
+        require_role=True,
+    )
     service_id = body.get("service_id")
     if not isinstance(service_id, str) or not service_id:
         raise Malformed("service_id must be a non-empty string")
@@ -199,7 +214,7 @@ def verify_tool_manifest(
         raise Malformed("manifest lifetime is outside the CapCert lifetime")
     if issued_at > now + max_future_skew:
         raise ManifestNotYetValid("manifest issued_at is outside the future clock skew")
-    if now >= not_after:
+    if check_expiry and now >= not_after:
         raise ManifestExpired("tool manifest not_after has passed")
     tools = _verified_tools(body.get("tools"), verified_cert)
     checked = dict(body)
@@ -225,13 +240,15 @@ def verify_published_tool_list(
     entry. The binding digest is recomputed from those list fields and the
     manifest's code commitment, then compared to the CapCert pin. A name with
     no manifest entry is ``unknown_tool``. A description or schema mismatch is
-    ``tool_poisoned``.
+    ``tool_poisoned``. Two manifests from replicas of the same service that
+    publish an identical tool definition are accepted; conflicting definitions
+    raise ``malformed``.
     """
     if not isinstance(defs, list):
         raise Malformed("tool list must be a list")
     if not isinstance(manifests, list) or not manifests:
         raise Malformed("manifests must be a non-empty list")
-    published: dict[str, dict[str, Any]] = {}
+    published: dict[str, tuple[str, dict[str, Any]]] = {}
     for manifest in manifests:
         verified = verify_tool_manifest(
             manifest,
@@ -240,11 +257,17 @@ def verify_published_tool_list(
             revoked=revoked,
             max_future_skew=max_future_skew,
         )
+        service_id = verified["service_id"]
         for entry in verified["tools"]:
             name = entry["name"]
             if name in published:
-                raise Malformed(f"function {name!r} is published by more than one manifest")
-            published[name] = entry
+                prev_service_id, prev_entry = published[name]
+                if not _same_published_entry(prev_service_id, prev_entry, service_id, entry):
+                    raise Malformed(
+                        f"function {name!r} is published with conflicting definitions across manifests"
+                    )
+                continue
+            published[name] = (service_id, entry)
     if not defs:
         return defs
     fmt = _require_format(format) if format is not None else _detect_format(defs)
@@ -254,9 +277,10 @@ def verify_published_tool_list(
         if name in seen:
             raise Malformed("tool list repeats a function name")
         seen.add(name)
-        entry = published.get(name)
-        if entry is None:
+        found = published.get(name)
+        if found is None:
             raise UnknownTool(f"function {name!r} is not in a signed manifest")
+        _service_id, entry = found
         if description != entry["description"]:
             raise ToolPoisoned("tool description does not match the signed manifest")
         if json_digest(schema) != json_digest(entry["input_schema"]):
@@ -272,6 +296,23 @@ def verify_published_tool_list(
         if not same_digest(digest, entry["binding_digest"]):
             raise ToolPoisoned("tool list does not match the signed manifest binding digest")
     return defs
+
+
+def _same_published_entry(
+    left_service: str,
+    left: dict[str, Any],
+    right_service: str,
+    right: dict[str, Any],
+) -> bool:
+    return (
+        left_service == right_service
+        and same_digest(left["binding_digest"], right["binding_digest"])
+        and left["description"] == right["description"]
+        and json_digest(left["input_schema"]) == json_digest(right["input_schema"])
+        and same_digest(left["code_sha256"], right["code_sha256"])
+        and same_digest(left["bytecode_sha256"], right["bytecode_sha256"])
+        and same_digest(left["consts_sha256"], right["consts_sha256"])
+    )
 
 
 def published_binding_digest(manifest: dict[str, Any], name: str) -> str:

@@ -75,6 +75,7 @@ def publish_service(
         epoch=anchor.epoch,
         not_before=now - timedelta(seconds=1),
         expires_at=now + timedelta(hours=1),
+        role="server",
     )
     verifier = FunctionVerifier(
         registry=registry,

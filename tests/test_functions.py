@@ -135,12 +135,14 @@ class World:
             self.registry,
             subject_id="ledger-server",
             subject_public_key=public_key_b64u(self.server_key),
+            role="server",
             **common,
         )
         self.caller_cert = issue_function_capcert(
             self.registry,
             subject_id="ledger-client",
             subject_public_key=public_key_b64u(self.caller_key),
+            role="caller",
             **common,
         )
         self.caller = FunctionCaller(
@@ -403,11 +405,13 @@ def test_unknown_function_is_refused() -> None:
     server_cert = issue_capcert(
         subject_id="ledger-server",
         subject_public_key=public_key_b64u(world.server_key),
+        role="server",
         **kwargs,
     )
     caller_cert = issue_capcert(
         subject_id="ledger-client",
         subject_public_key=public_key_b64u(world.caller_key),
+        role="caller",
         **kwargs,
     )
     verifier = FunctionVerifier(
@@ -425,6 +429,7 @@ def test_unknown_function_is_refused() -> None:
         scopes=["ledger.read"],
         arguments={},
         tool_digest=fake,
+        audience="ledger-server",
         now=world.clock(),
     )
     request = {"v": FUNCTIONS_VERSION, "name": "admin_wipe", "arguments": {}, "hop": hop}

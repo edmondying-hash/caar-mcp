@@ -11,6 +11,7 @@ carries a ``caar.receipt/v0`` signed by the server subject key.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -20,11 +21,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from caar_mcp.binding import tool_binding_digest
 from caar_mcp.canonical import canonicalize, json_digest
-from caar_mcp.capcert import TrustAnchor, verify_capcert
+from caar_mcp.capcert import ROLE_CALLER, ROLE_SERVER, TrustAnchor, verify_capcert
 from caar_mcp.errors import (
     CaarError,
     CapCertKeyMismatch,
     Malformed,
+    ManifestExpired,
     ReceiptInvalid,
     ScopeViolation,
     ToolPoisoned,
@@ -120,6 +122,7 @@ class FunctionCaller:
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
         revoked: set[str] | None = None,
+        require_role: bool = False,
     ) -> None:
         if not isinstance(private_key, Ed25519PrivateKey):
             raise Malformed("caller private_key must be an Ed25519 private key")
@@ -134,10 +137,25 @@ class FunctionCaller:
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
         self._revoked = revoked
-        caller = verify_capcert(capcert, anchor, self._now(), revoked=revoked)
+        self._require_role = require_role
+        caller = verify_capcert(
+            capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_CALLER,
+            require_role=require_role,
+        )
         if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
             raise CapCertKeyMismatch("caller signing key is not the CapCert subject")
-        verify_capcert(server_capcert, anchor, self._now(), revoked=revoked)
+        verify_capcert(
+            server_capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_SERVER,
+            require_role=require_role,
+        )
 
     def sign_call(
         self,
@@ -152,7 +170,14 @@ class FunctionCaller:
             raise Malformed("function arguments must be a JSON object")
         arguments = copy.deepcopy(arguments)
         now = self._now()
-        server = verify_capcert(self._server_capcert, self._anchor, now, revoked=self._revoked)
+        server = verify_capcert(
+            self._server_capcert,
+            self._anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+            require_role=self._require_role,
+        )
         if name not in server["allowed_tools"]:
             raise ScopeViolation(f"function {name!r} is not in the CapCert allowed_tools")
         pinned = server["tool_digests"].get(name)
@@ -168,8 +193,10 @@ class FunctionCaller:
             tool_digest=pinned,
             now=now,
             ttl=self._hop_ttl,
+            audience=server["subject_id"],
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
+            require_role=self._require_role,
         )
         return {
             "v": FUNCTIONS_VERSION,
@@ -209,7 +236,14 @@ class FunctionCaller:
             raise Malformed("is_error must be a boolean")
         wire = function_result_wire(response.get("result"), is_error=is_error)
         now = self._now()
-        server = verify_capcert(self._server_capcert, self._anchor, now, revoked=self._revoked)
+        server = verify_capcert(
+            self._server_capcert,
+            self._anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+            require_role=self._require_role,
+        )
         receipt = response.get("receipt")
         if not isinstance(receipt, dict):
             raise ReceiptInvalid("function response is missing a receipt")
@@ -245,6 +279,7 @@ class FunctionVerifier:
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
         revoked: set[str] | None = None,
+        require_role: bool = False,
     ) -> None:
         if not isinstance(registry, FunctionRegistry):
             raise Malformed("registry must be a FunctionRegistry")
@@ -261,10 +296,21 @@ class FunctionVerifier:
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
         self._revoked = revoked
+        self._require_role = require_role
         self._published_manifest: dict[str, Any] | None = None
-        server = verify_capcert(server_capcert, anchor, self._now(), revoked=revoked)
+        self._published_manifest_service_id: str | None = None
+        self._published_manifest_ttl: timedelta = DEFAULT_MANIFEST_TTL
+        server = verify_capcert(
+            server_capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_SERVER,
+            require_role=require_role,
+        )
         if not same_public_key(server["subject_public_key"], public_key_b64u(server_private_key)):
             raise CapCertKeyMismatch("server signing key is not the CapCert subject")
+        self._server_subject_id = server["subject_id"]
 
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         """Verify ``request`` and call the function. Failures raise ``CaarError``.
@@ -281,16 +327,29 @@ class FunctionVerifier:
             now=now,
             nonce_cache=self.nonce_store,
             arguments=arguments,
+            expected_audience=self._server_subject_id,
+            require_role=self._require_role,
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
             revoked=self._revoked,
         )
         if name != verified.tool_name:
             raise ScopeViolation("function name does not match the signed hop")
-        server = verify_capcert(self.server_capcert, self.anchor, now, revoked=self._revoked)
+        server = verify_capcert(
+            self.server_capcert,
+            self.anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+            require_role=self._require_role,
+        )
         # Call the same object the live digest just covered.
         fn = self._enforce(server, verified, now)
-        value = fn(**arguments)
+        try:
+            bound = inspect.signature(fn).bind(**arguments)
+        except TypeError as exc:
+            raise Malformed(f"arguments do not match function signature: {exc}") from exc
+        value = fn(*bound.args, **bound.kwargs)
         wire = function_result_wire(value, is_error=False)
         receipt = sign_receipt(
             private_key=self._server_private_key,
@@ -341,7 +400,14 @@ class FunctionVerifier:
         pin. A later code swap does not rewrite this document.
         """
         now = self._now()
-        server = verify_capcert(self.server_capcert, self.anchor, now, revoked=self._revoked)
+        server = verify_capcert(
+            self.server_capcert,
+            self.anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+            require_role=True,
+        )
         manifest = sign_tool_manifest(
             private_key=self._server_private_key,
             capcert=self.server_capcert,
@@ -353,11 +419,59 @@ class FunctionVerifier:
             revoked=self._revoked,
         )
         self._published_manifest = manifest
+        self._published_manifest_service_id = service_id
+        self._published_manifest_ttl = ttl
         return manifest
 
-    def published_manifest(self) -> dict[str, Any] | None:
-        """The manifest last published by this process, or ``None``."""
-        return self._published_manifest
+    def published_manifest(self, *, refresh_if_expired: bool = False) -> dict[str, Any] | None:
+        """The manifest last published by this process, or ``None``.
+
+        When ``refresh_if_expired`` is True and the last published manifest has
+        expired while ``server_capcert`` is still valid, this re-signs a fresh
+        manifest if and only if the live registry still matches the CapCert pin
+        and the previous published pin.
+        """
+        if self._published_manifest is None:
+            return None
+        if not refresh_if_expired:
+            return self._published_manifest
+        now = self._now()
+        try:
+            verify_tool_manifest(
+                self._published_manifest,
+                anchor=self.anchor,
+                now=now,
+                revoked=self._revoked,
+                max_future_skew=self._max_future_skew,
+                check_expiry=True,
+            )
+            return self._published_manifest
+        except ManifestExpired:
+            # Verify CapCert validity and previous manifest integrity before refreshing.
+            previous = verify_tool_manifest(
+                self._published_manifest,
+                anchor=self.anchor,
+                now=now,
+                revoked=self._revoked,
+                max_future_skew=self._max_future_skew,
+                check_expiry=False,
+            )
+            for entry in previous["tools"]:
+                spec = self.registry.get(entry["name"])
+                live = tool_binding_digest(
+                    name=spec.name,
+                    description=spec.description,
+                    input_schema=spec.parameters,
+                    fn=spec.fn,
+                )
+                if not same_digest(entry["binding_digest"], live):
+                    raise ToolPoisoned(
+                        "live function does not match the published manifest binding digest"
+                    ) from None
+            return self.publish_manifest(
+                service_id=self._published_manifest_service_id,
+                ttl=self._published_manifest_ttl,
+            )
 
     def _enforce(self, server: dict[str, Any], hop: VerifiedHop, now: datetime) -> Callable[..., Any]:
         spec = self.registry.get(hop.tool_name)
@@ -376,12 +490,16 @@ class FunctionVerifier:
         )
         if self._published_manifest is not None:
             # Re-verify so a mutated in-memory document cannot change the pin.
+            # Skip manifest TTL here: server_capcert is still checked with full
+            # expiry and revocation, so calls do not break after 1h while the
+            # service cert is valid.
             manifest = verify_tool_manifest(
                 self._published_manifest,
                 anchor=self.anchor,
                 now=now,
                 revoked=self._revoked,
                 max_future_skew=self._max_future_skew,
+                check_expiry=False,
             )
             published = published_binding_digest(manifest, hop.tool_name)
             if not same_digest(published, live):

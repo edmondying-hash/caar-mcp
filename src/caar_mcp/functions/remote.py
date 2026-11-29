@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from caar_mcp.errors import Malformed
+from caar_mcp.errors import CaarError, Malformed
 from caar_mcp.functions.dispatch import FUNCTIONS_VERSION, FunctionVerifier
 
 MAX_HTTP_BODY = 1_048_576
@@ -80,7 +80,10 @@ def function_asgi_app(verifier: FunctionVerifier) -> Any:
         raw = b""
         while True:
             message = await receive()
-            if message.get("type") != "http.request":
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
+                return
+            if msg_type != "http.request":
                 continue
             raw += message.get("body", b"")
             if len(raw) > MAX_HTTP_BODY:
@@ -152,7 +155,10 @@ def get_manifest(url: str, *, timeout: float = 5.0) -> tuple[int, dict[str, Any]
 
 
 def _manifest_response(verifier: FunctionVerifier) -> tuple[int, dict[str, Any]]:
-    manifest = verifier.published_manifest()
+    try:
+        manifest = verifier.published_manifest(refresh_if_expired=True)
+    except CaarError as exc:
+        return 503, boundary_error(exc.code, str(exc))
     if manifest is None:
         return 404, boundary_error("malformed", "no tool manifest has been published")
     return 200, manifest
