@@ -124,3 +124,15 @@ class UnknownTool(CaarError):
     """A model-facing tool is not in any signed manifest."""
 
     code = "unknown_tool"
+
+
+class AudienceMismatch(CaarError):
+    """Hop ``audience`` does not match the verifying server."""
+
+    code = "audience_mismatch"
+
+
+class RoleViolation(CaarError):
+    """CapCert ``role`` does not match the role required by this verifier."""
+
+    code = "role_violation"

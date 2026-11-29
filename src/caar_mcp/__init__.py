@@ -4,6 +4,9 @@ from caar_mcp.binding import tool_binding_digest, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest
 from caar_mcp.capcert import (
     DEFAULT_CAPCERT_LIFETIME,
+    ROLE_CALLER,
+    ROLE_SERVER,
+    VALID_ROLES,
     TrustAnchor,
     issue_capcert,
     load_revocation_list,
@@ -42,8 +45,11 @@ __all__ = [
     "FunctionVerifier",
     "MemoryNonceStore",
     "NonceCache",
+    "ROLE_CALLER",
+    "ROLE_SERVER",
     "SqliteNonceStore",
     "TrustAnchor",
+    "VALID_ROLES",
     "VerifiedHop",
     "args_digest",
     "attested_function",

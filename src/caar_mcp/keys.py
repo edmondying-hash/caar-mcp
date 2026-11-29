@@ -137,7 +137,9 @@ def write_issuer_keypair(
         encryption_algorithm=BestAvailableEncryption(password),
     )
     destination = Path(private_path)
-    destination.write_bytes(private_pem)
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(private_pem)
     os.chmod(destination, 0o600)
     public_destination = Path(public_path) if public_path is not None else destination.with_suffix(".pub.pem")
     write_issuer_public_key(private_key.public_key(), public_destination)

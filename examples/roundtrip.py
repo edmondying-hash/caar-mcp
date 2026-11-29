@@ -65,6 +65,7 @@ async def main() -> None:
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
         tool_digests={"ledger_balance": digest},
+        role="server",
     )
     client_cert = issue_capcert(
         issuer_private_key=issuer,
@@ -76,6 +77,7 @@ async def main() -> None:
         expires_at=expires_at,
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
+        role="caller",
     )
     server.middleware.append(
         caar_server_middleware(
