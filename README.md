@@ -158,7 +158,7 @@ A hop's signed `issued_at` must be no older than 300 seconds and no more than 30
 
 * **Root key custody.** Load the issuer private key from the encrypted PEM (created atomically with `0o600` permissions by `caar_mcp.keygen`). Do not call `generate_private_key()` on server start. The passphrase is an environment variable; the process still sees the decrypted key in memory after load. An HSM, TPM, or KMS for that root key is still out of scope. The server receipt key is a separate subject key and has the same limit.
 
-* **Roles and audience.** Issue CapCerts with explicit `role="server"` or `role="caller"` (strict verifiers pass `require_role=True`; `caar.tool-manifest/v0` always requires `role="server"`). Hops bind `audience` to the target server's `subject_id` so a captured hop cannot be replayed against another server (`audience_mismatch`).
+* **Roles and audience.** Every CapCert requires an explicit `role="server"` or `role="caller"` (`malformed` if absent/invalid, `role_violation` on mismatch). Every hop requires `audience` bound to the target server's `subject_id` so a captured hop cannot be replayed against another server (`audience_mismatch`).
 
 * **Replay store.** `SqliteNonceStore` records nonces in a local SQLite file (WAL, primary key on the nonce, indexed `issued_at`, reusable lock-guarded connection) and rejects a replay after a process restart on that file. `NonceCache` / `MemoryNonceStore` is still RAM only. `verify_hop` refuses a store whose `.window` is shorter than `freshness_window`. Neither store is shared across servers. A shared Redis (or anything like it) is out of scope. The file is only as durable as the disk it sits on, and two processes on one file rely on SQLite's lock, not on a cluster.
 

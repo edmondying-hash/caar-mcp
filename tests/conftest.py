@@ -13,6 +13,8 @@ from caar_mcp import (
     AttestedTools,
     CaarClientMiddleware,
     NonceCache,
+    ROLE_CALLER,
+    ROLE_SERVER,
     TrustAnchor,
     caar_server_middleware,
     generate_private_key,
@@ -94,6 +96,7 @@ class Harness:
             allowed_tools=["ledger_balance"],
             allowed_scopes=["ledger.read"],
             tool_digests={"ledger_balance": self.digest},
+            role=ROLE_SERVER,
         )
         self.client_cert = issue_capcert(
             issuer_private_key=self.issuer_key,
@@ -105,6 +108,7 @@ class Harness:
             expires_at=expires_at,
             allowed_tools=["ledger_balance"],
             allowed_scopes=["ledger.read"],
+            role=ROLE_CALLER,
         )
         self.nonce_cache = NonceCache()
         self.server.middleware.append(

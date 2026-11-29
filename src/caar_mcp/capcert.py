@@ -51,6 +51,7 @@ _CAPCERT_REQUIRED = frozenset(
         "issuer_id",
         "subject_id",
         "subject_public_key",
+        "role",
         "epoch",
         "not_before",
         "allowed_tools",
@@ -58,7 +59,7 @@ _CAPCERT_REQUIRED = frozenset(
         "tool_digests",
     }
 )
-_CAPCERT_OPTIONAL = frozenset({"not_after", "expires_at", "role", "issuer_public_key"})
+_CAPCERT_OPTIONAL = frozenset({"not_after", "expires_at", "issuer_public_key"})
 _CAPCERT_ALLOWED = _CAPCERT_REQUIRED | _CAPCERT_OPTIONAL
 
 
@@ -100,9 +101,9 @@ def issue_capcert(
     lifetime: timedelta = DEFAULT_CAPCERT_LIFETIME,
     allowed_tools: list[str],
     allowed_scopes: list[str],
+    role: str,
     tool_digests: dict[str, str] | None = None,
     cert_id: str | None = None,
-    role: str | None = None,
 ) -> dict[str, Any]:
     """Sign a CapCert with the issuer key. The subject key is inside the signed body."""
     if not isinstance(issuer_private_key, Ed25519PrivateKey):
@@ -113,7 +114,7 @@ def issue_capcert(
         raise Malformed("subject_id must be a non-empty string")
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
         raise Malformed("epoch must be a non-negative integer")
-    if role is not None and (not isinstance(role, str) or role not in VALID_ROLES):
+    if not isinstance(role, str) or role not in VALID_ROLES:
         raise Malformed("CapCert role must be 'caller' or 'server'")
     # Reject a key we cannot load. The bytes are what the signature covers.
     load_public_key(subject_public_key)
@@ -130,6 +131,7 @@ def issue_capcert(
         "issuer_id": issuer_id,
         "subject_id": subject_id,
         "subject_public_key": subject_public_key,
+        "role": role,
         "epoch": epoch,
         "not_before": format_time(not_before),
         "not_after": format_time(end),
@@ -140,8 +142,6 @@ def issue_capcert(
         "allowed_scopes": scopes,
         "tool_digests": digests,
     }
-    if role is not None:
-        body["role"] = role
     if not isinstance(body["cert_id"], str) or not body["cert_id"]:
         raise Malformed("cert_id must be a non-empty string")
     signed = dict(body)
@@ -202,7 +202,6 @@ def verify_capcert(
     *,
     revoked: set[str] | None = None,
     expected_role: str | None = None,
-    require_role: bool = False,
 ) -> dict[str, Any]:
     """Verify ``cert`` under ``anchor``. Returns a deep copy of the document.
 
@@ -240,15 +239,10 @@ def verify_capcert(
         raise CapCertNotYetValid("CapCert is not yet valid")
     if now >= end:
         raise CapCertExpired("CapCert is expired")
-    if expected_role is not None:
-        actual_role = body.get("role")
-        if actual_role is None:
-            if require_role:
-                raise RoleViolation(f"CapCert is missing required role {expected_role!r}")
-        elif actual_role != expected_role:
-            raise RoleViolation(
-                f"CapCert role {actual_role!r} does not match expected role {expected_role!r}"
-            )
+    if expected_role is not None and body["role"] != expected_role:
+        raise RoleViolation(
+            f"CapCert role {body['role']!r} does not match expected role {expected_role!r}"
+        )
     verified = dict(body)
     verified["signature"] = signature
     return verified
@@ -258,6 +252,9 @@ def _check_shape(body: dict[str, Any]) -> None:
     unknown = set(body) - _CAPCERT_ALLOWED
     if unknown:
         raise Malformed(f"CapCert has unknown fields: {', '.join(sorted(unknown))}")
+    missing = _CAPCERT_REQUIRED - set(body)
+    if missing:
+        raise Malformed(f"CapCert is missing required fields: {', '.join(sorted(missing))}")
     if body.get("v") != CAPCERT_VERSION:
         raise Malformed("unsupported CapCert version")
     for field in ("cert_id", "issuer_id", "subject_id", "subject_public_key"):
@@ -267,10 +264,9 @@ def _check_shape(body: dict[str, Any]) -> None:
     epoch = body.get("epoch")
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
         raise Malformed("CapCert epoch must be a non-negative integer")
-    if "role" in body:
-        role = body["role"]
-        if not isinstance(role, str) or role not in VALID_ROLES:
-            raise Malformed("CapCert role must be 'caller' or 'server'")
+    role = body.get("role")
+    if not isinstance(role, str) or role not in VALID_ROLES:
+        raise Malformed("CapCert role must be 'caller' or 'server'")
     tools = body.get("allowed_tools")
     scopes = body.get("allowed_scopes")
     if tools != _string_set(tools, what="allowed_tools"):

@@ -237,19 +237,15 @@ def test_function_verifier_rejects_cross_server_hop_replay() -> None:
         verifier_b.dispatch(request_for_a)
     assert raised.value.code == "audience_mismatch"
 
-    # Missing audience is also rejected when expected_audience is set.
-    no_aud_hop = sign_hop(
-        private_key=caller_key,
-        capcert=caller_cert,
-        anchor=anchor,
-        tool_name="ledger_balance",
-        scopes=["ledger.read"],
-        arguments={"account": "acct-100"},
-        tool_digest=server_b_cert["tool_digests"]["ledger_balance"],
-        now=clock(),
-    )
+    # Hand-crafted signed hop missing audience fails closed as Malformed.
+    stripped_body = {
+        k: v
+        for k, v in request_for_a["hop"].items()
+        if k not in ("audience", "hop_signature")
+    }
+    no_aud_hop = resign(stripped_body, caller_key, "hop_signature")
     assert "audience" not in no_aud_hop
-    with pytest.raises(AudienceMismatch):
+    with pytest.raises(Malformed) as raised_malformed:
         verifier_b.dispatch(
             {
                 "v": FUNCTIONS_VERSION,
@@ -257,6 +253,21 @@ def test_function_verifier_rejects_cross_server_hop_replay() -> None:
                 "arguments": {"account": "acct-100"},
                 "hop": no_aud_hop,
             }
+        )
+    assert raised_malformed.value.code == "malformed"
+
+    # sign_hop refuses an empty audience string.
+    with pytest.raises(Malformed):
+        sign_hop(
+            private_key=caller_key,
+            capcert=caller_cert,
+            anchor=anchor,
+            tool_name="ledger_balance",
+            scopes=["ledger.read"],
+            arguments={"account": "acct-100"},
+            tool_digest=server_b_cert["tool_digests"]["ledger_balance"],
+            audience="",
+            now=clock(),
         )
 
 
@@ -387,18 +398,9 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
         tool_digests={"ledger_balance": digest},
         role=ROLE_CALLER,
     )
-    roleless_cert = issue_capcert(
-        issuer_private_key=issuer,
-        issuer_id=anchor.issuer_id,
-        subject_id="legacy-v02",
-        subject_public_key=public_key_b64u(server_key),
-        epoch=1,
-        not_before=not_before,
-        expires_at=expires_at,
-        allowed_tools=["ledger_balance"],
-        allowed_scopes=["ledger.read"],
-        tool_digests={"ledger_balance": digest},
-    )
+    # Hand-crafted signed CapCert with role stripped is always rejected as Malformed.
+    roleless_body = {k: v for k, v in server_cert.items() if k not in ("role", "signature")}
+    roleless_cert = resign(roleless_body, issuer, "signature")
 
     # Server cert cannot sign a caller hop.
     with pytest.raises(RoleViolation) as raised:
@@ -410,6 +412,7 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
             scopes=["ledger.read"],
             arguments={"account": "acct-100"},
             tool_digest=digest,
+            audience="ledger-server",
             now=clock(),
         )
     assert raised.value.code == "role_violation"
@@ -423,6 +426,7 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
         scopes=["ledger.read"],
         arguments={"account": "acct-100"},
         tool_digest=digest,
+        audience="ledger-server",
         now=clock(),
     )
     forged_server_hop = resign(legit_hop, server_key, "hop_signature", capcert=server_cert)
@@ -483,7 +487,7 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
             now=clock,
         )
 
-    # Caller cert or roleless cert cannot sign or verify a tool manifest.
+    # Caller cert cannot sign or verify a tool manifest; roleless cert is Malformed.
     with pytest.raises(RoleViolation):
         sign_tool_manifest(
             private_key=caller_key,
@@ -493,13 +497,13 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
             service_id="ledger-client",
             now=clock(),
         )
-    with pytest.raises(RoleViolation):
+    with pytest.raises(Malformed):
         sign_tool_manifest(
             private_key=server_key,
             capcert=roleless_cert,
             anchor=anchor,
             registry=registry,
-            service_id="legacy-v02",
+            service_id="ledger-server",
             now=clock(),
         )
 
@@ -522,18 +526,18 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
     with pytest.raises(RoleViolation):
         verify_tool_manifest(caller_manifest, anchor=anchor, now=clock())
 
-    # require_role=True rejects roleless v0.2 certs.
-    verify_capcert(roleless_cert, anchor, clock(), expected_role=ROLE_SERVER, require_role=False)
-    with pytest.raises(RoleViolation):
-        verify_capcert(roleless_cert, anchor, clock(), expected_role=ROLE_SERVER, require_role=True)
-    with pytest.raises(RoleViolation):
+    # Roleless certs are unconditionally rejected by verify_capcert and FunctionVerifier.
+    with pytest.raises(Malformed):
+        verify_capcert(roleless_cert, anchor, clock())
+    with pytest.raises(Malformed):
+        verify_capcert(roleless_cert, anchor, clock(), expected_role=ROLE_SERVER)
+    with pytest.raises(Malformed):
         FunctionVerifier(
             registry=registry,
             anchor=anchor,
             server_private_key=server_key,
             server_capcert=roleless_cert,
             now=clock,
-            require_role=True,
         )
 
     # Invalid role strings are rejected with Malformed.
@@ -922,6 +926,7 @@ def test_unknown_fields_rejected_on_capcert_and_hop() -> None:
         scopes=["ledger.read"],
         arguments={"account": "acct-100"},
         tool_digest=digest,
+        audience="ledger-server",
         now=NOW,
     )
     extra_hop = resign(hop, caller_key, "hop_signature", unexpected_field=123)
@@ -1017,6 +1022,7 @@ def test_verify_hop_rejects_nonce_store_shorter_than_freshness_window(tmp_path: 
         scopes=["ledger.read"],
         arguments={"account": "acct-100"},
         tool_digest=digest,
+        audience="ledger-server",
         now=NOW,
     )
     short_mem = MemoryNonceStore(window=timedelta(seconds=60), now=lambda: NOW)

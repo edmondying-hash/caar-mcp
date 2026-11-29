@@ -217,7 +217,7 @@ and requires it to equal both `binding_digest` and `capcert.tool_digests[name]`.
 * the description string and the schema (JCS equality) must match the manifest entry (`tool_poisoned`)
 * the digest recomputed from those list fields and the manifest's code commitment must match the entry
 
-The CapCert is verified first: issuer key, epoch, revocation (`revoked`), role (`expected_role="server", require_role=True`, raising `role_violation` for a caller or roleless cert), and the certificate window (`capcert_expired`, `capcert_not_yet_valid`, `capcert_signature_invalid`, `capcert_key_mismatch`). The manifest signature is then checked under that certificate's subject key (`manifest_signature_invalid`). A bad issuer fails on the certificate, before the manifest signature is treated as the caller's key.
+The CapCert is verified first: issuer key, epoch, revocation (`revoked`), role (`expected_role="server"`, raising `role_violation` for a caller cert or `malformed` if `role` is missing/invalid), and the certificate window (`capcert_expired`, `capcert_not_yet_valid`, `capcert_signature_invalid`, `capcert_key_mismatch`). The manifest signature is then checked under that certificate's subject key (`manifest_signature_invalid`). A bad issuer fails on the certificate, before the manifest signature is treated as the caller's key.
 
 At call time, after `publish_manifest`, `FunctionVerifier` re-verifies the stored manifest with `check_expiry=False` (still enforcing full CapCert validity and revocation) and recomputes the live binding digest, refusing the call when it differs from the published entry (`tool_poisoned`). Valid calls therefore keep working after the 1-hour manifest TTL while `server_capcert` is still valid, yet any code swap after publication is still refused. On `GET /manifest`, `published_manifest(refresh_if_expired=True)` transparently re-signs a fresh manifest if the previous one expired and live code still matches both the CapCert and previous published pin; if live code drifted, `GET /manifest` refuses with HTTP 503 and `caar_code="tool_poisoned"` instead of serving an expired or poisoned manifest.
 
@@ -232,8 +232,8 @@ This HTTP server does not terminate TLS and does not authenticate the connection
 | `caar_code` | When |
 | --- | --- |
 | `tool_poisoned` | Listing or manifest description, schema, or binding digest does not match the pin; live function differs from the published manifest or the CapCert |
-| `audience_mismatch` | Hop `audience` is missing or does not match the verifying server's `subject_id` |
-| `role_violation` | CapCert `role` does not match the required role (`caller` vs. `server`), or missing when `require_role=True` (always required on manifests) |
+| `audience_mismatch` | Hop `audience` does not match the verifying server's `subject_id` |
+| `role_violation` | CapCert `role` does not match the required role (`caller` vs. `server`) |
 | `unknown_tool` | Model-facing name is not in any signed manifest |
 | `manifest_signature_invalid` | Manifest signature was not made by the service CapCert subject key |
 | `manifest_expired` | Manifest `not_after` has passed |

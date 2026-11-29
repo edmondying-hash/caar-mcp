@@ -128,7 +128,6 @@ def sign_tool_manifest(
         now,
         revoked=revoked,
         expected_role=ROLE_SERVER,
-        require_role=True,
     )
     if not same_public_key(verified["subject_public_key"], public_key_b64u(private_key)):
         raise CapCertKeyMismatch("manifest signing key is not the CapCert subject")
@@ -191,7 +190,6 @@ def verify_tool_manifest(
         now,
         revoked=revoked,
         expected_role=ROLE_SERVER,
-        require_role=True,
     )
     service_id = body.get("service_id")
     if not isinstance(service_id, str) or not service_id:

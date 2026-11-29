@@ -122,7 +122,6 @@ class FunctionCaller:
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
         revoked: set[str] | None = None,
-        require_role: bool = False,
     ) -> None:
         if not isinstance(private_key, Ed25519PrivateKey):
             raise Malformed("caller private_key must be an Ed25519 private key")
@@ -137,14 +136,12 @@ class FunctionCaller:
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
         self._revoked = revoked
-        self._require_role = require_role
         caller = verify_capcert(
             capcert,
             anchor,
             self._now(),
             revoked=revoked,
             expected_role=ROLE_CALLER,
-            require_role=require_role,
         )
         if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
             raise CapCertKeyMismatch("caller signing key is not the CapCert subject")
@@ -154,7 +151,6 @@ class FunctionCaller:
             self._now(),
             revoked=revoked,
             expected_role=ROLE_SERVER,
-            require_role=require_role,
         )
 
     def sign_call(
@@ -176,7 +172,6 @@ class FunctionCaller:
             now,
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
-            require_role=self._require_role,
         )
         if name not in server["allowed_tools"]:
             raise ScopeViolation(f"function {name!r} is not in the CapCert allowed_tools")
@@ -196,7 +191,6 @@ class FunctionCaller:
             audience=server["subject_id"],
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
-            require_role=self._require_role,
         )
         return {
             "v": FUNCTIONS_VERSION,
@@ -242,7 +236,6 @@ class FunctionCaller:
             now,
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
-            require_role=self._require_role,
         )
         receipt = response.get("receipt")
         if not isinstance(receipt, dict):
@@ -279,7 +272,6 @@ class FunctionVerifier:
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
         revoked: set[str] | None = None,
-        require_role: bool = False,
     ) -> None:
         if not isinstance(registry, FunctionRegistry):
             raise Malformed("registry must be a FunctionRegistry")
@@ -296,7 +288,6 @@ class FunctionVerifier:
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
         self._revoked = revoked
-        self._require_role = require_role
         self._published_manifest: dict[str, Any] | None = None
         self._published_manifest_service_id: str | None = None
         self._published_manifest_ttl: timedelta = DEFAULT_MANIFEST_TTL
@@ -306,7 +297,6 @@ class FunctionVerifier:
             self._now(),
             revoked=revoked,
             expected_role=ROLE_SERVER,
-            require_role=require_role,
         )
         if not same_public_key(server["subject_public_key"], public_key_b64u(server_private_key)):
             raise CapCertKeyMismatch("server signing key is not the CapCert subject")
@@ -328,7 +318,6 @@ class FunctionVerifier:
             nonce_cache=self.nonce_store,
             arguments=arguments,
             expected_audience=self._server_subject_id,
-            require_role=self._require_role,
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
             revoked=self._revoked,
@@ -341,7 +330,6 @@ class FunctionVerifier:
             now,
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
-            require_role=self._require_role,
         )
         # Call the same object the live digest just covered.
         fn = self._enforce(server, verified, now)
@@ -406,7 +394,6 @@ class FunctionVerifier:
             now,
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
-            require_role=True,
         )
         manifest = sign_tool_manifest(
             private_key=self._server_private_key,

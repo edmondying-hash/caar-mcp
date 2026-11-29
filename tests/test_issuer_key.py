@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from caar_mcp import (
+    ROLE_CALLER,
     TrustAnchor,
     generate_private_key,
     issue_capcert,
@@ -59,6 +60,7 @@ def test_verifier_uses_the_public_key_only(tmp_path: Path) -> None:
         not_after=NOW + timedelta(hours=1),
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
+        role=ROLE_CALLER,
     )
     del issuer
     anchor = TrustAnchor("caar-root", load_issuer_public_key(public_path), epoch=1)

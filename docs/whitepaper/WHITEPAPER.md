@@ -175,7 +175,7 @@ A CapCert (`caar.capcert/v0`) is a JSON document signed by the issuer. It states
 
 Key properties:
 
-- **Role separation.** An optional signed `role` field takes `"caller"` or `"server"` (`ROLE_CALLER`, `ROLE_SERVER`). Verifiers check `expected_role="caller"` on hop certificates and `expected_role="server"` on server certificates, rejecting mismatches with `role_violation`. For backward compatibility with roleless v0.2 certificates, `require_role` defaults to `False` on MCP middleware and `FunctionCaller`/`FunctionVerifier` (strict deployments set `require_role=True`). On `caar.tool-manifest/v0` (new in v0.4), `expected_role="server"` and `require_role=True` are always enforced so neither a caller certificate nor a roleless certificate can sign a valid tool manifest.
+- **Role separation.** A required signed `role` field takes `"caller"` or `"server"` (`ROLE_CALLER`, `ROLE_SERVER`); certificates omitting `role` or carrying any other value are rejected as `malformed`. Verifiers unconditionally check `expected_role="caller"` on hop certificates and `expected_role="server"` on server certificates and `caar.tool-manifest/v0`, rejecting mismatches with `role_violation` so neither a server certificate can sign caller hops nor a caller certificate can sign server receipts or tool manifests.
 - **Strict top-level schema.** Unknown top-level fields on a CapCert are rejected with `malformed` (while preserving the explicit `issuer_public_key` mismatch check that yields `capcert_key_mismatch`).
 - **Time bounds.** `not_before` and `not_after` are signed. The default lifetime is 24 hours. The same instant is also written as `expires_at` for backward compatibility; if both are present they must match.
 - **Epoch.** The certificate's `epoch` must equal the verifier's anchor epoch exactly. Raising the epoch invalidates every older certificate, and all verifiers must move together.
@@ -208,9 +208,9 @@ Each tool call carries a **hop** (`caar.hop/v0`), a signed statement by the call
 
 The central rule: **the verification key is the `subject_public_key` inside the issuer-signed CapCert.** If a hop also carries a `signer_public_key` or `public_key` field, that value must equal the subject key or the hop is rejected with `capcert_key_mismatch`. It is never used to verify the signature. Unknown top-level fields on the hop are rejected with `malformed`.
 
-A hop contains the full CapCert, so the signature covers which certificate was presented. It binds the tool name, the requested scopes, a digest of the arguments (`args_digest`), the tool's digest as the caller expects it (`tool_digest`), an optional target server identifier (`audience`), a unique `hop_id`, a random `nonce` of at least 128 bits, and its own `issued_at` and `expires_at`. A hop cannot outlive the CapCert that authorizes it.
+A hop contains the full CapCert, so the signature covers which certificate was presented. It binds the tool name, the requested scopes, a digest of the arguments (`args_digest`), the tool's digest as the caller expects it (`tool_digest`), the required target server identifier (`audience`), a unique `hop_id`, a random `nonce` of at least 128 bits, and its own `issued_at` and `expires_at`. A hop cannot outlive the CapCert that authorizes it.
 
-**Target / audience binding.** Both `CaarClientMiddleware.build_meta` and `FunctionCaller.sign_call` set `audience` to the target server CapCert's `subject_id`. Both `caar_server_middleware` and `FunctionVerifier.dispatch` pass `expected_audience=server["subject_id"]` to `verify_hop`. If the hop's `audience` is missing or differs, verification fails with `audience_mismatch`. In a delegation chain, `expected_audience` is checked on the leaf hop only, because an ancestor hop may legitimately have targeted an upstream server.
+**Target / audience binding.** Every hop requires a non-empty `audience` string (missing or empty values are rejected with `malformed`). Both `CaarClientMiddleware.build_meta` and `FunctionCaller.sign_call` set `audience` to the target server CapCert's `subject_id`. Both `caar_server_middleware` and `FunctionVerifier.dispatch` pass `expected_audience=server["subject_id"]` to `verify_hop`. If the hop's `audience` differs from `expected_audience`, verification fails with `audience_mismatch`. In a delegation chain, `expected_audience` is checked on the leaf hop only, because an ancestor hop may legitimately have targeted an upstream server.
 
 Because only a digest of the arguments is signed, the arguments themselves travel in the ordinary MCP or function-call request. The server recomputes the digest from the arguments it received and rejects a mismatch (`args_digest_mismatch`). A captured hop therefore cannot be reused with different arguments.
 
@@ -340,7 +340,7 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `cert_id` | Unique id; what a revocation list names |
 | `issuer_id`, `subject_id` | Identifiers of issuer and subject |
 | `subject_public_key` | The key that verifies the subject's hops, receipts, or manifests |
-| `role` | Optional `"caller"` or `"server"` (mandatory `"server"` for `caar.tool-manifest/v0`; enforceable everywhere via `require_role=True`) |
+| `role` | Required `"caller"` or `"server"` (enforced on hops, servers, and `caar.tool-manifest/v0`) |
 | `epoch` | Must equal the verifier's anchor epoch |
 | `not_before`, `not_after` | Signed validity window (default 24 h); `expires_at` is the same instant as `not_after` |
 | `allowed_tools`, `allowed_scopes` | Sorted, unique, exact strings |
@@ -358,7 +358,7 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `tool_name`, `scopes` | Tool called and scopes asserted (sorted, unique) |
 | `args_digest` | SHA-256 of the JCS encoding of the arguments object |
 | `tool_digest` | The tool binding digest the caller expects |
-| `audience` | Optional target server `subject_id`; set by `CaarClientMiddleware` and `FunctionCaller`, checked on the leaf hop by servers |
+| `audience` | Required target server `subject_id`; set by `CaarClientMiddleware` and `FunctionCaller`, checked on the leaf hop by servers |
 | `downstream` | `{allowed_tools, allowed_scopes}` for child calls, or `null` |
 | `parent_hop` | Embedded earlier hop for delegation, or `null` |
 | `hop_signature` | Signature by the CapCert subject key |
@@ -433,12 +433,12 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 | `capcert_epoch_mismatch` | CapCert epoch differs from the anchor epoch |
 | `revoked` | CapCert id is on the revocation list |
 | `capcert_key_mismatch` | Envelope key, `service_id`, or issuer claim does not match the CapCert or anchor |
-| `role_violation` | CapCert `role` does not match the required role (`caller` vs. `server`), or missing when `require_role=True` |
+| `role_violation` | CapCert `role` does not match the required role (`caller` vs. `server`) |
 | `hop_signature_invalid` | Hop signature does not verify under the CapCert subject key |
 | `hop_expired` | The hop's own `expires_at` has passed |
 | `stale` | `issued_at` is older than 300 s |
 | `future` | `issued_at` is more than 30 s ahead |
-| `audience_mismatch` | Hop `audience` is missing or does not match the verifying server's `subject_id` |
+| `audience_mismatch` | Hop `audience` does not match the verifying server's `subject_id` |
 | `replay` | The nonce has already been used |
 | `nonce_cache_full` | In-memory nonce store is full (fails closed) |
 | `scope_violation` | Tool or scope is not granted or not allowed by the server |
@@ -467,7 +467,7 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 | **Tool code or in-memory binding changed** (rug pull, `co_names`, defaults, nested code, closure swap) | Source, bytecode, recursive code metadata, `__defaults__`, `__kwdefaults__`, and `__closure__` are in the digest | `tool_poisoned` | A server operator who disables the verifier, or runtime state outside those bindings (e.g. module globals, C extensions) |
 | **Forged or self-signed CapCert** | Signature checked only against the out-of-band trust anchor; a self-echoed issuer key must match the anchor | `capcert_signature_invalid`, `capcert_key_mismatch` | A compromised issuer key |
 | **Substituted subject key / envelope key trick** | Hop verified only under the CapCert subject key; any envelope key must equal it | `capcert_key_mismatch`, `hop_signature_invalid` | Theft of the subject's private key |
-| **Role confusion** (server cert used as caller hop; caller cert used as server cert or manifest signer) | `role` (`caller`/`server`) verified on hops, servers, and manifests (`require_role=True` mandatory on manifests, opt-in for v0.2 backwards compatibility elsewhere) | `role_violation` | Roleless v0.2 certs when `require_role=False` |
+| **Role confusion** (server cert used as caller hop; caller cert used as server cert or manifest signer) | Required `role` (`caller`/`server`) verified on all CapCerts, hops, servers, and manifests | `role_violation`, `malformed` | None within the protocol (issuer must assign roles accurately) |
 | **Cross-server hop replay** | Hop binds `audience = server.subject_id`; server verifies `expected_audience` on the leaf hop | `audience_mismatch` | Two servers configured with the same `subject_id` without a shared nonce store |
 | **Server impersonation** | Receipt must verify under the pinned server CapCert key and match the hop | `receipt_invalid` | Arguments have already reached the impersonator when the receipt is checked; use an authenticated transport |
 | **Replay of a captured request** | Single-use nonce, 300 s freshness window, store window `>= freshness_window` | `replay`, `stale`, `malformed` | Replay across servers that do not share a nonce store |
@@ -526,8 +526,8 @@ Functional security tests and microbenchmarks were run on Linux (`x86_64`) with 
 | 2 | MCP demo round trip (`examples/roundtrip.py`) | Returns `1280.00` with verified receipt (`status=ok`) |
 | 3 | Plain function-calling HTTP + ASGI round trips and gateway manifests (`examples/function_calling.py`, `examples/gateway_manifests.py`) | Clean lists accepted; poisoned descriptions, hidden schema fields, and extra provider keys refused before exposure (`tool_poisoned`); unknown tools refused (`unknown_tool`) |
 | 4 | Tool **description**, **schema**, or **code** altered after signing (including `co_names`, `__defaults__`, `__kwdefaults__`, nested `CodeType` constants, and `__closure__` cells) | Refused with `tool_poisoned`; call counter stays at zero |
-| 5 | Cross-server hop replay (hop signed for server A sent to server B, or missing `audience`) | Refused with `audience_mismatch` on both MCP middleware and `FunctionVerifier` |
-| 6 | Role separation (server cert used as caller hop; caller cert used as server cert or manifest signer; roleless cert with `require_role=True`) | Refused with `role_violation` |
+| 5 | Cross-server hop replay (hop signed for server A sent to server B) or missing `audience` | Refused with `audience_mismatch` (wrong target) or `malformed` (missing/empty `audience`) on both MCP middleware and `FunctionVerifier` |
+| 6 | Role separation (server cert used as caller hop; caller cert used as server cert or manifest signer; roleless cert) | Refused with `role_violation` (mismatched role) or `malformed` (missing/invalid role) |
 | 7 | Identical request sent twice, including after server process restart (`SqliteNonceStore`) | First accepted, second refused with `replay` |
 | 8 | 20 concurrent OS processes (`multiprocessing` `spawn`) present the same nonce to `SqliteNonceStore` | Exactly 1 accepted, 19 refused (`tests/test_hardening.py`) |
 | 9 | Published manifest expiry after 1 h while 24 h server CapCert remains valid | Valid calls still succeed; swapped code still fails with `tool_poisoned`; `GET /manifest` refreshes when clean (200) and refuses when code drifted (503 `tool_poisoned`) |
@@ -592,7 +592,7 @@ Attestation does not change tools. It wraps the call path. On MCP, a server adds
 ### 8.2 A reasonable rollout
 
 1. **Choose where the issuer lives.** Run it on a separate, locked-down machine. Generate the key with `python -m caar_mcp.keygen` (creates `0o600` encrypted PKCS#8 PEM), passphrase from the environment. Give servers and clients only the public key.
-2. **Issue and pin at build time with explicit roles.** In CI, compute each tool's binding digest and issue server CapCerts (`role="server"`) pinning all served tools and caller CapCerts (`role="caller"`). Enable `require_role=True` once all participants issue v0.4 certificates.
+2. **Issue and pin at build time with explicit roles.** In CI, compute each tool's binding digest and issue server CapCerts (`role="server"`) pinning all served tools and caller CapCerts (`role="caller"`). Every CapCert requires `role` and every hop requires `audience`.
 3. **Start with the tools that matter.** Begin with tools that write data, move money or touch secrets, then widen.
 4. **Keep certificates short-lived.** The default is 24 hours (1 hour for manifests). Shorter is better for high-risk roles. Maintain a revocation list for emergencies.
 5. **Place the replay store deliberately.** Use `SqliteNonceStore` on durable local disk for a single server. Do not share the file between hosts, and keep `store.window >= freshness_window`.

@@ -87,7 +87,6 @@ def caar_server_middleware(
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
     revoked: set[str] | None = None,
-    require_role: bool = False,
 ) -> Callable[..., Awaitable[Any]]:
     """Return middleware that refuses ``tools/call`` unless the hop verifies.
 
@@ -102,7 +101,6 @@ def caar_server_middleware(
         clock(),
         revoked=revoked,
         expected_role=ROLE_SERVER,
-        require_role=require_role,
     )
     if not same_public_key(server_body["subject_public_key"], public_key_b64u(server_private_key)):
         raise ReceiptInvalid("server signing key is not the CapCert subject")
@@ -126,7 +124,6 @@ def caar_server_middleware(
                 nonce_cache=cache,
                 arguments=arguments,
                 expected_audience=server_subject_id,
-                require_role=require_role,
                 max_future_skew=max_future_skew,
                 freshness_window=freshness_window,
                 revoked=revoked,
@@ -137,7 +134,6 @@ def caar_server_middleware(
                 clock(),
                 revoked=revoked,
                 expected_role=ROLE_SERVER,
-                require_role=require_role,
             )
             _enforce_server_policy(attested, server_now, verified)
             result = await call_next(ctx)
@@ -183,7 +179,6 @@ class CaarClientMiddleware:
         hop_ttl: timedelta = timedelta(seconds=60),
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         revoked: set[str] | None = None,
-        require_role: bool = False,
     ) -> None:
         self._private_key = private_key
         self._capcert = capcert
@@ -193,14 +188,12 @@ class CaarClientMiddleware:
         self._hop_ttl = hop_ttl
         self._max_future_skew = max_future_skew
         self._revoked = revoked
-        self._require_role = require_role
         caller = verify_capcert(
             capcert,
             anchor,
             self._now(),
             revoked=revoked,
             expected_role=ROLE_CALLER,
-            require_role=require_role,
         )
         if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
             raise ReceiptInvalid("client signing key is not the CapCert subject")
@@ -210,7 +203,6 @@ class CaarClientMiddleware:
             self._now(),
             revoked=revoked,
             expected_role=ROLE_SERVER,
-            require_role=require_role,
         )
 
     def build_meta(
@@ -228,7 +220,6 @@ class CaarClientMiddleware:
             self._now(),
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
-            require_role=self._require_role,
         )
         pinned = server["tool_digests"].get(tool_name)
         if not isinstance(pinned, str):
@@ -247,7 +238,6 @@ class CaarClientMiddleware:
             parent_hop=parent_hop,
             audience=server["subject_id"],
             max_future_skew=self._max_future_skew,
-            require_role=self._require_role,
         )
         return {"caar": {"v": META_VERSION, "hop": hop}}
 
@@ -296,7 +286,6 @@ class CaarClientMiddleware:
             self._now(),
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
-            require_role=self._require_role,
         )
         receipt = caar.get("receipt")
         if not isinstance(receipt, dict):

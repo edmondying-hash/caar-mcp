@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 
-from caar_mcp import TrustAnchor, generate_private_key, issue_capcert, public_key_b64u, verify_capcert
+from caar_mcp import ROLE_CALLER, TrustAnchor, generate_private_key, issue_capcert, public_key_b64u, verify_capcert
 from caar_mcp.errors import (
     CapCertEpochMismatch,
     CapCertExpired,
@@ -30,6 +30,7 @@ def _issue(issuer, anchor, subject, **kwargs):
         expires_at=expires_at,
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
+        role=ROLE_CALLER,
     )
     fields.update(kwargs)
     return issue_capcert(**fields)
