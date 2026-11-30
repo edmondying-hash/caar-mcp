@@ -1,0 +1,555 @@
+/**
+ * MCP client and server middleware using `@modelcontextprotocol/sdk`.
+ *
+ * Attestation rides the official `_meta.caar` field (`caar.mcp/v0`). On failure
+ * the server refuses `tools/call` with an `McpError` carrying `data.caar_code`
+ * before the tool runs. On success it appends a signed `caar.receipt/v0` and
+ * `server_capcert` under `_meta.caar`.
+ *
+ * Only `tools/call` is gated; `resources/read`, `prompts/get`, and `tools/list`
+ * pass through unsigned (same scope as Python `caar-mcp` v0.4.0).
+ */
+
+import { KeyObject } from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListToolsRequestSchema,
+  McpError,
+} from "@modelcontextprotocol/sdk/types.js";
+import { toolBindingDigest } from "./binding.js";
+import { canonicalize, jsonDigest } from "./canonical.js";
+import {
+  CapCert,
+  ROLE_CALLER,
+  ROLE_SERVER,
+  TrustAnchor,
+  verifyCapcert,
+} from "./capcert.js";
+import {
+  CaarError,
+  Malformed,
+  ReceiptInvalid,
+  ScopeViolation,
+  ToolPoisoned,
+} from "./errors.js";
+import {
+  DEFAULT_FUTURE_SKEW_MS,
+  DownstreamGrant,
+  HopEnvelope,
+  VerifiedHop,
+  signHop,
+  verifyHop,
+} from "./hop.js";
+import { publicKeyB64u, sameDigest, samePublicKey } from "./keys.js";
+import { DEFAULT_FRESHNESS_WINDOW_MS, NonceCache, NonceStore } from "./nonce.js";
+import {
+  ReceiptBody,
+  WireToolResult,
+  resultDigestFromWire,
+  signReceipt,
+  verifyReceipt,
+} from "./receipt.js";
+import { utcNow } from "./timeutil.js";
+
+export const META_VERSION = "caar.mcp/v0";
+export type NowFn = () => Date;
+
+export type McpToolHandler = (
+  args: Record<string, unknown>,
+) => unknown | Promise<unknown>;
+
+export interface LiveMcpTool {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  fn: McpToolHandler;
+  scopes: ReadonlySet<string>;
+  bindings?: Record<string, unknown>;
+}
+
+export interface RegisterMcpToolOptions {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  scopes: string[];
+  fn: McpToolHandler;
+  bindings?: Record<string, unknown>;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Tools whose live description, schema, and code are what CapCert pins.
+ *
+ * Registers `tools/list` on the provided MCP `Server` and tracks the live
+ * mutable tool records so any post-issuance tamper is caught on `tools/call`.
+ */
+export class AttestedTools {
+  readonly server: Server;
+  readonly requiredScopes = new Map<string, ReadonlySet<string>>();
+  private readonly _tools = new Map<string, LiveMcpTool>();
+
+  constructor(server: Server) {
+    this.server = server;
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [...this._tools.values()].map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: structuredClone(tool.parameters) as {
+          type: "object";
+          properties?: Record<string, object>;
+          required?: string[];
+        },
+      })),
+    }));
+  }
+
+  register(options: RegisterMcpToolOptions): LiveMcpTool {
+    const { name, description, inputSchema, scopes, fn, bindings } = options;
+    if (typeof name !== "string" || !name) {
+      throw new Malformed("tool name must be a non-empty string");
+    }
+    if (this._tools.has(name)) {
+      throw new Malformed(`tool '${name}' is already registered`);
+    }
+    if (typeof description !== "string" || !description) {
+      throw new Malformed("tool description must be a non-empty string");
+    }
+    if (!isPlainObject(inputSchema)) {
+      throw new Malformed("tool inputSchema must be a JSON object");
+    }
+    canonicalize(inputSchema);
+    if (!Array.isArray(scopes) || !scopes.every((s) => typeof s === "string" && s.length > 0)) {
+      throw new Malformed("tool scopes must be non-empty strings");
+    }
+    // Fail early if fn cannot be bound.
+    toolBindingDigest({
+      name,
+      description,
+      inputSchema,
+      fn,
+      bindings,
+    });
+    const live: LiveMcpTool = {
+      name,
+      description,
+      parameters: structuredClone(inputSchema),
+      fn,
+      scopes: new Set(scopes),
+      bindings,
+    };
+    this._tools.set(name, live);
+    this.requiredScopes.set(name, live.scopes);
+    return live;
+  }
+
+  live(name: string): LiveMcpTool {
+    const tool = this._tools.get(name);
+    if (!tool) {
+      throw new ScopeViolation(`tool '${name}' is not registered on this server`);
+    }
+    return tool;
+  }
+
+  digest(name: string): string {
+    const tool = this.live(name);
+    return toolBindingDigest({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.parameters,
+      fn: tool.fn,
+      bindings: tool.bindings,
+    });
+  }
+}
+
+export interface CaarServerMiddlewareOptions {
+  anchor: TrustAnchor;
+  attested: AttestedTools;
+  serverPrivateKey: KeyObject;
+  serverCapcert: CapCert;
+  nonceCache?: NonceStore;
+  now?: NowFn;
+  maxFutureSkewMs?: number;
+  freshnessWindowMs?: number;
+  revoked?: ReadonlySet<string> | null;
+}
+
+function toWireResult(value: unknown): WireToolResult {
+  if (isPlainObject(value) && Array.isArray(value.content)) {
+    return {
+      content: value.content,
+      isError: Boolean(value.isError ?? false),
+      resultType: typeof value.resultType === "string" && value.resultType ? value.resultType : "complete",
+      structuredContent: value.structuredContent === undefined ? null : value.structuredContent,
+    };
+  }
+  const text = typeof value === "string" ? value : canonicalize(value).toString("utf-8");
+  return {
+    content: [{ type: "text", text }],
+    isError: false,
+    resultType: "complete",
+    structuredContent: { result: value },
+  };
+}
+
+function extractCaarObject(params: Record<string, unknown>): Record<string, unknown> {
+  const meta = params._meta;
+  if (isPlainObject(meta) && isPlainObject(meta.caar)) {
+    return meta.caar;
+  }
+  throw new Malformed("tools/call is missing _meta.caar");
+}
+
+function hopFromMeta(caar: Record<string, unknown>): Record<string, unknown> {
+  if (caar.v !== META_VERSION) {
+    throw new Malformed("unsupported _meta.caar version");
+  }
+  if (!isPlainObject(caar.hop)) {
+    throw new Malformed("_meta.caar.hop must be an object");
+  }
+  return caar.hop;
+}
+
+function enforceServerPolicy(
+  attested: AttestedTools,
+  serverCert: CapCert,
+  hop: VerifiedHop,
+): LiveMcpTool {
+  const required = attested.requiredScopes.get(hop.toolName);
+  if (!required) {
+    throw new ScopeViolation(`tool '${hop.toolName}' is not an attested tool`);
+  }
+  const hopScopes = new Set(hop.scopes);
+  for (const scope of required) {
+    if (!hopScopes.has(scope)) {
+      throw new ScopeViolation("hop is missing a scope this tool requires");
+    }
+  }
+  if (!serverCert.allowed_tools.includes(hop.toolName)) {
+    throw new ScopeViolation("server CapCert does not allow this tool");
+  }
+  const serverScopes = new Set(serverCert.allowed_scopes);
+  for (const scope of hop.scopes) {
+    if (!serverScopes.has(scope)) {
+      throw new ScopeViolation("hop scopes are not allowed by the server CapCert");
+    }
+  }
+  const tool = attested.live(hop.toolName);
+  const live = toolBindingDigest({
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.parameters,
+    fn: tool.fn,
+    bindings: tool.bindings,
+  });
+  const pinned = serverCert.tool_digests[hop.toolName];
+  if (typeof pinned !== "string" || !sameDigest(pinned, live)) {
+    throw new ToolPoisoned("live tool does not match the server CapCert tool digest");
+  }
+  if (!sameDigest(hop.toolDigest, live)) {
+    throw new ToolPoisoned("hop tool_digest does not match the live tool");
+  }
+  return tool;
+}
+
+export type CaarCallToolHandler = (request: {
+  params: {
+    name: string;
+    arguments?: Record<string, unknown>;
+    _meta?: Record<string, unknown>;
+  };
+}) => Promise<WireToolResult & { _meta: Record<string, unknown> }>;
+
+/**
+ * Build a `tools/call` handler enforcing CAAR attestation and attaching a
+ * signed receipt to `_meta.caar`. Throws `McpError` with `data.caar_code` on
+ * failure before the tool executes.
+ */
+export function caarServerMiddleware(
+  options: CaarServerMiddlewareOptions,
+): CaarCallToolHandler {
+  const {
+    anchor,
+    attested,
+    serverPrivateKey,
+    serverCapcert,
+    nonceCache = new NonceCache(),
+    now = utcNow,
+    maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
+    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+    revoked = null,
+  } = options;
+
+  const serverBody = verifyCapcert(serverCapcert, anchor, {
+    now: now(),
+    revoked,
+    expectedRole: ROLE_SERVER,
+  });
+  if (!samePublicKey(serverBody.subject_public_key, publicKeyB64u(serverPrivateKey))) {
+    throw new ReceiptInvalid("server signing key is not the CapCert subject");
+  }
+  const serverSubjectId = serverBody.subject_id;
+
+  return async (request) => {
+    try {
+      const params = (request.params ?? {}) as Record<string, unknown>;
+      const hop = hopFromMeta(extractCaarObject(params));
+      const rawArgs = params.arguments ?? {};
+      if (!isPlainObject(rawArgs)) {
+        throw new Malformed("tools/call arguments must be an object");
+      }
+      if (params.name !== hop.tool_name) {
+        throw new ScopeViolation("tools/call name does not match the signed hop");
+      }
+      const verified = verifyHop(hop, {
+        anchor,
+        now: now(),
+        nonceCache,
+        arguments: rawArgs,
+        expectedAudience: serverSubjectId,
+        maxFutureSkewMs,
+        freshnessWindowMs,
+        revoked,
+      });
+      const serverNow = verifyCapcert(serverCapcert, anchor, {
+        now: now(),
+        revoked,
+        expectedRole: ROLE_SERVER,
+      });
+      const tool = enforceServerPolicy(attested, serverNow, verified);
+      const rawOutcome = await tool.fn(rawArgs);
+      const wire = toWireResult(rawOutcome);
+      const receipt = signReceipt({
+        privateKey: serverPrivateKey,
+        serverSubjectPublicKey: serverNow.subject_public_key,
+        serverCertId: serverNow.cert_id,
+        hop: verified,
+        result: wire,
+        now: now(),
+      });
+      const meta: Record<string, unknown> = {
+        ...(wire._meta ?? {}),
+        caar: {
+          v: META_VERSION,
+          receipt,
+          server_capcert: serverCapcert,
+        },
+      };
+      return {
+        ...wire,
+        _meta: meta,
+      };
+    } catch (err) {
+      if (err instanceof CaarError) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `caar: ${err.code}: ${err.message}`,
+          { caar_code: err.code },
+        );
+      }
+      throw err;
+    }
+  };
+}
+
+/** Attach CAAR `tools/call` verification middleware directly onto `attested.server`. */
+export function attachCaarServerMiddleware(options: CaarServerMiddlewareOptions): void {
+  const handler = caarServerMiddleware(options);
+  options.attested.server.setRequestHandler(CallToolRequestSchema, async (req) => {
+    const result = await handler({
+      params: {
+        name: req.params.name,
+        arguments: req.params.arguments as Record<string, unknown> | undefined,
+        _meta: req.params._meta as Record<string, unknown> | undefined,
+      },
+    });
+    return result as unknown as Record<string, unknown>;
+  });
+}
+
+export interface CaarClientMiddlewareOptions {
+  privateKey: KeyObject;
+  capcert: CapCert;
+  anchor: TrustAnchor;
+  serverCapcert: CapCert;
+  now?: NowFn;
+  hopTtlMs?: number;
+  maxFutureSkewMs?: number;
+  revoked?: ReadonlySet<string> | null;
+}
+
+export interface BuildMetaOptions {
+  toolName: string;
+  arguments?: Record<string, unknown> | null;
+  scopes: string[];
+  downstream?: DownstreamGrant | null;
+  parentHop?: HopEnvelope | null;
+}
+
+export interface CallToolOptions {
+  scopes: string[];
+  downstream?: DownstreamGrant | null;
+  parentHop?: HopEnvelope | null;
+  extraMeta?: Record<string, unknown>;
+}
+
+/** Attach a signed hop to `tools/call` and verify the server receipt. */
+export class CaarClientMiddleware {
+  private readonly _privateKey: KeyObject;
+  private readonly _capcert: CapCert;
+  private readonly _anchor: TrustAnchor;
+  private readonly _serverCapcert: CapCert;
+  private readonly _now: NowFn;
+  private readonly _hopTtlMs: number;
+  private readonly _maxFutureSkewMs: number;
+  private readonly _revoked: ReadonlySet<string> | null;
+
+  constructor(options: CaarClientMiddlewareOptions) {
+    const {
+      privateKey,
+      capcert,
+      anchor,
+      serverCapcert,
+      now = utcNow,
+      hopTtlMs = 60 * 1000,
+      maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
+      revoked = null,
+    } = options;
+    this._privateKey = privateKey;
+    this._capcert = capcert;
+    this._anchor = anchor;
+    this._serverCapcert = serverCapcert;
+    this._now = now;
+    this._hopTtlMs = hopTtlMs;
+    this._maxFutureSkewMs = maxFutureSkewMs;
+    this._revoked = revoked;
+
+    const caller = verifyCapcert(capcert, anchor, {
+      now: this._now(),
+      revoked,
+      expectedRole: ROLE_CALLER,
+    });
+    if (!samePublicKey(caller.subject_public_key, publicKeyB64u(privateKey))) {
+      throw new ReceiptInvalid("client signing key is not the CapCert subject");
+    }
+    verifyCapcert(serverCapcert, anchor, {
+      now: this._now(),
+      revoked,
+      expectedRole: ROLE_SERVER,
+    });
+  }
+
+  buildMeta(options: BuildMetaOptions): { caar: { v: typeof META_VERSION; hop: HopEnvelope } } {
+    const {
+      toolName,
+      arguments: args = null,
+      scopes,
+      downstream = null,
+      parentHop = null,
+    } = options;
+    const server = verifyCapcert(this._serverCapcert, this._anchor, {
+      now: this._now(),
+      revoked: this._revoked,
+      expectedRole: ROLE_SERVER,
+    });
+    const pinned = server.tool_digests[toolName];
+    if (typeof pinned !== "string") {
+      throw new ToolPoisoned(`server CapCert does not pin tool '${toolName}'`);
+    }
+    const hop = signHop({
+      privateKey: this._privateKey,
+      capcert: this._capcert,
+      anchor: this._anchor,
+      toolName,
+      scopes,
+      arguments: args,
+      toolDigest: pinned,
+      audience: server.subject_id,
+      now: this._now(),
+      ttlMs: this._hopTtlMs,
+      downstream,
+      parentHop,
+      maxFutureSkewMs: this._maxFutureSkewMs,
+    });
+    return { caar: { v: META_VERSION, hop } };
+  }
+
+  async callTool(
+    client: Client,
+    name: string,
+    argumentsObj: Record<string, unknown> = {},
+    options: CallToolOptions,
+  ): Promise<WireToolResult & { _meta?: Record<string, unknown> }> {
+    const caarMeta = this.buildMeta({
+      toolName: name,
+      arguments: argumentsObj,
+      scopes: options.scopes,
+      downstream: options.downstream,
+      parentHop: options.parentHop,
+    });
+    let meta: Record<string, unknown> = caarMeta;
+    if (options.extraMeta) {
+      if ("caar" in options.extraMeta) {
+        throw new Malformed("extraMeta must not contain caar");
+      }
+      meta = { ...options.extraMeta, ...caarMeta };
+    }
+    const result = (await client.callTool({
+      name,
+      arguments: argumentsObj,
+      _meta: meta,
+    })) as WireToolResult & { _meta?: Record<string, unknown> };
+    this.verifyResult(result, caarMeta.caar.hop);
+    return result;
+  }
+
+  verifyResult(result: WireToolResult, hop: HopEnvelope): ReceiptBody {
+    const meta = result._meta ?? {};
+    if (!isPlainObject(meta)) {
+      throw new ReceiptInvalid("tool result meta is not an object");
+    }
+    const caar = meta.caar;
+    if (!isPlainObject(caar)) {
+      throw new ReceiptInvalid("tool result is missing _meta.caar");
+    }
+    const presented = caar.server_capcert;
+    if (!isPlainObject(presented)) {
+      throw new ReceiptInvalid("tool result is missing the server CapCert");
+    }
+    if (!sameDigest(jsonDigest(presented), jsonDigest(this._serverCapcert))) {
+      throw new ReceiptInvalid("server CapCert does not match the pinned cert");
+    }
+    const server = verifyCapcert(this._serverCapcert, this._anchor, {
+      now: this._now(),
+      revoked: this._revoked,
+      expectedRole: ROLE_SERVER,
+    });
+    const receipt = caar.receipt;
+    if (!isPlainObject(receipt)) {
+      throw new ReceiptInvalid("tool result is missing a receipt");
+    }
+    const body = verifyReceipt(receipt, {
+      serverSubjectPublicKey: server.subject_public_key,
+      serverCertId: server.cert_id,
+      hop,
+      resultDigest: resultDigestFromWire(result),
+      now: this._now(),
+      maxFutureSkewMs: this._maxFutureSkewMs,
+    });
+    const status = result.isError ? "error" : "ok";
+    if (body.status !== status) {
+      throw new ReceiptInvalid("receipt status does not match the tool result");
+    }
+    return body;
+  }
+}

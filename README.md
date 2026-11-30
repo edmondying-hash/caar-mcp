@@ -176,6 +176,10 @@ A hop's signed `issued_at` must be no older than 300 seconds and no more than 30
 
 Details and the deliberate cuts from the v3 draft are in `DESIGN.md`.
 
+## TypeScript implementation
+
+A wire-compatible TypeScript implementation for Node.js 22+ (with `@modelcontextprotocol/sdk` middleware, plain function calling, signed `caar.tool-manifest/v0` gateway verification, SQLite WAL replay protection, encrypted PKCS#8 PEM keygen, and cross-language Python ↔ TypeScript interoperability tests) lives in [`typescript/`](typescript/README.md).
+
 ## Security
 
 Supported versions and private vulnerability reports are in [SECURITY.md](SECURITY.md). Do not file security reports as public GitHub issues.

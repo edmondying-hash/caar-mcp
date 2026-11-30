@@ -1,0 +1,134 @@
+/**
+ * Typed failures for CapCert, hop, manifest, and receipt verification.
+ *
+ * `code` is stable for tests, for the MCP error `data.caar_code` field, and
+ * for the function-calling boundary's `caar_code` field. Messages stay short
+ * and never include key material.
+ */
+
+export class CaarError extends Error {
+  static readonly code: string = "caar_error";
+  readonly code: string;
+
+  constructor(message: string) {
+    super(message);
+    this.name = new.target.name;
+    this.code = (new.target as typeof CaarError).code;
+  }
+}
+
+export class Malformed extends CaarError {
+  static override readonly code = "malformed";
+}
+
+export class CanonicalizationError extends CaarError {
+  static override readonly code = "canonicalization";
+}
+
+export class CapCertSignatureInvalid extends CaarError {
+  static override readonly code = "capcert_signature_invalid";
+}
+
+export class CapCertExpired extends CaarError {
+  static override readonly code = "capcert_expired";
+}
+
+export class CapCertNotYetValid extends CaarError {
+  static override readonly code = "capcert_not_yet_valid";
+}
+
+export class CapCertRevoked extends CaarError {
+  static override readonly code = "revoked";
+}
+
+export class CapCertEpochMismatch extends CaarError {
+  static override readonly code = "capcert_epoch_mismatch";
+}
+
+export class CapCertKeyMismatch extends CaarError {
+  static override readonly code = "capcert_key_mismatch";
+}
+
+export class HopSignatureInvalid extends CaarError {
+  static override readonly code = "hop_signature_invalid";
+}
+
+export class HopExpired extends CaarError {
+  static override readonly code = "hop_expired";
+}
+
+export class HopNotYetValid extends CaarError {
+  static override readonly code = "hop_not_yet_valid";
+}
+
+/** Hop `issued_at` is older than the freshness window. */
+export class HopStale extends CaarError {
+  static override readonly code = "stale";
+}
+
+/** Hop `issued_at` is further ahead than the allowed clock skew. */
+export class HopFuture extends CaarError {
+  static override readonly code = "future";
+}
+
+export class IssuerKeyError extends CaarError {
+  static override readonly code = "issuer_key";
+}
+
+export class ReplayError extends CaarError {
+  static override readonly code = "replay";
+}
+
+export class NonceCacheFull extends CaarError {
+  static override readonly code = "nonce_cache_full";
+}
+
+export class ScopeViolation extends CaarError {
+  static override readonly code = "scope_violation";
+}
+
+export class DownstreamViolation extends CaarError {
+  static override readonly code = "downstream_violation";
+}
+
+export class ToolPoisoned extends CaarError {
+  static override readonly code = "tool_poisoned";
+}
+
+export class ArgsDigestMismatch extends CaarError {
+  static override readonly code = "args_digest_mismatch";
+}
+
+export class ReceiptInvalid extends CaarError {
+  static override readonly code = "receipt_invalid";
+}
+
+/** Manifest signature did not verify under the service CapCert subject key. */
+export class ManifestSignatureInvalid extends CaarError {
+  static override readonly code = "manifest_signature_invalid";
+}
+
+/** Manifest `not_after` has passed. */
+export class ManifestExpired extends CaarError {
+  static override readonly code = "manifest_expired";
+}
+
+/** Manifest `issued_at` is outside the allowed future skew. */
+export class ManifestNotYetValid extends CaarError {
+  static override readonly code = "manifest_not_yet_valid";
+}
+
+/** A model-facing tool is not in any signed manifest. */
+export class UnknownTool extends CaarError {
+  static override readonly code = "unknown_tool";
+}
+
+/** Hop `audience` does not match the verifying server. */
+export class AudienceMismatch extends CaarError {
+  static override readonly code = "audience_mismatch";
+}
+
+/** CapCert `role` does not match the role required by this verifier. */
+export class RoleViolation extends CaarError {
+  static override readonly code = "role_violation";
+}

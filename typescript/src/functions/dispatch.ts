@@ -1,0 +1,670 @@
+/**
+ * Signed function calls (`caar.functions/v0`).
+ *
+ * A model returns a function name and JSON arguments. The caller runtime signs
+ * a `caar.hop/v0` envelope over the parsed arguments. `FunctionVerifier` checks
+ * that hop under the caller CapCert, checks freshness, replay, audience, scope,
+ * argument schema binding, and the live function digest, and only then runs
+ * the registered function and returns a signed `caar.receipt/v0`.
+ */
+
+import { KeyObject } from "node:crypto";
+import { toolBindingDigest } from "../binding.js";
+import { canonicalize, jsonDigest } from "../canonical.js";
+import {
+  CapCert,
+  ROLE_CALLER,
+  ROLE_SERVER,
+  TrustAnchor,
+  verifyCapcert,
+} from "../capcert.js";
+import {
+  CaarError,
+  CapCertKeyMismatch,
+  Malformed,
+  ManifestExpired,
+  ReceiptInvalid,
+  ScopeViolation,
+  ToolPoisoned,
+} from "../errors.js";
+import {
+  DEFAULT_FUTURE_SKEW_MS,
+  HopEnvelope,
+  VerifiedHop,
+  argsDigest,
+  signHop,
+  verifyHop,
+} from "../hop.js";
+import { isEd25519PrivateKey, publicKeyB64u, sameDigest, samePublicKey } from "../keys.js";
+import { DEFAULT_FRESHNESS_WINDOW_MS, NonceCache, NonceStore } from "../nonce.js";
+import {
+  ReceiptBody,
+  SignedReceipt,
+  WireToolResult,
+  resultDigestFromWire,
+  signReceipt,
+  verifyReceipt,
+} from "../receipt.js";
+import { utcNow } from "../timeutil.js";
+import {
+  DEFAULT_MANIFEST_TTL_MS,
+  ToolManifest,
+  publishedBindingDigest,
+  signToolManifest,
+  verifyToolManifest,
+} from "./manifest.js";
+import { FunctionRegistry, RegisteredFunction } from "./registry.js";
+
+export const FUNCTIONS_VERSION = "caar.functions/v0";
+export type NowFn = () => Date;
+
+export interface FunctionCallRequest {
+  v: typeof FUNCTIONS_VERSION;
+  name: string;
+  arguments: Record<string, unknown>;
+  hop: HopEnvelope;
+}
+
+export interface FunctionCallSuccessResponse {
+  v: typeof FUNCTIONS_VERSION;
+  ok: true;
+  name: string;
+  result: unknown;
+  is_error: false;
+  receipt: SignedReceipt;
+  server_capcert: CapCert;
+}
+
+export interface FunctionCallErrorResponse {
+  v: typeof FUNCTIONS_VERSION;
+  ok: false;
+  caar_code: string;
+  message: string;
+}
+
+export type FunctionCallResponse =
+  | FunctionCallSuccessResponse
+  | FunctionCallErrorResponse;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/** MCP-shaped result document whose digest the receipt signs. */
+export function functionResultWire(
+  value: unknown,
+  isError: boolean = false,
+): WireToolResult {
+  if (typeof isError !== "boolean") {
+    throw new Malformed("is_error must be a boolean");
+  }
+  const text = typeof value === "string" ? value : canonicalize(value).toString("utf-8");
+  return {
+    content: [{ type: "text", text }],
+    isError,
+    structuredContent: { result: value },
+    resultType: "complete",
+  };
+}
+
+/**
+ * Read a name and argument object from one provider tool-call fixture
+ * (OpenAI chat tool call or Anthropic `tool_use` block).
+ */
+export function parseModelCall(call: unknown): [string, Record<string, unknown>] {
+  if (!isPlainObject(call)) {
+    throw new Malformed("model function call must be an object");
+  }
+  if (call.type === "function" && isPlainObject(call.function)) {
+    const fn = call.function;
+    const name = fn.name;
+    const raw = fn.arguments;
+    let args: unknown;
+    if (typeof raw === "string") {
+      try {
+        args = JSON.parse(raw);
+      } catch {
+        throw new Malformed("function arguments are not JSON");
+      }
+    } else if (isPlainObject(raw)) {
+      args = raw;
+    } else {
+      throw new Malformed("function arguments must be a JSON object or a JSON string");
+    }
+    requireCall(name, args);
+    return [name as string, args as Record<string, unknown>];
+  }
+  if (call.type === "tool_use") {
+    const name = call.name;
+    const args = call.input;
+    requireCall(name, args);
+    return [name as string, args as Record<string, unknown>];
+  }
+  throw new Malformed(
+    "model function call is not an OpenAI tool call or an Anthropic tool_use block",
+  );
+}
+
+function requireCall(name: unknown, args: unknown): void {
+  if (typeof name !== "string" || !name) {
+    throw new Malformed("function name must be a non-empty string");
+  }
+  if (!isPlainObject(args)) {
+    throw new Malformed("function arguments must be a JSON object");
+  }
+}
+
+export interface FunctionCallerOptions {
+  privateKey: KeyObject;
+  capcert: CapCert;
+  anchor: TrustAnchor;
+  serverCapcert: CapCert;
+  now?: NowFn;
+  hopTtlMs?: number;
+  maxFutureSkewMs?: number;
+  freshnessWindowMs?: number;
+  revoked?: ReadonlySet<string> | null;
+}
+
+/** Sign hops for model-selected calls and check the signed receipt. */
+export class FunctionCaller {
+  private readonly _privateKey: KeyObject;
+  private readonly _capcert: CapCert;
+  private readonly _anchor: TrustAnchor;
+  private readonly _serverCapcert: CapCert;
+  private readonly _now: NowFn;
+  private readonly _hopTtlMs: number;
+  private readonly _maxFutureSkewMs: number;
+  private readonly _freshnessWindowMs: number;
+  private readonly _revoked: ReadonlySet<string> | null;
+
+  constructor(options: FunctionCallerOptions) {
+    const {
+      privateKey,
+      capcert,
+      anchor,
+      serverCapcert,
+      now = utcNow,
+      hopTtlMs = 60 * 1000,
+      maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
+      freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+      revoked = null,
+    } = options;
+
+    if (!isEd25519PrivateKey(privateKey)) {
+      throw new Malformed("caller private_key must be an Ed25519 private key");
+    }
+    if (!(anchor instanceof TrustAnchor)) {
+      throw new Malformed("anchor must be a TrustAnchor");
+    }
+    this._privateKey = privateKey;
+    this._capcert = capcert;
+    this._anchor = anchor;
+    this._serverCapcert = serverCapcert;
+    this._now = now;
+    this._hopTtlMs = hopTtlMs;
+    this._maxFutureSkewMs = maxFutureSkewMs;
+    this._freshnessWindowMs = freshnessWindowMs;
+    this._revoked = revoked;
+
+    const caller = verifyCapcert(capcert, anchor, {
+      now: this._now(),
+      revoked,
+      expectedRole: ROLE_CALLER,
+    });
+    if (!samePublicKey(caller.subject_public_key, publicKeyB64u(privateKey))) {
+      throw new CapCertKeyMismatch("caller signing key is not the CapCert subject");
+    }
+    verifyCapcert(serverCapcert, anchor, {
+      now: this._now(),
+      revoked,
+      expectedRole: ROLE_SERVER,
+    });
+  }
+
+  /** Sign `arguments` under the caller CapCert. The model does not sign. */
+  signCall(
+    name: string,
+    argumentsObj: Record<string, unknown> | null | undefined,
+    scopes: string[],
+  ): FunctionCallRequest {
+    const effectiveArgs = argumentsObj === null || argumentsObj === undefined ? {} : argumentsObj;
+    if (!isPlainObject(effectiveArgs)) {
+      throw new Malformed("function arguments must be a JSON object");
+    }
+    const argsCopy = structuredClone(effectiveArgs);
+    const now = this._now();
+    const server = verifyCapcert(this._serverCapcert, this._anchor, {
+      now,
+      revoked: this._revoked,
+      expectedRole: ROLE_SERVER,
+    });
+    if (!server.allowed_tools.includes(name)) {
+      throw new ScopeViolation(`function '${name}' is not in the CapCert allowed_tools`);
+    }
+    const pinned = server.tool_digests[name];
+    if (typeof pinned !== "string") {
+      throw new ToolPoisoned(`server CapCert does not pin function '${name}'`);
+    }
+    const hop = signHop({
+      privateKey: this._privateKey,
+      capcert: this._capcert,
+      anchor: this._anchor,
+      toolName: name,
+      scopes,
+      arguments: argsCopy,
+      toolDigest: pinned,
+      audience: server.subject_id,
+      now,
+      ttlMs: this._hopTtlMs,
+      maxFutureSkewMs: this._maxFutureSkewMs,
+      freshnessWindowMs: this._freshnessWindowMs,
+    });
+    return {
+      v: FUNCTIONS_VERSION,
+      name,
+      arguments: argsCopy,
+      hop,
+    };
+  }
+
+  /** Parse an OpenAI or Anthropic tool call, then `signCall`. */
+  signModelCall(modelCall: unknown, scopes: string[]): FunctionCallRequest {
+    const [name, args] = parseModelCall(modelCall);
+    return this.signCall(name, args, scopes);
+  }
+
+  /** Check the receipt against this call's hop, arguments, and result. */
+  verifyResponse(
+    response: unknown,
+    request: FunctionCallRequest,
+  ): ReceiptBody {
+    if (!isPlainObject(response) || response.v !== FUNCTIONS_VERSION) {
+      throw new Malformed("function response has an unsupported version");
+    }
+    if (response.ok !== true) {
+      throw new ReceiptInvalid("function response is not ok");
+    }
+    const presented = response.server_capcert;
+    if (!isPlainObject(presented)) {
+      throw new ReceiptInvalid("function response is missing the server CapCert");
+    }
+    if (!sameDigest(jsonDigest(presented), jsonDigest(this._serverCapcert))) {
+      throw new ReceiptInvalid("server CapCert does not match the pinned cert");
+    }
+    const hop = isPlainObject(request) ? request.hop : undefined;
+    const args = isPlainObject(request) ? request.arguments : undefined;
+    if (!isPlainObject(hop) || !isPlainObject(args)) {
+      throw new Malformed("function request is missing the signed hop or arguments");
+    }
+    if (response.name !== hop.tool_name) {
+      throw new ReceiptInvalid("function name does not match the hop");
+    }
+    const isError = response.is_error;
+    if (typeof isError !== "boolean") {
+      throw new Malformed("is_error must be a boolean");
+    }
+    const wire = functionResultWire(response.result, isError);
+    const now = this._now();
+    const server = verifyCapcert(this._serverCapcert, this._anchor, {
+      now,
+      revoked: this._revoked,
+      expectedRole: ROLE_SERVER,
+    });
+    const receipt = response.receipt;
+    if (!isPlainObject(receipt)) {
+      throw new ReceiptInvalid("function response is missing a receipt");
+    }
+    const body = verifyReceipt(receipt, {
+      serverSubjectPublicKey: server.subject_public_key,
+      serverCertId: server.cert_id,
+      hop: hop as unknown as HopEnvelope,
+      resultDigest: resultDigestFromWire(wire),
+      now,
+      maxFutureSkewMs: this._maxFutureSkewMs,
+    });
+    if (!sameDigest(body.args_digest, argsDigest(args))) {
+      throw new ReceiptInvalid("receipt args_digest does not match the call arguments");
+    }
+    const status = isError ? "error" : "ok";
+    if (body.status !== status) {
+      throw new ReceiptInvalid("receipt status does not match the function result");
+    }
+    return body;
+  }
+}
+
+export interface FunctionVerifierOptions {
+  registry: FunctionRegistry;
+  anchor: TrustAnchor;
+  serverPrivateKey: KeyObject;
+  serverCapcert: CapCert;
+  nonceStore?: NonceStore;
+  now?: NowFn;
+  maxFutureSkewMs?: number;
+  freshnessWindowMs?: number;
+  revoked?: ReadonlySet<string> | null;
+}
+
+/** Check a signed call, run the live function, and sign a receipt. */
+export class FunctionVerifier {
+  readonly registry: FunctionRegistry;
+  readonly anchor: TrustAnchor;
+  readonly serverCapcert: CapCert;
+  readonly nonceStore: NonceStore;
+  private readonly _serverPrivateKey: KeyObject;
+  private readonly _now: NowFn;
+  private readonly _maxFutureSkewMs: number;
+  private readonly _freshnessWindowMs: number;
+  private readonly _revoked: ReadonlySet<string> | null;
+  private readonly _serverSubjectId: string;
+  private _publishedManifest: ToolManifest | null = null;
+  private _publishedManifestServiceId: string | null = null;
+  private _publishedManifestTtlMs: number = DEFAULT_MANIFEST_TTL_MS;
+
+  constructor(options: FunctionVerifierOptions) {
+    const {
+      registry,
+      anchor,
+      serverPrivateKey,
+      serverCapcert,
+      nonceStore = new NonceCache(),
+      now = utcNow,
+      maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
+      freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+      revoked = null,
+    } = options;
+
+    if (!(registry instanceof FunctionRegistry)) {
+      throw new Malformed("registry must be a FunctionRegistry");
+    }
+    if (!(anchor instanceof TrustAnchor)) {
+      throw new Malformed("anchor must be a TrustAnchor");
+    }
+    if (!isEd25519PrivateKey(serverPrivateKey)) {
+      throw new Malformed("server private_key must be an Ed25519 private key");
+    }
+    this.registry = registry;
+    this.anchor = anchor;
+    this._serverPrivateKey = serverPrivateKey;
+    this.serverCapcert = serverCapcert;
+    this.nonceStore = nonceStore;
+    this._now = now;
+    this._maxFutureSkewMs = maxFutureSkewMs;
+    this._freshnessWindowMs = freshnessWindowMs;
+    this._revoked = revoked;
+
+    const server = verifyCapcert(serverCapcert, anchor, {
+      now: this._now(),
+      revoked,
+      expectedRole: ROLE_SERVER,
+    });
+    if (!samePublicKey(server.subject_public_key, publicKeyB64u(serverPrivateKey))) {
+      throw new CapCertKeyMismatch("server signing key is not the CapCert subject");
+    }
+    this._serverSubjectId = server.subject_id;
+  }
+
+  /**
+   * Verify `request` and call the function. Failures throw `CaarError`.
+   *
+   * The nonce is recorded inside `verifyHop` before server policy and live
+   * digest checks run; a later refusal has already consumed that nonce and
+   * does not run the function.
+   */
+  dispatch(request: unknown): FunctionCallSuccessResponse {
+    const [name, args, hop] = requestParts(request);
+    const now = this._now();
+    const verified = verifyHop(hop, {
+      anchor: this.anchor,
+      now,
+      nonceCache: this.nonceStore,
+      arguments: args,
+      expectedAudience: this._serverSubjectId,
+      maxFutureSkewMs: this._maxFutureSkewMs,
+      freshnessWindowMs: this._freshnessWindowMs,
+      revoked: this._revoked,
+    });
+    if (name !== verified.toolName) {
+      throw new ScopeViolation("function name does not match the signed hop");
+    }
+    const server = verifyCapcert(this.serverCapcert, this.anchor, {
+      now,
+      revoked: this._revoked,
+      expectedRole: ROLE_SERVER,
+    });
+    const spec = this._enforce(server, verified, now);
+    validateArgumentsAgainstSchema(args, spec.parameters);
+    const value = spec.fn(args);
+    const wire = functionResultWire(value, false);
+    const receipt = signReceipt({
+      privateKey: this._serverPrivateKey,
+      serverSubjectPublicKey: server.subject_public_key,
+      serverCertId: server.cert_id,
+      hop: verified,
+      result: wire,
+      now,
+    });
+    return {
+      v: FUNCTIONS_VERSION,
+      ok: true,
+      name: verified.toolName,
+      result: value,
+      is_error: false,
+      receipt,
+      server_capcert: this.serverCapcert,
+    };
+  }
+
+  /** Remote-boundary form of `dispatch`. Returns an error object on `CaarError`. */
+  handleRequest(request: unknown): FunctionCallResponse {
+    try {
+      if (!isPlainObject(request)) {
+        throw new Malformed("function request must be an object");
+      }
+      return this.dispatch(request);
+    } catch (err) {
+      if (err instanceof CaarError) {
+        return {
+          v: FUNCTIONS_VERSION,
+          ok: false,
+          caar_code: err.code,
+          message: err.message,
+        };
+      }
+      throw err;
+    }
+  }
+
+  publishManifest(options: { serviceId?: string | null; ttlMs?: number } = {}): ToolManifest {
+    const { serviceId = null, ttlMs = DEFAULT_MANIFEST_TTL_MS } = options;
+    const now = this._now();
+    const server = verifyCapcert(this.serverCapcert, this.anchor, {
+      now,
+      revoked: this._revoked,
+      expectedRole: ROLE_SERVER,
+    });
+    const manifest = signToolManifest({
+      privateKey: this._serverPrivateKey,
+      capcert: this.serverCapcert,
+      anchor: this.anchor,
+      registry: this.registry,
+      serviceId: serviceId ?? server.subject_id,
+      now,
+      ttlMs,
+      revoked: this._revoked,
+    });
+    this._publishedManifest = manifest;
+    this._publishedManifestServiceId = serviceId;
+    this._publishedManifestTtlMs = ttlMs;
+    return manifest;
+  }
+
+  publishedManifest(options: { refreshIfExpired?: boolean } = {}): ToolManifest | null {
+    const { refreshIfExpired = false } = options;
+    if (this._publishedManifest === null) {
+      return null;
+    }
+    if (!refreshIfExpired) {
+      return this._publishedManifest;
+    }
+    const now = this._now();
+    try {
+      verifyToolManifest(this._publishedManifest, {
+        anchor: this.anchor,
+        now,
+        revoked: this._revoked,
+        maxFutureSkewMs: this._maxFutureSkewMs,
+        checkExpiry: true,
+      });
+      return this._publishedManifest;
+    } catch (err) {
+      if (!(err instanceof ManifestExpired)) {
+        throw err;
+      }
+      const previous = verifyToolManifest(this._publishedManifest, {
+        anchor: this.anchor,
+        now,
+        revoked: this._revoked,
+        maxFutureSkewMs: this._maxFutureSkewMs,
+        checkExpiry: false,
+      });
+      for (const entry of previous.tools) {
+        const spec = this.registry.get(entry.name);
+        const live = toolBindingDigest({
+          name: spec.name,
+          description: spec.description,
+          inputSchema: spec.parameters,
+          fn: spec.fn,
+          bindings: spec.bindings,
+        });
+        if (!sameDigest(entry.binding_digest, live)) {
+          throw new ToolPoisoned(
+            "live function does not match the published manifest binding digest",
+          );
+        }
+      }
+      return this.publishManifest({
+        serviceId: this._publishedManifestServiceId,
+        ttlMs: this._publishedManifestTtlMs,
+      });
+    }
+  }
+
+  private _enforce(server: CapCert, hop: VerifiedHop, now: Date): RegisteredFunction {
+    const spec = this.registry.get(hop.toolName);
+    const hopScopes = new Set(hop.scopes);
+    for (const reqScope of spec.scopes) {
+      if (!hopScopes.has(reqScope)) {
+        throw new ScopeViolation("hop is missing a scope this function requires");
+      }
+    }
+    if (!server.allowed_tools.includes(hop.toolName)) {
+      throw new ScopeViolation("server CapCert does not allow this function");
+    }
+    const serverScopes = new Set(server.allowed_scopes);
+    for (const scope of hop.scopes) {
+      if (!serverScopes.has(scope)) {
+        throw new ScopeViolation("hop scopes are not allowed by the server CapCert");
+      }
+    }
+    const live = toolBindingDigest({
+      name: spec.name,
+      description: spec.description,
+      inputSchema: spec.parameters,
+      fn: spec.fn,
+      bindings: spec.bindings,
+    });
+    if (this._publishedManifest !== null) {
+      const manifest = verifyToolManifest(this._publishedManifest, {
+        anchor: this.anchor,
+        now,
+        revoked: this._revoked,
+        maxFutureSkewMs: this._maxFutureSkewMs,
+        checkExpiry: false,
+      });
+      const published = publishedBindingDigest(manifest, hop.toolName);
+      if (!sameDigest(published, live)) {
+        throw new ToolPoisoned(
+          "live function does not match the published manifest binding digest",
+        );
+      }
+    }
+    const pinned = server.tool_digests[hop.toolName];
+    if (typeof pinned !== "string" || !sameDigest(pinned, live)) {
+      throw new ToolPoisoned("live function does not match the server CapCert binding digest");
+    }
+    if (!sameDigest(hop.toolDigest, live)) {
+      throw new ToolPoisoned("hop tool_digest does not match the live function");
+    }
+    return spec;
+  }
+}
+
+/**
+ * Validate arguments against the function's JSON Schema before invoking `fn`
+ * so missing required params or disallowed extra params fail with `malformed`
+ * instead of masking internal `TypeError`s thrown by the function body.
+ */
+function validateArgumentsAgainstSchema(
+  args: Record<string, unknown>,
+  schema: Record<string, unknown>,
+): void {
+  const required = schema.required;
+  if (Array.isArray(required)) {
+    for (const key of required) {
+      if (typeof key === "string" && !(key in args)) {
+        throw new Malformed(`arguments missing required parameter '${key}'`);
+      }
+    }
+  }
+  const props = isPlainObject(schema.properties) ? schema.properties : null;
+  if (schema.additionalProperties === false && props !== null) {
+    for (const key of Object.keys(args)) {
+      if (!(key in props)) {
+        throw new Malformed(`arguments contain unexpected parameter '${key}'`);
+      }
+    }
+  }
+}
+
+function requestParts(
+  request: unknown,
+): [string, Record<string, unknown>, Record<string, unknown>] {
+  if (!isPlainObject(request)) {
+    throw new Malformed("function request must be an object");
+  }
+  if (request.v !== FUNCTIONS_VERSION) {
+    throw new Malformed("unsupported function request version");
+  }
+  const keys = Object.keys(request).sort();
+  if (
+    keys.length !== 4 ||
+    keys[0] !== "arguments" ||
+    keys[1] !== "hop" ||
+    keys[2] !== "name" ||
+    keys[3] !== "v"
+  ) {
+    throw new Malformed("function request has unknown fields");
+  }
+  const name = request.name;
+  const args = request.arguments;
+  const hop = request.hop;
+  if (typeof name !== "string" || !name) {
+    throw new Malformed("function name must be a non-empty string");
+  }
+  if (!isPlainObject(args)) {
+    throw new Malformed("function arguments must be a JSON object");
+  }
+  if (!isPlainObject(hop)) {
+    throw new Malformed("function hop must be an object");
+  }
+  if (hop.tool_name !== name) {
+    throw new ScopeViolation("function name does not match the signed hop");
+  }
+  return [name, args, hop];
+}
