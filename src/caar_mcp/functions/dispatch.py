@@ -1,0 +1,527 @@
+"""Signed function calls.
+
+A model returns a function name and JSON arguments. This module does not
+treat that output as authority. The caller runtime signs a ``caar.hop/v0``
+envelope over the parsed arguments. ``FunctionVerifier`` checks that hop
+under the caller CapCert, then checks freshness, replay, scope, and the live
+function digest, and only then calls the registered function. The response
+carries a ``caar.receipt/v0`` signed by the server subject key.
+"""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import json
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from caar_mcp.binding import tool_binding_digest
+from caar_mcp.canonical import canonicalize, json_digest
+from caar_mcp.capcert import ROLE_CALLER, ROLE_SERVER, TrustAnchor, verify_capcert
+from caar_mcp.errors import (
+    CaarError,
+    CapCertKeyMismatch,
+    Malformed,
+    ManifestExpired,
+    ReceiptInvalid,
+    ScopeViolation,
+    ToolPoisoned,
+)
+from caar_mcp.functions.manifest import (
+    DEFAULT_MANIFEST_TTL,
+    published_binding_digest,
+    sign_tool_manifest,
+    verify_tool_manifest,
+)
+from caar_mcp.functions.registry import FunctionRegistry
+from caar_mcp.hop import (
+    DEFAULT_FUTURE_SKEW,
+    VerifiedHop,
+    args_digest,
+    sign_hop,
+    verify_hop,
+)
+from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
+from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, NonceCache, NonceStore
+from caar_mcp.receipt import result_digest_from_wire, sign_receipt, verify_receipt
+from caar_mcp.timeutil import utc_now
+
+FUNCTIONS_VERSION = "caar.functions/v0"
+NowFn = Callable[[], datetime]
+
+
+def function_result_wire(value: Any, *, is_error: bool = False) -> dict[str, Any]:
+    """MCP-shaped result document whose digest the receipt signs.
+
+    String results are stored as text. Any other return value must be an RFC
+    8785 value and is also stored under ``structuredContent.result``.
+    """
+    if not isinstance(is_error, bool):
+        raise Malformed("is_error must be a boolean")
+    if isinstance(value, str):
+        text = value
+    else:
+        text = canonicalize(value).decode("utf-8")
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+        "structuredContent": {"result": value},
+        "resultType": "complete",
+    }
+
+
+def parse_model_call(call: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Read a name and argument object from one provider tool-call fixture.
+
+    OpenAI chat tool calls look like ``{type: function, function: {name,
+    arguments}}`` and ``arguments`` is a JSON string. Anthropic tool use looks
+    like ``{type: tool_use, name, input}`` and ``input`` is an object. The hop
+    digests the parsed object, not the raw string.
+    """
+    if not isinstance(call, dict):
+        raise Malformed("model function call must be an object")
+    if call.get("type") == "function" and isinstance(call.get("function"), dict):
+        function = call["function"]
+        name = function.get("name")
+        raw = function.get("arguments")
+        if isinstance(raw, str):
+            try:
+                arguments = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise Malformed("function arguments are not JSON") from exc
+        elif isinstance(raw, dict):
+            arguments = raw
+        else:
+            raise Malformed("function arguments must be a JSON object or a JSON string")
+        _require_call(name, arguments)
+        return name, arguments
+    if call.get("type") == "tool_use":
+        name = call.get("name")
+        arguments = call.get("input")
+        _require_call(name, arguments)
+        return name, arguments
+    raise Malformed("model function call is not an OpenAI tool call or an Anthropic tool_use block")
+
+
+class FunctionCaller:
+    """Sign hops for model-selected calls and check the signed receipt."""
+
+    def __init__(
+        self,
+        *,
+        private_key: Ed25519PrivateKey,
+        capcert: dict[str, Any],
+        anchor: TrustAnchor,
+        server_capcert: dict[str, Any],
+        now: NowFn | None = None,
+        hop_ttl: timedelta = timedelta(seconds=60),
+        max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+        freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+        revoked: set[str] | None = None,
+    ) -> None:
+        if not isinstance(private_key, Ed25519PrivateKey):
+            raise Malformed("caller private_key must be an Ed25519 private key")
+        if not isinstance(anchor, TrustAnchor):
+            raise Malformed("anchor must be a TrustAnchor")
+        self._private_key = private_key
+        self._capcert = capcert
+        self._anchor = anchor
+        self._server_capcert = server_capcert
+        self._now = now or utc_now
+        self._hop_ttl = hop_ttl
+        self._max_future_skew = max_future_skew
+        self._freshness_window = freshness_window
+        self._revoked = revoked
+        caller = verify_capcert(
+            capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_CALLER,
+        )
+        if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
+            raise CapCertKeyMismatch("caller signing key is not the CapCert subject")
+        verify_capcert(
+            server_capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_SERVER,
+        )
+
+    def sign_call(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None,
+        scopes: list[str],
+    ) -> dict[str, Any]:
+        """Sign ``arguments`` under the caller CapCert. The model does not sign."""
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict) or any(not isinstance(key, str) for key in arguments):
+            raise Malformed("function arguments must be a JSON object")
+        arguments = copy.deepcopy(arguments)
+        now = self._now()
+        server = verify_capcert(
+            self._server_capcert,
+            self._anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+        )
+        if name not in server["allowed_tools"]:
+            raise ScopeViolation(f"function {name!r} is not in the CapCert allowed_tools")
+        pinned = server["tool_digests"].get(name)
+        if not isinstance(pinned, str):
+            raise ToolPoisoned(f"server CapCert does not pin function {name!r}")
+        hop = sign_hop(
+            private_key=self._private_key,
+            capcert=self._capcert,
+            anchor=self._anchor,
+            tool_name=name,
+            scopes=scopes,
+            arguments=arguments,
+            tool_digest=pinned,
+            now=now,
+            ttl=self._hop_ttl,
+            audience=server["subject_id"],
+            max_future_skew=self._max_future_skew,
+            freshness_window=self._freshness_window,
+        )
+        return {
+            "v": FUNCTIONS_VERSION,
+            "name": name,
+            "arguments": arguments,
+            "hop": hop,
+        }
+
+    def sign_model_call(self, model_call: dict[str, Any], *, scopes: list[str]) -> dict[str, Any]:
+        """Parse an OpenAI or Anthropic tool call, then :meth:`sign_call`."""
+        name, arguments = parse_model_call(model_call)
+        return self.sign_call(name, arguments, scopes)
+
+    def verify_response(self, response: dict[str, Any], *, request: dict[str, Any]) -> dict[str, Any]:
+        """Check the receipt against this call's hop, arguments, and result.
+
+        The server public key is the subject key of the pinned server CapCert.
+        A key inside the receipt is not consulted.
+        """
+        if not isinstance(response, dict) or response.get("v") != FUNCTIONS_VERSION:
+            raise Malformed("function response has an unsupported version")
+        if response.get("ok") is not True:
+            raise ReceiptInvalid("function response is not ok")
+        presented = response.get("server_capcert")
+        if not isinstance(presented, dict):
+            raise ReceiptInvalid("function response is missing the server CapCert")
+        if not same_digest(json_digest(presented), json_digest(self._server_capcert)):
+            raise ReceiptInvalid("server CapCert does not match the pinned cert")
+        hop = request.get("hop") if isinstance(request, dict) else None
+        arguments = request.get("arguments") if isinstance(request, dict) else None
+        if not isinstance(hop, dict) or not isinstance(arguments, dict):
+            raise Malformed("function request is missing the signed hop or arguments")
+        if response.get("name") != hop.get("tool_name"):
+            raise ReceiptInvalid("function name does not match the hop")
+        is_error = response.get("is_error")
+        if not isinstance(is_error, bool):
+            raise Malformed("is_error must be a boolean")
+        wire = function_result_wire(response.get("result"), is_error=is_error)
+        now = self._now()
+        server = verify_capcert(
+            self._server_capcert,
+            self._anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+        )
+        receipt = response.get("receipt")
+        if not isinstance(receipt, dict):
+            raise ReceiptInvalid("function response is missing a receipt")
+        body = verify_receipt(
+            receipt,
+            server_subject_public_key=server["subject_public_key"],
+            server_cert_id=server["cert_id"],
+            hop=hop,
+            result_digest=result_digest_from_wire(wire),
+            now=now,
+            max_future_skew=self._max_future_skew,
+        )
+        if not same_digest(body["args_digest"], args_digest(arguments)):
+            raise ReceiptInvalid("receipt args_digest does not match the call arguments")
+        status = "error" if is_error else "ok"
+        if body["status"] != status:
+            raise ReceiptInvalid("receipt status does not match the function result")
+        return body
+
+
+class FunctionVerifier:
+    """Check a signed call, run the live function, and sign a receipt."""
+
+    def __init__(
+        self,
+        *,
+        registry: FunctionRegistry,
+        anchor: TrustAnchor,
+        server_private_key: Ed25519PrivateKey,
+        server_capcert: dict[str, Any],
+        nonce_store: NonceStore | None = None,
+        now: NowFn | None = None,
+        max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+        freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+        revoked: set[str] | None = None,
+    ) -> None:
+        if not isinstance(registry, FunctionRegistry):
+            raise Malformed("registry must be a FunctionRegistry")
+        if not isinstance(anchor, TrustAnchor):
+            raise Malformed("anchor must be a TrustAnchor")
+        if not isinstance(server_private_key, Ed25519PrivateKey):
+            raise Malformed("server private_key must be an Ed25519 private key")
+        self.registry = registry
+        self.anchor = anchor
+        self._server_private_key = server_private_key
+        self.server_capcert = server_capcert
+        self.nonce_store = nonce_store if nonce_store is not None else NonceCache()
+        self._now = now or utc_now
+        self._max_future_skew = max_future_skew
+        self._freshness_window = freshness_window
+        self._revoked = revoked
+        self._published_manifest: dict[str, Any] | None = None
+        self._published_manifest_service_id: str | None = None
+        self._published_manifest_ttl: timedelta = DEFAULT_MANIFEST_TTL
+        server = verify_capcert(
+            server_capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_SERVER,
+        )
+        if not same_public_key(server["subject_public_key"], public_key_b64u(server_private_key)):
+            raise CapCertKeyMismatch("server signing key is not the CapCert subject")
+        self._server_subject_id = server["subject_id"]
+
+    def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Verify ``request`` and call the function. Failures raise ``CaarError``.
+
+        The nonce is recorded when the hop verifies. A later refusal (poisoned
+        code, missing scope) has already consumed that nonce. The function does
+        not run.
+        """
+        name, arguments, hop = _request_parts(request)
+        now = self._now()
+        verified = verify_hop(
+            hop,
+            anchor=self.anchor,
+            now=now,
+            nonce_cache=self.nonce_store,
+            arguments=arguments,
+            expected_audience=self._server_subject_id,
+            max_future_skew=self._max_future_skew,
+            freshness_window=self._freshness_window,
+            revoked=self._revoked,
+        )
+        if name != verified.tool_name:
+            raise ScopeViolation("function name does not match the signed hop")
+        server = verify_capcert(
+            self.server_capcert,
+            self.anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+        )
+        # Call the same object the live digest just covered.
+        fn = self._enforce(server, verified, now)
+        try:
+            bound = inspect.signature(fn).bind(**arguments)
+        except TypeError as exc:
+            raise Malformed(f"arguments do not match function signature: {exc}") from exc
+        value = fn(*bound.args, **bound.kwargs)
+        wire = function_result_wire(value, is_error=False)
+        receipt = sign_receipt(
+            private_key=self._server_private_key,
+            server_subject_public_key=server["subject_public_key"],
+            server_cert_id=server["cert_id"],
+            hop=verified,
+            result=wire,
+            now=now,
+        )
+        return {
+            "v": FUNCTIONS_VERSION,
+            "ok": True,
+            "name": verified.tool_name,
+            "result": value,
+            "is_error": False,
+            "receipt": receipt,
+            "server_capcert": self.server_capcert,
+        }
+
+    def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Remote-boundary form of :meth:`dispatch`. Always returns a dict.
+
+        ``ok`` is false and ``caar_code`` is set when verification refuses the
+        call. The function does not run in that case. Unexpected exceptions are
+        not caught.
+        """
+        try:
+            if not isinstance(request, dict):
+                raise Malformed("function request must be an object")
+            return self.dispatch(request)
+        except CaarError as exc:
+            return {
+                "v": FUNCTIONS_VERSION,
+                "ok": False,
+                "caar_code": exc.code,
+                "message": str(exc),
+            }
+
+    def publish_manifest(
+        self,
+        *,
+        service_id: str | None = None,
+        ttl: timedelta = DEFAULT_MANIFEST_TTL,
+    ) -> dict[str, Any]:
+        """Sign the live functions and keep that document for ``GET /manifest`` and call checks.
+
+        Publication refuses a live digest that already differs from the CapCert
+        pin. A later code swap does not rewrite this document.
+        """
+        now = self._now()
+        server = verify_capcert(
+            self.server_capcert,
+            self.anchor,
+            now,
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+        )
+        manifest = sign_tool_manifest(
+            private_key=self._server_private_key,
+            capcert=self.server_capcert,
+            anchor=self.anchor,
+            registry=self.registry,
+            service_id=service_id or server["subject_id"],
+            now=now,
+            ttl=ttl,
+            revoked=self._revoked,
+        )
+        self._published_manifest = manifest
+        self._published_manifest_service_id = service_id
+        self._published_manifest_ttl = ttl
+        return manifest
+
+    def published_manifest(self, *, refresh_if_expired: bool = False) -> dict[str, Any] | None:
+        """The manifest last published by this process, or ``None``.
+
+        When ``refresh_if_expired`` is True and the last published manifest has
+        expired while ``server_capcert`` is still valid, this re-signs a fresh
+        manifest if and only if the live registry still matches the CapCert pin
+        and the previous published pin.
+        """
+        if self._published_manifest is None:
+            return None
+        if not refresh_if_expired:
+            return self._published_manifest
+        now = self._now()
+        try:
+            verify_tool_manifest(
+                self._published_manifest,
+                anchor=self.anchor,
+                now=now,
+                revoked=self._revoked,
+                max_future_skew=self._max_future_skew,
+                check_expiry=True,
+            )
+            return self._published_manifest
+        except ManifestExpired:
+            # Verify CapCert validity and previous manifest integrity before refreshing.
+            previous = verify_tool_manifest(
+                self._published_manifest,
+                anchor=self.anchor,
+                now=now,
+                revoked=self._revoked,
+                max_future_skew=self._max_future_skew,
+                check_expiry=False,
+            )
+            for entry in previous["tools"]:
+                spec = self.registry.get(entry["name"])
+                live = tool_binding_digest(
+                    name=spec.name,
+                    description=spec.description,
+                    input_schema=spec.parameters,
+                    fn=spec.fn,
+                )
+                if not same_digest(entry["binding_digest"], live):
+                    raise ToolPoisoned(
+                        "live function does not match the published manifest binding digest"
+                    ) from None
+            return self.publish_manifest(
+                service_id=self._published_manifest_service_id,
+                ttl=self._published_manifest_ttl,
+            )
+
+    def _enforce(self, server: dict[str, Any], hop: VerifiedHop, now: datetime) -> Callable[..., Any]:
+        spec = self.registry.get(hop.tool_name)
+        if not set(spec.scopes) <= set(hop.scopes):
+            raise ScopeViolation("hop is missing a scope this function requires")
+        if hop.tool_name not in server["allowed_tools"]:
+            raise ScopeViolation("server CapCert does not allow this function")
+        if not set(hop.scopes) <= set(server["allowed_scopes"]):
+            raise ScopeViolation("hop scopes are not allowed by the server CapCert")
+        fn = spec.fn
+        live = tool_binding_digest(
+            name=spec.name,
+            description=spec.description,
+            input_schema=spec.parameters,
+            fn=fn,
+        )
+        if self._published_manifest is not None:
+            # Re-verify so a mutated in-memory document cannot change the pin.
+            # Skip manifest TTL here: server_capcert is still checked with full
+            # expiry and revocation, so calls do not break after 1h while the
+            # service cert is valid.
+            manifest = verify_tool_manifest(
+                self._published_manifest,
+                anchor=self.anchor,
+                now=now,
+                revoked=self._revoked,
+                max_future_skew=self._max_future_skew,
+                check_expiry=False,
+            )
+            published = published_binding_digest(manifest, hop.tool_name)
+            if not same_digest(published, live):
+                raise ToolPoisoned("live function does not match the published manifest binding digest")
+        pinned = server["tool_digests"].get(hop.tool_name)
+        if not isinstance(pinned, str) or not same_digest(pinned, live):
+            raise ToolPoisoned("live function does not match the server CapCert binding digest")
+        if not same_digest(hop.tool_digest, live):
+            raise ToolPoisoned("hop tool_digest does not match the live function")
+        return fn
+
+
+def _request_parts(request: object) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    if not isinstance(request, dict):
+        raise Malformed("function request must be an object")
+    if request.get("v") != FUNCTIONS_VERSION:
+        raise Malformed("unsupported function request version")
+    if set(request) != {"v", "name", "arguments", "hop"}:
+        raise Malformed("function request has unknown fields")
+    name = request.get("name")
+    arguments = request.get("arguments")
+    hop = request.get("hop")
+    if not isinstance(name, str) or not name:
+        raise Malformed("function name must be a non-empty string")
+    if not isinstance(arguments, dict) or any(not isinstance(key, str) for key in arguments):
+        raise Malformed("function arguments must be a JSON object")
+    if not isinstance(hop, dict):
+        raise Malformed("function hop must be an object")
+    if hop.get("tool_name") != name:
+        raise ScopeViolation("function name does not match the signed hop")
+    return name, arguments, hop
+
+
+def _require_call(name: object, arguments: object) -> None:
+    if not isinstance(name, str) or not name:
+        raise Malformed("function name must be a non-empty string")
+    if not isinstance(arguments, dict):
+        raise Malformed("function arguments must be a JSON object")

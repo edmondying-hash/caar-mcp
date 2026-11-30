@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 
-from caar_mcp import NonceCache, generate_private_key, issue_capcert, public_key_b64u, sign_hop, verify_hop
+from caar_mcp import NonceCache, ROLE_CALLER, generate_private_key, issue_capcert, public_key_b64u, sign_hop, verify_hop
 from caar_mcp.capcert import TrustAnchor
 from caar_mcp.errors import HopFuture, HopStale
 from caar_mcp.timeutil import format_time
@@ -25,6 +25,7 @@ def _wide_hop():
         expires_at=NOW + timedelta(hours=2),
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
+        role=ROLE_CALLER,
     )
     hop = sign_hop(
         private_key=subject,
@@ -34,6 +35,7 @@ def _wide_hop():
         scopes=["ledger.read"],
         arguments={"account": "acct-100"},
         tool_digest="ab" * 32,
+        audience="ledger-server",
         now=NOW,
         ttl=timedelta(minutes=10),
     )

@@ -24,7 +24,7 @@ from mcp.types import INVALID_PARAMS
 
 from caar_mcp.binding import tool_binding_digest
 from caar_mcp.canonical import json_digest
-from caar_mcp.capcert import TrustAnchor, verify_capcert
+from caar_mcp.capcert import ROLE_CALLER, ROLE_SERVER, TrustAnchor, verify_capcert
 from caar_mcp.errors import CaarError, Malformed, ReceiptInvalid, ScopeViolation, ToolPoisoned
 from caar_mcp.hop import DEFAULT_FUTURE_SKEW, VerifiedHop, sign_hop, verify_hop
 from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
@@ -95,9 +95,16 @@ def caar_server_middleware(
     """
     clock = now or utc_now
     cache = nonce_cache or NonceCache()
-    server_body = verify_capcert(server_capcert, anchor, clock(), revoked=revoked)
+    server_body = verify_capcert(
+        server_capcert,
+        anchor,
+        clock(),
+        revoked=revoked,
+        expected_role=ROLE_SERVER,
+    )
     if not same_public_key(server_body["subject_public_key"], public_key_b64u(server_private_key)):
         raise ReceiptInvalid("server signing key is not the CapCert subject")
+    server_subject_id = server_body["subject_id"]
 
     async def middleware(ctx: Any, call_next: Callable[[Any], Awaitable[Any]]) -> Any:
         if ctx.method != "tools/call":
@@ -116,11 +123,18 @@ def caar_server_middleware(
                 now=clock(),
                 nonce_cache=cache,
                 arguments=arguments,
+                expected_audience=server_subject_id,
                 max_future_skew=max_future_skew,
                 freshness_window=freshness_window,
                 revoked=revoked,
             )
-            server_now = verify_capcert(server_capcert, anchor, clock(), revoked=revoked)
+            server_now = verify_capcert(
+                server_capcert,
+                anchor,
+                clock(),
+                revoked=revoked,
+                expected_role=ROLE_SERVER,
+            )
             _enforce_server_policy(attested, server_now, verified)
             result = await call_next(ctx)
             if not isinstance(result, dict):
@@ -174,10 +188,22 @@ class CaarClientMiddleware:
         self._hop_ttl = hop_ttl
         self._max_future_skew = max_future_skew
         self._revoked = revoked
-        caller = verify_capcert(capcert, anchor, self._now(), revoked=revoked)
+        caller = verify_capcert(
+            capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_CALLER,
+        )
         if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
             raise ReceiptInvalid("client signing key is not the CapCert subject")
-        verify_capcert(server_capcert, anchor, self._now(), revoked=revoked)
+        verify_capcert(
+            server_capcert,
+            anchor,
+            self._now(),
+            revoked=revoked,
+            expected_role=ROLE_SERVER,
+        )
 
     def build_meta(
         self,
@@ -188,7 +214,13 @@ class CaarClientMiddleware:
         downstream: dict[str, Any] | None = None,
         parent_hop: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        server = verify_capcert(self._server_capcert, self._anchor, self._now(), revoked=self._revoked)
+        server = verify_capcert(
+            self._server_capcert,
+            self._anchor,
+            self._now(),
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+        )
         pinned = server["tool_digests"].get(tool_name)
         if not isinstance(pinned, str):
             raise ToolPoisoned(f"server CapCert does not pin tool {tool_name!r}")
@@ -204,6 +236,7 @@ class CaarClientMiddleware:
             ttl=self._hop_ttl,
             downstream=downstream,
             parent_hop=parent_hop,
+            audience=server["subject_id"],
             max_future_skew=self._max_future_skew,
         )
         return {"caar": {"v": META_VERSION, "hop": hop}}
@@ -247,7 +280,13 @@ class CaarClientMiddleware:
             raise ReceiptInvalid("tool result is missing the server CapCert")
         if not same_digest(json_digest(presented), json_digest(self._server_capcert)):
             raise ReceiptInvalid("server CapCert does not match the pinned cert")
-        server = verify_capcert(self._server_capcert, self._anchor, self._now(), revoked=self._revoked)
+        server = verify_capcert(
+            self._server_capcert,
+            self._anchor,
+            self._now(),
+            revoked=self._revoked,
+            expected_role=ROLE_SERVER,
+        )
         receipt = caar.get("receipt")
         if not isinstance(receipt, dict):
             raise ReceiptInvalid("tool result is missing a receipt")

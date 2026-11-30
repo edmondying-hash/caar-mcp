@@ -18,9 +18,10 @@ from typing import Any
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from caar_mcp.canonical import canonicalize, json_digest
-from caar_mcp.capcert import TrustAnchor, cert_not_after, verify_capcert
+from caar_mcp.capcert import ROLE_CALLER, TrustAnchor, cert_not_after, verify_capcert
 from caar_mcp.errors import (
     ArgsDigestMismatch,
+    AudienceMismatch,
     CapCertKeyMismatch,
     DownstreamViolation,
     HopExpired,
@@ -41,6 +42,25 @@ from caar_mcp.timeutil import ensure_utc, format_time, parse_time, utc_now
 HOP_VERSION = "caar.hop/v0"
 MAX_HOP_DEPTH = 4
 _ENVELOPE_KEY_FIELDS = ("signer_public_key", "public_key")
+_HOP_REQUIRED = frozenset(
+    {
+        "v",
+        "hop_id",
+        "nonce",
+        "issued_at",
+        "expires_at",
+        "capcert",
+        "audience",
+        "tool_name",
+        "scopes",
+        "args_digest",
+        "tool_digest",
+        "downstream",
+        "parent_hop",
+    }
+)
+_HOP_OPTIONAL = frozenset({"signer_public_key", "public_key"})
+_HOP_ALLOWED = _HOP_REQUIRED | _HOP_OPTIONAL
 
 
 @dataclass(frozen=True)
@@ -56,6 +76,7 @@ class VerifiedHop:
     subject_public_key: str
     capcert: dict[str, Any]
     raw: dict[str, Any]
+    audience: str
 
 
 def args_digest(arguments: dict[str, Any] | None) -> str:
@@ -75,6 +96,7 @@ def sign_hop(
     scopes: list[str],
     arguments: dict[str, Any] | None,
     tool_digest: str,
+    audience: str,
     now: datetime | None = None,
     ttl: timedelta = timedelta(seconds=60),
     downstream: dict[str, Any] | None = None,
@@ -86,12 +108,19 @@ def sign_hop(
 ) -> dict[str, Any]:
     """Sign a hop with the CapCert subject's private key."""
     now = utc_now() if now is None else ensure_utc(now, what="now")
-    verified = verify_capcert(capcert, anchor, now)
+    verified = verify_capcert(
+        capcert,
+        anchor,
+        now,
+        expected_role=ROLE_CALLER,
+    )
     subject = verified["subject_public_key"]
     if not same_public_key(subject, public_key_b64u(private_key)):
         raise CapCertKeyMismatch("hop signing key is not the CapCert subject")
     if not digest_hex_ok(tool_digest):
         raise Malformed("tool_digest must be lowercase sha256 hex")
+    if not isinstance(audience, str) or not audience:
+        raise Malformed("hop audience must be a non-empty string")
     scope_list = _string_list(scopes, "scopes")
     _check_caller_grant(verified, tool_name, scope_list, tool_digest, downstream)
     issued_at = now
@@ -108,6 +137,7 @@ def sign_hop(
         "issued_at": format_time(issued_at),
         "expires_at": format_time(expires_at),
         "capcert": copy.deepcopy(verified),
+        "audience": audience,
         "tool_name": tool_name,
         "scopes": scope_list,
         "args_digest": args_digest(arguments),
@@ -124,7 +154,7 @@ def sign_hop(
             parent_hop,
             anchor=anchor,
             now=now,
-            nonce_cache=NonceCache(),
+            nonce_cache=NonceCache(window=freshness_window),
             record_nonce=False,
             max_future_skew=max_future_skew,
             freshness_window=freshness_window,
@@ -142,6 +172,7 @@ def verify_hop(
     nonce_cache: NonceStore,
     record_nonce: bool = True,
     arguments: dict[str, Any] | None = None,
+    expected_audience: str | None = None,
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
     revoked: set[str] | None = None,
@@ -153,13 +184,25 @@ def verify_hop(
         raise Malformed("hop chain is too deep")
     if not isinstance(hop, dict):
         raise Malformed("hop must be an object")
+    if expected_audience is not None and (not isinstance(expected_audience, str) or not expected_audience):
+        raise Malformed("expected_audience must be a non-empty string")
+    if record_nonce:
+        store_window = getattr(nonce_cache, "window", None)
+        if isinstance(store_window, timedelta) and store_window < freshness_window:
+            raise Malformed("nonce store window must be at least the hop freshness_window")
     now = utc_now() if now is None else ensure_utc(now, what="now")
     signature = hop.get("hop_signature")
     if not isinstance(signature, str):
         raise Malformed("hop_signature is missing")
     body = {key: copy.deepcopy(value) for key, value in hop.items() if key != "hop_signature"}
     _check_hop_shape(body)
-    capcert = verify_capcert(body["capcert"], anchor, now, revoked=revoked)
+    capcert = verify_capcert(
+        body["capcert"],
+        anchor,
+        now,
+        revoked=revoked,
+        expected_role=ROLE_CALLER,
+    )
     subject = capcert["subject_public_key"]
     _reject_unbound_key(body, subject)
     verify_bytes(load_public_key(subject), signature, canonicalize(body), kind="hop")
@@ -177,6 +220,8 @@ def verify_hop(
         raise HopStale("hop issued_at is outside the freshness window")
     if now >= expires_at:
         raise HopExpired("hop is expired")
+    if expected_audience is not None and body["audience"] != expected_audience:
+        raise AudienceMismatch("hop audience does not match the verifying server")
     scopes = tuple(body["scopes"])
     _check_caller_grant(capcert, body["tool_name"], list(scopes), body["tool_digest"], body["downstream"])
     seen = set() if _seen is None else set(_seen)
@@ -214,6 +259,7 @@ def verify_hop(
         subject_public_key=subject,
         capcert=capcert,
         raw=hop,
+        audience=body["audience"],
     )
 
 
@@ -236,9 +282,15 @@ def _reject_unbound_key(body: dict[str, Any], subject: str) -> None:
 
 
 def _check_hop_shape(body: dict[str, Any]) -> None:
+    unknown = set(body) - _HOP_ALLOWED
+    if unknown:
+        raise Malformed(f"hop has unknown fields: {', '.join(sorted(unknown))}")
+    missing = _HOP_REQUIRED - set(body)
+    if missing:
+        raise Malformed(f"hop is missing required fields: {', '.join(sorted(missing))}")
     if body.get("v") != HOP_VERSION:
         raise Malformed("unsupported hop version")
-    for field in ("hop_id", "nonce", "tool_name"):
+    for field in ("hop_id", "nonce", "audience", "tool_name"):
         if not isinstance(body.get(field), str) or not body[field]:
             raise Malformed(f"hop {field} must be a non-empty string")
     _check_nonce(body["nonce"])

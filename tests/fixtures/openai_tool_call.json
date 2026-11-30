@@ -1,0 +1,8 @@
+{
+  "id": "call_ledger_100",
+  "type": "function",
+  "function": {
+    "name": "ledger_balance",
+    "arguments": "{\"account\":\"acct-100\"}"
+  }
+}

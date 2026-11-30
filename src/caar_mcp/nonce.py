@@ -18,6 +18,7 @@ Hop verification uses ``check_and_record``.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -131,12 +132,18 @@ class SqliteNonceStore:
         self.path = str(path)
         self.window = window
         self._now = now or utc_now
-        with self._connect() as conn:
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+        self._pid: int = os.getpid()
+        with self._lock:
+            conn = self._connection_locked()
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS nonces ("
                 "nonce TEXT PRIMARY KEY, issued_at TEXT NOT NULL)"
             )
-            conn.commit()
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_nonces_issued_at ON nonces(issued_at)"
+            )
 
     def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
         issued_at = ensure_utc(issued_at, what="issued_at")
@@ -144,25 +151,63 @@ class SqliteNonceStore:
         reference = issued_at if abs(wall - issued_at) > self.window else wall
         cutoff = format_time(reference - self.window)
         stamp = format_time(issued_at)
-        conn = self._connect()
-        try:
+        with self._lock:
+            conn = self._connection_locked()
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM nonces WHERE issued_at < ?", (cutoff,))
             try:
-                conn.execute(
-                    "INSERT INTO nonces (nonce, issued_at) VALUES (?, ?)",
-                    (nonce, stamp),
-                )
-            except sqlite3.IntegrityError:
-                conn.execute("ROLLBACK")
-                return False
-            conn.commit()
-            return True
-        finally:
-            conn.close()
+                conn.execute("DELETE FROM nonces WHERE issued_at < ?", (cutoff,))
+                try:
+                    conn.execute(
+                        "INSERT INTO nonces (nonce, issued_at) VALUES (?, ?)",
+                        (nonce, stamp),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.execute("ROLLBACK")
+                    return False
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def __enter__(self) -> SqliteNonceStore:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _connection_locked(self) -> sqlite3.Connection:
+        pid = os.getpid()
+        if self._conn is not None and self._pid != pid:
+            self._conn = None
+        if self._conn is None:
+            self._conn = self._connect()
+            self._pid = pid
+        return self._conn
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = sqlite3.connect(
+            self.path,
+            timeout=5,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
         return conn

@@ -24,7 +24,14 @@ from cryptography.hazmat.primitives.serialization import (
     load_pem_public_key,
 )
 
-from caar_mcp.errors import CapCertSignatureInvalid, HopSignatureInvalid, IssuerKeyError, Malformed, ReceiptInvalid
+from caar_mcp.errors import (
+    CapCertSignatureInvalid,
+    HopSignatureInvalid,
+    IssuerKeyError,
+    Malformed,
+    ManifestSignatureInvalid,
+    ReceiptInvalid,
+)
 
 PASSPHRASE_ENV = "CAAR_ISSUER_PASSPHRASE"
 
@@ -130,7 +137,9 @@ def write_issuer_keypair(
         encryption_algorithm=BestAvailableEncryption(password),
     )
     destination = Path(private_path)
-    destination.write_bytes(private_pem)
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(private_pem)
     os.chmod(destination, 0o600)
     public_destination = Path(public_path) if public_path is not None else destination.with_suffix(".pub.pem")
     write_issuer_public_key(private_key.public_key(), public_destination)
@@ -178,4 +187,8 @@ def _raise_sig(kind: str) -> None:
         raise HopSignatureInvalid("hop_signature did not verify under the CapCert subject key")
     if kind == "receipt":
         raise ReceiptInvalid("receipt signature did not verify under the server CapCert subject key")
+    if kind == "manifest":
+        raise ManifestSignatureInvalid(
+            "manifest signature did not verify under the service CapCert subject key"
+        )
     raise Malformed(f"unknown signature kind {kind}")

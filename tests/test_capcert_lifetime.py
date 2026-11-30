@@ -7,6 +7,7 @@ import pytest
 
 from caar_mcp import (
     DEFAULT_CAPCERT_LIFETIME,
+    ROLE_CALLER,
     TrustAnchor,
     generate_private_key,
     issue_capcert,
@@ -37,6 +38,7 @@ def test_default_lifetime_is_24_hours_and_not_after_is_signed() -> None:
         not_before=not_before,
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
+        role=ROLE_CALLER,
     )
     assert cert["not_after"] == cert["expires_at"]
     verified = verify_capcert(cert, anchor, not_before + timedelta(hours=1))
@@ -58,6 +60,7 @@ def test_not_yet_valid_capcert_is_rejected() -> None:
         not_after=NOW + timedelta(hours=2),
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
+        role=ROLE_CALLER,
     )
     with pytest.raises(CapCertNotYetValid) as raised:
         verify_capcert(cert, anchor, NOW)
@@ -77,6 +80,7 @@ def test_revoked_cert_id_from_a_json_file_is_rejected(tmp_path) -> None:
         allowed_tools=["ledger_balance"],
         allowed_scopes=["ledger.read"],
         cert_id="cert-to-revoke",
+        role=ROLE_CALLER,
     )
     path = tmp_path / "revoked.json"
     path.write_text(json.dumps({"revoked": ["cert-to-revoke"]}), encoding="utf-8")

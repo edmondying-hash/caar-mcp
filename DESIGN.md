@@ -1,6 +1,6 @@
-# CAAR-MCP v0.2 design
+# CAAR-MCP design
 
-v0.2 is the attestation slice: CapCert, signed hops, and receipts, carried in MCP `_meta.caar`, plus a durable nonce file, a hop freshness window, an encrypted issuer key, and cert revocation.
+v0.2 is the MCP attestation slice: CapCert, signed hops, and receipts, carried in MCP `_meta.caar`, plus a durable nonce file, a hop freshness window, an encrypted issuer key, and cert revocation. v0.3 adds the same checks for plain function calling, including a tool-list check before a model sees the definitions. The function-calling wire format is below and in `docs/FUNCTIONS.md`.
 
 The v3 technical specification and the MCP implementation guide were the named inputs. Those PDFs were not mounted in the environment that built this tree, so this file is not a section-numbered redline of the draft. It records the wire format that is actually signed, and the places v0 refuses to copy the failure modes the review called out or to include the rest of the v3 runtime.
 
@@ -11,10 +11,12 @@ All signatures are Ed25519 over the RFC 8785 (JCS) bytes of the document with th
 CapCert (`caar.capcert/v0`), signed by the issuer:
 
 * `subject_public_key` is inside the signed body. That is the only hop verification key.
+* `role`: required `"caller"` or `"server"` (`ROLE_CALLER`, `ROLE_SERVER`). Missing or invalid values are rejected with `malformed`. Verifiers enforce `expected_role="caller"` on hops and `expected_role="server"` on server certs and `caar.tool-manifest/v0` (`role_violation` on mismatch).
 * `epoch`, `not_before`, `not_after`. Default life is 24 hours when the caller sets neither end. `expires_at` is written as the same instant and still accepted, so v0 callers keep working. If both are present they must match. `capcert_expired` and `capcert_not_yet_valid` are unchanged.
 * `cert_id` is what a revocation list names. `verify_capcert(..., revoked=load_revocation_list(path))` rejects a listed id with `revoked` after the signature check.
 * `allowed_tools`, `allowed_scopes` (sorted, unique, exact strings)
 * `tool_digests`: optional map of tool name to the binding digest below. A server cert must pin every tool it serves. A caller cert may pin a tool; if it does, the hop's `tool_digest` has to match.
+* Unknown top-level fields are rejected with `malformed` (except `issuer_public_key`, whose mismatch still raises `capcert_key_mismatch`).
 
 Tool binding (`caar.tool-binding/v0`), one digest:
 
@@ -23,7 +25,9 @@ sha256(JCS({
   name, description, input_schema,
   code_sha256,      # sha256(inspect.getsource)
   bytecode_sha256,  # sha256(co_code)
-  consts_sha256     # sha256 of repr(co_consts), nested code as bytecode
+  consts_sha256     # sha256 of canonical fingerprint over recursive CodeType
+                    # (co_code, co_consts, co_names, co_freevars, co_cellvars,
+                    # co_varnames), __defaults__, __kwdefaults__, and __closure__
 }))
 ```
 
@@ -31,11 +35,13 @@ Hop (`caar.hop/v0`), signed by the CapCert subject:
 
 * the full CapCert, so the signature covers which cert was presented
 * `tool_name`, `scopes`, `args_digest` (sha256 of JCS arguments), `tool_digest`
+* `audience`: required target server `subject_id` (non-empty string; missing or empty is `malformed`). `CaarClientMiddleware.build_meta` and `FunctionCaller.sign_call` set `audience = server["subject_id"]`; `caar_server_middleware` and `FunctionVerifier.dispatch` verify `expected_audience = server["subject_id"]` on the leaf hop (`audience_mismatch` on mismatch).
 * `nonce` (at least 128 bits), `issued_at` (inside the signed bytes), `expires_at` (cannot outlive the cert)
 * `issued_at` older than 300 seconds is `stale`. `issued_at` more than 30 seconds ahead of the verifier is `future`. `hop_expired` is still the hop's own `expires_at`. The v0 `hop_not_yet_valid` code is unused for this check.
 * `downstream`: `{allowed_tools, allowed_scopes}` or null
 * `parent_hop`: an earlier hop used as an attenuation, or null
 * `hop_signature`
+* Unknown top-level fields are rejected with `malformed` (except `signer_public_key` / `public_key`, whose mismatch still raises `capcert_key_mismatch`).
 
 Receipt (`caar.receipt/v0`), signed by the server subject key:
 
@@ -60,7 +66,7 @@ The client checks the returned CapCert against the cert it was configured with (
 
 4. **One tool digest.** Description, schema, and code are not three unsigned fields. Tampering any one of them changes the digest the server cert pins, and the middleware refuses the call before the tool runs.
 
-5. **Time and replay.** `not_before <= now < not_after` for the cert. The hop must fall inside the cert window, inside the 300 second freshness window, and inside 30 seconds of future skew, and `now < hop.expires_at`. The leaf hop's nonce is recorded only after those checks. `NonceStore.check_and_record(nonce, issued_at)` returns false on a duplicate. `SqliteNonceStore` uses WAL and `INSERT` against a primary key, so two concurrent callers cannot both observe success, and a new process on the same file still rejects the nonce. Entries older than the freshness window are deleted. `MemoryNonceStore` / `NonceCache` is still process-local. Embedded parent hops are evidence and do not consume a nonce.
+5. **Time and replay.** `not_before <= now < not_after` for the cert. The hop must fall inside the cert window, inside the 300 second freshness window, and inside 30 seconds of future skew, and `now < hop.expires_at`. The leaf hop's nonce is recorded only after hop authentication, freshness, audience, caller grant, delegation, and `args_digest` checks pass (before server policy and live digest checks). `verify_hop` rejects a nonce store whose `.window` is shorter than `freshness_window` (`malformed`). `NonceStore.check_and_record(nonce, issued_at)` returns false on a duplicate. `SqliteNonceStore` uses WAL, `idx_nonces_issued_at` index, `BEGIN IMMEDIATE`, `busy_timeout=5000`, a lock-guarded reusable connection, and `INSERT` against a primary key, so concurrent threads or processes cannot both observe success, and a new process on the same file still rejects the nonce. Entries older than the freshness window are deleted. `MemoryNonceStore` / `NonceCache` is still process-local. Embedded parent hops are evidence and do not consume a nonce.
 
 6. **Downstream is attenuation.** A child tool and its scopes must be subsets of the parent `downstream` grant, and a child `downstream` must be a subset of that grant. A child must not outlive the parent. Missing `downstream` means no child call.
 
@@ -84,8 +90,47 @@ Scope strings are not hierarchical. The draft's sample code, where a signature w
 
 * Loading the encrypted PEM decrypts the issuer key into process memory. A memory read forges certs. The public PEM is all a verifier should be given.
 * SQLite replay state is local. Copying the file to another host copies the nonces; not copying it reopens replays. Two servers do not share it.
-* `inspect.getsource` reads the file at the function's line number. A `__code__` patch that leaves that file mapping alone is caught only because `co_code` and `co_consts` are also inside the digest. A change the interpreter does not reflect in those fields is not covered.
+* `inspect.getsource` reads the file at the function's line number. A `__code__` patch that leaves that file mapping alone is caught because `co_code`, recursive `CodeType` metadata (`co_consts`, `co_names`, `co_freevars`, `co_cellvars`, `co_varnames`), `__defaults__`, `__kwdefaults__`, and `__closure__` cells are also inside the digest. Changes outside those structures (such as mutated module globals or C extensions) are not covered.
 * Arguments and schemas must be JCS values. Non-finite floats are rejected. Prefer integers inside the I-JSON range (±(2^53−1)); `rfc8785` refuses integers a float64 cannot round-trip.
-* `MCPServer.middleware` is provisional in mcp 2.3.0, and the live function is read from `_tool_manager`. A later SDK can move either one.
+* `MCPServer.middleware` is provisional in mcp 2.3.0, and the live function is read from `_tool_manager`. A later SDK can move either one. Only `tools/call` is gated; `resources/read` and `prompts/get` pass through unchanged.
 * After a verified hop is accepted, a later policy failure (for example a poisoned tool) has already consumed the nonce. The client must sign a new hop. The tool still does not run.
-* Clock rollback can make a purged nonce acceptable again on a newly signed hop. The old envelope still fails if it is outside the freshness window. Hop `issued_at` may sit at most 30 seconds in the future. Receipts still use their own 60 second skew and 5 minute age.
+* Clock rollback can make a purged nonce acceptable again on a newly signed hop. The old envelope still fails if it is outside the freshness window. Hop `issued_at` may sit at most 30 seconds in the future. Standalone `verify_receipt` defaults to 60 seconds future skew and 5 minutes max age; `CaarClientMiddleware` and `FunctionCaller` pass their configured `max_future_skew` (default 30 seconds) when verifying receipts.
+
+## Function calling (v0.4)
+
+Function calling reuses the v0.2 documents. It does not add a CapCert, hop, or receipt version. `caar.functions/v0` is the outer call. `caar.tool-manifest/v0` is the signed fingerprint a service publishes for a gateway. Provider JSON is not signed as a blob; the signed bytes are still RFC 8785 of the hop, the CapCert, the binding document, the manifest, and the result document.
+
+CapCert fields keep their names:
+
+* `allowed_tools` — function names
+* `tool_digests` — `tool_binding_digest` (`caar.tool-binding/v0`) at issue time
+* `allowed_scopes` — exact strings the function's required scopes are drawn from
+
+`issue_function_capcert` writes that cert with `role="server"` by default (pass `role="caller"` for caller certs). A server cert and a caller cert both pin the digests.
+
+Tool list, checked by `verify_tool_list` before the bytes are eligible to be shown to a model. Two shapes, and no other keys:
+
+* OpenAI: `{type: "function", function: {name, description, parameters}}`
+* Anthropic: `{name, description, input_schema}`
+
+`parameters` and `input_schema` are the schema inside the binding digest. The digest is recomputed from those three fields plus the registered callable (source, bytecode, recursive code metadata, defaults, and closures). A description edit, a hidden schema property, or any extra key is `tool_poisoned`. A name absent from the cert is `scope_violation`. The trust anchor verifies the CapCert before the pin is read. This check runs in the process that holds the callables. MCP `tools/list` is still unsigned.
+
+A gateway that does not hold the callables verifies `caar.tool-manifest/v0` instead. The service signs it with its `role="server"` CapCert subject key over RFC 8785 bytes (`sign_tool_manifest` and `verify_tool_manifest` enforce `expected_role="server"`). The body is `service_id`, `issued_at`, `not_after`, the embedded service CapCert, and one entry per tool: `name`, `description`, `input_schema`, `binding_digest`, and the three code hashes from the binding document. The gateway rebuilds the binding digest from the model-facing name, description, and schema plus those hashes, and requires the issuer pin. Multiple replicas of the same `service_id` publishing identical tool entries are accepted; conflicting definitions across manifests raise `malformed`. `unknown_tool`, `tool_poisoned`, `role_violation`, `manifest_signature_invalid`, `manifest_expired`, `manifest_not_yet_valid`, `revoked`, and the existing CapCert codes are the refusals. `GET /manifest` on the function HTTP and ASGI apps returns the document `publish_manifest` last signed; if the manifest's 1-hour TTL has elapsed while `server_capcert` is still valid, `GET /manifest` transparently refreshes it when live code still matches the CapCert and previous published pin, or refuses with HTTP 503 (`caar_code`) if code drifted. At call time the service re-verifies the published manifest with `check_expiry=False` (keeping full CapCert expiry/revocation checks) so calls do not break after 1 hour while still refusing any code swap after publication with `tool_poisoned`.
+
+Model output is parsed, not trusted. OpenAI `function.arguments` is a JSON string. Anthropic `input` is an object. The hop's `args_digest` is SHA-256 of the JCS object, so the raw string is not what is signed.
+
+Request:
+
+```text
+{v: caar.functions/v0, name, arguments, hop}
+```
+
+`hop` is `caar.hop/v0`. `tool_name` is the function name. `audience` is set to the target server CapCert's `subject_id` and verified on dispatch (`audience_mismatch`). `tool_digest` is the server cert's pin, not a digest the caller recomputes from a swapped function. The signature is the caller CapCert subject key. Freshness, replay (`NonceStore`, including `SqliteNonceStore`), role, audience, and scope checks are the hop checks. The verifier then requires the registered function's scopes, recomputes the live binding digest, and binds arguments with `inspect.signature(fn).bind(**arguments)` (bad parameter names/missing args fail cleanly with `malformed` rather than an unhandled 500). Mismatch with the CapCert pin, or with the published manifest when one exists, is `tool_poisoned` and the callable is not invoked. That is what catches a code swap after a clean listing or after publication.
+
+Response on success: `{v, ok: true, name, result, is_error, receipt, server_capcert}`. The receipt is `caar.receipt/v0`. `result_digest` covers `caar.result/v0` with the return value in `structured_content.result` and a text block. `verify_response` binds that digest to the result and binds `args_digest` to the arguments on the signed request. The receipt key is the pinned server subject, not a key carried on the receipt.
+
+`FunctionVerifier.handle_request` returns that object, or `{v, ok: false, caar_code, message}`, and does not raise `CaarError`. `POST /call` and `GET /manifest` on `function_http_server` (stdlib) and `function_asgi_app` (including clean `http.disconnect` handling) speak JSON. The HTTP body is not the signed bytes. The server does not terminate TLS.
+
+Hop and receipt codes add `audience_mismatch` and `role_violation` alongside `tool_poisoned`, `scope_violation`, `replay`, `stale`, `future`, `hop_signature_invalid`, `args_digest_mismatch`, `receipt_invalid`, `malformed`. The manifest adds `unknown_tool`, `manifest_signature_invalid`, `manifest_expired`, and `manifest_not_yet_valid`. Issuer, revocation, and certificate lifetime keep the CapCert codes.
+
+Limits that are specific to this path: `FunctionRegistry` supports synchronous callables only (`async def` is rejected at registration); the local listing check still needs the callables; the manifest's code commitment is a hash, not the source; a description that was already poisoned when the issuer signed the digest is not something the gateway can detect; the dispatcher checks Python signature binding but does not run a full JSON Schema validator on arguments; OpenAI `strict` and Anthropic `cache_control` are rejected rather than signed; return values must be RFC 8785 values. Key custody, the local nonce file, and the lack of a measured runtime are the v0.2 limits above.

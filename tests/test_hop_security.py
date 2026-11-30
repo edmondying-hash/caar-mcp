@@ -7,6 +7,7 @@ import pytest
 
 from caar_mcp import (
     NonceCache,
+    ROLE_CALLER,
     TrustAnchor,
     generate_private_key,
     issue_capcert,
@@ -51,6 +52,7 @@ def _materials(epoch: int = 1):
         allowed_tools=["ledger_balance", "admin_wipe"],
         allowed_scopes=["ledger.read", "ledger.write"],
         tool_digests={"ledger_balance": digest},
+        role=ROLE_CALLER,
     )
     return issuer, anchor, subject, cert, digest
 
@@ -64,6 +66,7 @@ def _hop(subject, cert, anchor, **kwargs):
         scopes=["ledger.read"],
         arguments={"account": "acct-100"},
         tool_digest=cert["tool_digests"]["ledger_balance"],
+        audience="ledger-server",
         now=NOW,
     )
     fields.update(kwargs)
@@ -176,6 +179,7 @@ def test_downstream_cannot_widen_tools_or_scopes() -> None:
         allowed_tools=["ledger_balance", "admin_wipe"],
         allowed_scopes=["ledger.read", "ledger.write"],
         tool_digests={"ledger_balance": digest},
+        role=ROLE_CALLER,
     )
     child_cert = issue_capcert(
         issuer_private_key=issuer,
@@ -187,6 +191,7 @@ def test_downstream_cannot_widen_tools_or_scopes() -> None:
         expires_at=expires_at,
         allowed_tools=["ledger_balance", "admin_wipe"],
         allowed_scopes=["ledger.read", "ledger.write"],
+        role=ROLE_CALLER,
     )
     parent = _hop(
         subject,
@@ -202,6 +207,7 @@ def test_downstream_cannot_widen_tools_or_scopes() -> None:
         scopes=["ledger.read"],
         arguments={},
         tool_digest=digest,
+        audience="ledger-server",
         now=NOW,
         parent_hop=parent,
     )
@@ -215,6 +221,7 @@ def test_downstream_cannot_widen_tools_or_scopes() -> None:
         scopes=["ledger.read", "ledger.write"],
         arguments={"account": "acct-100"},
         tool_digest=digest,
+        audience="ledger-server",
         now=NOW,
         parent_hop=parent,
     )
@@ -228,6 +235,7 @@ def test_downstream_cannot_widen_tools_or_scopes() -> None:
         scopes=["ledger.read"],
         arguments={"account": "acct-100"},
         tool_digest=digest,
+        audience="ledger-server",
         now=NOW,
         parent_hop=parent,
     )

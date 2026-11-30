@@ -1,7 +1,8 @@
 """Typed failures for CapCert, hop, and receipt verification.
 
-``code`` is stable for tests and for the MCP error ``data.caar_code`` field.
-Messages stay short and never include key material.
+``code`` is stable for tests, for the MCP error ``data.caar_code`` field, and
+for the function-calling boundary's ``caar_code`` field. Messages stay short
+and never include key material.
 """
 
 
@@ -99,3 +100,39 @@ class ArgsDigestMismatch(CaarError):
 
 class ReceiptInvalid(CaarError):
     code = "receipt_invalid"
+
+
+class ManifestSignatureInvalid(CaarError):
+    """Manifest signature did not verify under the service CapCert subject key."""
+
+    code = "manifest_signature_invalid"
+
+
+class ManifestExpired(CaarError):
+    """Manifest ``not_after`` has passed."""
+
+    code = "manifest_expired"
+
+
+class ManifestNotYetValid(CaarError):
+    """Manifest ``issued_at`` is outside the allowed future skew."""
+
+    code = "manifest_not_yet_valid"
+
+
+class UnknownTool(CaarError):
+    """A model-facing tool is not in any signed manifest."""
+
+    code = "unknown_tool"
+
+
+class AudienceMismatch(CaarError):
+    """Hop ``audience`` does not match the verifying server."""
+
+    code = "audience_mismatch"
+
+
+class RoleViolation(CaarError):
+    """CapCert ``role`` does not match the role required by this verifier."""
+
+    code = "role_violation"
