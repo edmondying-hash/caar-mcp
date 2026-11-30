@@ -171,3 +171,15 @@ Response on success: `{v, ok: true, name, result, is_error, receipt, server_capc
 Hop and receipt codes add `audience_mismatch` and `role_violation` alongside `tool_poisoned`, `scope_violation`, `replay`, `stale`, `future`, `hop_signature_invalid`, `args_digest_mismatch`, `receipt_invalid`, `malformed`. The manifest adds `unknown_tool`, `manifest_signature_invalid`, `manifest_expired`, and `manifest_not_yet_valid`. Issuer, revocation, and certificate lifetime keep the CapCert codes.
 
 Limits that are specific to this path: `FunctionRegistry` supports synchronous callables only (`async def` is rejected at registration); the local listing check still needs the callables; the manifest's code commitment is a hash, not the source; a description that was already poisoned when the issuer signed the digest is not something the gateway can detect; the dispatcher checks Python signature binding but does not run a full JSON Schema validator on arguments; OpenAI `strict` and Anthropic `cache_control` are rejected rather than signed; return values must be RFC 8785 values. Key custody, the local nonce file, and the lack of a measured runtime are the v0.2 limits above.
+
+## CapCert issuer (`issuer/`)
+
+The issuer service signs the CapCert document above. It does not add a version. Every certificate it issues sets `anchor` to `ten`, `issuer_id` and `issuer_party_id` to the configured party, `epoch` to the configured epoch, `alg` (including explicit `EdDSA`), `subject_alg`, and `issuer_key_id`. The signature is `issueCapcertAsync` under the active key. Only that key signs. Other published keys remain on `GET /v1/trust` so TEN can still verify certificates from the previous key.
+
+`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem`, `epoch`, `revoked`). `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature.
+
+`GET /v1/revocations` is `{ "v": "caar.revocations/v0", "revoked": ["<cert_id>"] }`, the same object `loadRevocationList` reads. `verifyCapcert(..., { revoked })` is what enforces it. The issuer does not push revocations.
+
+Issuance authentication is not a CapCert. The client sends `Authorization: Bearer` (the server stores SHA-256 of a pepper and the key) and `X-CAAR-PoP`, a subject-key signature over the raw JSON body. Policy is deny-by-default: one rule per subject and role, exact subject id, an allow-list of subject keys unless the operator sets `allow_any_subject_key`, and subset checks on scopes, tools, and TTL. Server roles always pin `tool_digests`. Those digests are client-supplied; the call path still recomputes the live digest later.
+
+Relationships stay on TEN's `TenTrustBackend`. This service does not publish them. See `issuer/README.md` for the operator steps and the threat-model notes in `SECURITY.md`.

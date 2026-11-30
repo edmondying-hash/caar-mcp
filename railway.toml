@@ -1,0 +1,13 @@
+# CapCert issuer. Build context is the repository root so the image can
+# compile typescript/ and issuer/. Do not set the service root directory
+# to issuer/.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "issuer/Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
+numReplicas = 1

@@ -53,3 +53,33 @@ jobs:
           npx tsx examples/roundtrip.ts
           npx tsx examples/function_calling.ts
           npx tsx examples/gateway_manifests.ts
+
+  issuer:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: caar
+          POSTGRES_PASSWORD: caar
+          POSTGRES_DB: caar_issuer
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U caar"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build caar-mcp
+        working-directory: typescript
+        run: npm ci && npm run build
+      - name: Test and build the issuer
+        working-directory: issuer
+        env:
+          DATABASE_URL: postgres://caar:caar@localhost:5432/caar_issuer
+        run: npm ci && npm run typecheck && npm test && npm run build

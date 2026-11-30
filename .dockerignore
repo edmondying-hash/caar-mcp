@@ -1,0 +1,10 @@
+.git
+**/.git
+**/node_modules
+**/dist
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/*.pem
+**/.env
+docs/whitepaper/*.pdf

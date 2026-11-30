@@ -1,0 +1,28 @@
+{
+  "name": "caar-issuer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CapCert issuer for one TEN party. Issues caar.capcert/v0 certificates the caar-mcp v0.5.0 verifier accepts.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "caar-mcp": "file:../typescript",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.15.4",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
