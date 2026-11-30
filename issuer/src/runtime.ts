@@ -50,7 +50,6 @@ export async function buildRuntime(config: ServiceConfig, store: Store, logger: 
         epoch: config.epoch,
         issuer: active,
         anchor: registry,
-        maxTtlSeconds: config.maxTtlSeconds,
       })
     : null;
   return {

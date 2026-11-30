@@ -428,7 +428,7 @@ async function handleDemo(
       note: "Toy tools only. Issuance still uses POST /v1/capcerts. This surface is off unless demo mode is explicit.",
       audience: demo.audience,
       hop_header: demo.hopHeader,
-      server_capcert: demo.serverCert,
+      server_capcert: await demo.serverCapcert(),
       tools: demo.tools,
       call: "POST /demo/call",
     });
