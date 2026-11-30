@@ -19,6 +19,49 @@ Public reads:
 
 The trust document published there at the time of this note is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, algorithm `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk` (unpadded base64url). Verifiers pin from `GET /v1/trust` and check that document's signature. Do not treat this paragraph as the trust anchor. Rotation and revocation change the live document without a README edit.
 
+This hostname, and the demo hostname below, may move to a custom domain later.
+
+## Try it: public demo issuer
+
+A separate demo issuer is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production deployment above. It only serves the toy tools.
+
+Fetch [https://caar-issuer-demo-production.up.railway.app/v1/trust](https://caar-issuer-demo-production.up.railway.app/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
+
+Certificates from this demo use party `caar-demo`, epoch `1`, subject `demo-caller`, tools `echo`, `time`, and `add`, scope `demo.echo`, a TTL of at most 600 seconds, and audience `caar-demo-server`.
+
+The API key below is a **public demo-only key**. It can only issue 10-minute certificates for those toy tools. It never works against the production issuer, and it may be rotated at any time.
+
+```text
+demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
+```
+
+Node.js 22.13 or newer:
+
+```bash
+curl -L https://codeload.github.com/edmondying-hash/caar-mcp/tar.gz/main | tar xz
+cd caar-mcp-main/typescript && npm ci && npm run build
+cd ../issuer && npm ci
+export ISSUER_URL=https://caar-issuer-demo-production.up.railway.app
+export API_KEY=demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
+npx tsx examples/demo-call.ts
+```
+
+`demo-call.ts` should print:
+
+```text
+success 200 {"text":"hello"}
+replay 400 replay
+tamper 400 args_digest_mismatch
+```
+
+Then, in the same `issuer/` directory:
+
+```bash
+SUBJECT_ID=demo-caller SCOPES=demo.echo TOOLS=echo npx tsx examples/issue-capcert.ts
+```
+
+Questions and feedback: [GitHub issues](https://github.com/edmondying-hash/caar-mcp/issues).
+
 ## Run locally (production shape)
 
 Node.js >= 22.13. Postgres must already be running. Build the library first so `file:../typescript` packs `dist/`.

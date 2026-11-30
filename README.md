@@ -221,6 +221,59 @@ Public reads, no credentials:
 
 `public_key` is the unpadded base64url Ed25519 key `PartyIssuerKey` accepts. Pin that key from the live `GET /v1/trust` response and check the document signature. This table is a snapshot, not the pin. Issuance is not one of these public routes.
 
+This hostname, and the demo hostname below, may move to a custom domain later.
+
+## Try it: public demo issuer
+
+A separate demo issuer is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production issuer above. It only serves the toy tools.
+
+Fetch [https://caar-issuer-demo-production.up.railway.app/v1/trust](https://caar-issuer-demo-production.up.railway.app/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
+
+Certificates from this demo use:
+
+| Field | Value |
+| --- | --- |
+| party | `caar-demo` |
+| epoch | `1` |
+| subject | `demo-caller` |
+| tools | `echo`, `time`, `add` |
+| scope | `demo.echo` |
+| TTL | at most 600 seconds |
+| audience | `caar-demo-server` |
+
+The API key below is a **public demo-only key**. It can only issue 10-minute certificates for those toy tools. It never works against the production issuer, and it may be rotated at any time.
+
+```text
+demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
+```
+
+Node.js 22.13 or newer:
+
+```bash
+curl -L https://codeload.github.com/edmondying-hash/caar-mcp/tar.gz/main | tar xz
+cd caar-mcp-main/typescript && npm ci && npm run build
+cd ../issuer && npm ci
+export ISSUER_URL=https://caar-issuer-demo-production.up.railway.app
+export API_KEY=demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
+npx tsx examples/demo-call.ts
+```
+
+`demo-call.ts` should print a successful echo, then a rejected replay, then a rejected tamper:
+
+```text
+success 200 {"text":"hello"}
+replay 400 replay
+tamper 400 args_digest_mismatch
+```
+
+The same shell can ask for a short caller CapCert and verify it against the trust document just fetched:
+
+```bash
+SUBJECT_ID=demo-caller SCOPES=demo.echo TOOLS=echo npx tsx examples/issue-capcert.ts
+```
+
+Questions and feedback: [GitHub issues](https://github.com/edmondying-hash/caar-mcp/issues).
+
 ## Security
 
 Supported versions and private vulnerability reports are in [SECURITY.md](SECURITY.md). Do not file security reports as public GitHub issues.
