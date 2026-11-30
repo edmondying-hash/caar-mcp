@@ -45,3 +45,18 @@ In scope:
 Out of scope:
 
 Behavior that [README.md](README.md) and [docs/FUNCTIONS.md](docs/FUNCTIONS.md) already state as a limit. That includes the example HTTP and ASGI servers, which do not terminate TLS, and a tool description or schema that was already malicious when the issuer signed the digest. Also out of scope are the other documented limits: MCP `tools/list` is not signed and MCP `resources/read` / `prompts/get` are not gated; the binding digest is not a measured boot and does not prove runtime behavior; changes outside source, bytecode, recursive code metadata, defaults, and closure cells (for example mutated module globals or C extensions) are not detected; the shipped signers are in-process (a remote `Signer` is an interface, not a bundled HSM, TPM, or KMS); the nonce store is one process or one SQLite file; call arguments are checked for Python signature binding (`inspect.signature`) rather than a full JSON Schema type validator; this is not the rest of the CAAR runtime (no shell sandbox, SQL hash chain, federation, or AI self-healing). Those are design limits, not undisclosed vulnerabilities.
+
+## CapCert issuer service
+
+`issuer/` issues CapCerts for one party. It is in scope for this policy when a bug lets a caller obtain a certificate the party's policy did not allow, forge or swap a signature, skip the subject-key proof, read a private key or API key from a response or log, or make `GET /v1/revocations` omit an id that was revoked and is still inside the cap.
+
+Out of scope for the issuer, in addition to the library limits above:
+
+* A verifier that does not pin `/v1/trust` and does not pass `/v1/revocations` into `verifyCapcert`. Expiry is then the only bound.
+* A database administrator changing policies or deleting revocation rows. Postgres is trusted for that state. It does not hold issuer private keys or raw API keys.
+* Demo mode (`CAAR_ISSUER_MODE=demo`), ephemeral issuer keys, the in-memory store, and `/demo` toy tools. Those are refused in production. Do not point TEN at a demo process.
+* Rate limits, which are per process. Run one replica, as `railway.toml` does.
+* A subject digest the client supplied. The issuer binds it into the cert and does not evaluate tool code.
+* `allow_any_subject_key` on a rule the operator chose. Possession of the API key plus any subject key is then enough for that subject id.
+
+Private keys are encrypted PKCS#8, decrypted only in process memory, and never logged. Production will not generate a key. Report issuer vulnerabilities the same way as library vulnerabilities, privately.

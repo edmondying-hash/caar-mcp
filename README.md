@@ -194,6 +194,10 @@ Details and the deliberate cuts from the v3 draft are in `DESIGN.md`.
 
 A wire-compatible TypeScript implementation for Node.js 22+ (with `@modelcontextprotocol/sdk` middleware, plain function calling, signed `caar.tool-manifest/v0` gateway verification, SQLite WAL replay protection, Ed25519 and ES256 signers, async nonce stores, encrypted PKCS#8 PEM keygen, and cross-language Python ↔ TypeScript interoperability tests) lives in [`typescript/`](typescript/README.md).
 
+## CapCert issuer
+
+[`issuer/`](issuer/README.md) is a Railway-oriented HTTP service that issues `caar.capcert/v0` certificates for one TEN party. TEN pins `GET /v1/trust` into `TenTrustBackend` (`alg`, `key_id`, epoch, party id) and passes `GET /v1/revocations` into `verifyCapcert`. Issuance is authenticated (API key plus proof of possession of the subject key) and denied unless a per-client policy allows the subject, role, scopes, tools, and TTL. Production loads encrypted issuer keys from the environment and stores clients, certificates, revocations, and the audit log in Postgres. Demo mode, including toy `echo` / `time` / `add` tools, stays off unless it is selected explicitly. The issuer README has the local run, the Railway settings, and the exact values TEN has to pin.
+
 ## Security
 
 Supported versions and private vulnerability reports are in [SECURITY.md](SECURITY.md). Do not file security reports as public GitHub issues.

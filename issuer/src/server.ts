@@ -1,0 +1,711 @@
+/**
+ * HTTP API.
+ *
+ * Issuance requires `Authorization: Bearer` (a per-client API key, stored as a
+ * hash) and `X-CAAR-PoP` (a signature over the raw body by the subject key).
+ * Policy denies anything the client's rules do not list. Unexpected failures
+ * return `internal` or `unavailable` with no stack and no request body.
+ */
+
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import http from "node:http";
+import { CaarError, verifyBytes, loadPublicKey } from "caar-mcp";
+import { apiKeyMatches, bearerToken, generateApiKey, hashApiKey } from "./api-key.js";
+import { SERVICE_NAME } from "./config.js";
+import { ConfigError, HttpError, clientErrorBody } from "./http-error.js";
+import type { ClientRecord } from "./store.js";
+import { issueCertificate } from "./issue-service.js";
+import { parseClientPolicy, parseIssueRequest, policyToJson } from "./policy.js";
+import { FixedWindowLimiter } from "./rate-limit.js";
+import type { Runtime } from "./runtime.js";
+
+const CERT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const CLIENT_ID_RE = CERT_ID_RE;
+
+type Actor = { kind: "admin" } | { kind: "client"; client: ClientRecord };
+
+export function createServer(runtime: Runtime): http.Server {
+  const limits = runtime.limits;
+  const ipRead = new FixedWindowLimiter(limits.ipReadPerWindow, limits.windowMs, limits.maxKeys);
+  const ipWrite = new FixedWindowLimiter(limits.ipWritePerWindow, limits.windowMs, limits.maxKeys);
+  const clientWrite = new FixedWindowLimiter(limits.clientWritePerWindow, limits.windowMs, limits.maxKeys);
+
+  return http.createServer((req, res) => {
+    const requestId = cryptoRandom();
+    res.setHeader("x-request-id", requestId);
+    const timer = setTimeout(() => {
+      if (!res.headersSent) {
+        sendJson(res, 503, {
+          ok: false,
+          error: "timeout",
+          message: "request timed out",
+          request_id: requestId,
+        });
+      }
+      req.destroy();
+    }, limits.requestTimeoutMs);
+    void handle(runtime, req, res, requestId, { ipRead, ipWrite, clientWrite })
+      .catch((err: unknown) => {
+        const mapped = mapError(err);
+        if (!(err instanceof HttpError) && !(err instanceof CaarError)) {
+          runtime.logger.error("request_failed", {
+            request_id: requestId,
+            name: err instanceof Error ? err.name : "Error",
+            code: errorCode(err),
+          });
+        }
+        const extra: Record<string, string> = {};
+        if (err instanceof HttpError && err.retryAfterSeconds !== null) {
+          extra["retry-after"] = String(err.retryAfterSeconds);
+        }
+        sendJson(res, mapped.status, mapped.body(requestId), extra);
+      })
+      .finally(() => {
+        clearTimeout(timer);
+      });
+  });
+}
+
+function cryptoRandom(): string {
+  return randomBytes(16).toString("hex");
+}
+
+function errorCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code: unknown }).code;
+    return typeof code === "string" || typeof code === "number" ? String(code) : undefined;
+  }
+  return undefined;
+}
+
+function mapError(err: unknown): { status: number; body: (requestId: string) => Record<string, unknown> } {
+  if (err instanceof HttpError) {
+    return { status: err.status, body: (requestId) => clientErrorBody(err, requestId) };
+  }
+  if (err instanceof CaarError) {
+    const status = err.code === "nonce_cache_full" ? 503 : 400;
+    const message = err.message.replace(/[\u0000-\u001f]/g, " ").slice(0, 200);
+    return {
+      status,
+      body: (requestId) => ({ ok: false, error: err.code, message, request_id: requestId }),
+    };
+  }
+  if (err instanceof ConfigError) {
+    return {
+      status: 503,
+      body: (requestId) => ({
+        ok: false,
+        error: "unavailable",
+        message: "request failed",
+        request_id: requestId,
+      }),
+    };
+  }
+  return {
+    status: 500,
+    body: (requestId) => ({
+      ok: false,
+      error: "internal",
+      message: "request failed",
+      request_id: requestId,
+    }),
+  };
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  extra: Record<string, string> = {},
+): void {
+  if (res.headersSent || res.writableEnded) {
+    return;
+  }
+  const raw = Buffer.from(JSON.stringify(body));
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": String(raw.length),
+    "x-content-type-options": "nosniff",
+    "cache-control": extra["cache-control"] ?? "no-store",
+    ...extra,
+  });
+  res.end(raw);
+}
+
+function clientAddress(req: http.IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const header = req.headers["x-forwarded-for"];
+    const value = Array.isArray(header) ? header[0] : header;
+    if (typeof value === "string") {
+      const first = value.split(",")[0]?.trim() ?? "";
+      if (first.length > 0 && first.length <= 64 && /^[A-Za-z0-9.:]+$/.test(first)) {
+        return first;
+      }
+    }
+  }
+  const remote = req.socket.remoteAddress ?? "unknown";
+  return remote.length > 64 ? "unknown" : remote;
+}
+
+function readBody(req: http.IncomingMessage, max: number): Promise<Buffer> {
+  const declared = req.headers["content-length"];
+  if (typeof declared === "string" && /^[0-9]+$/.test(declared) && Number(declared) > max) {
+    return Promise.reject(new HttpError(413, "body_too_large", "request body is too large"));
+  }
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const fail = (err: HttpError): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(err);
+    };
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > max) {
+        req.destroy();
+        fail(new HttpError(413, "body_too_large", "request body is too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", () => {
+      fail(new HttpError(400, "malformed", "request body could not be read"));
+    });
+    req.on("close", () => {
+      if (!settled) {
+        fail(new HttpError(503, "timeout", "request timed out"));
+      }
+    });
+  });
+}
+
+function requireJson(req: http.IncomingMessage): void {
+  const raw = req.headers["content-type"];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof value !== "string" || value.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    throw new HttpError(400, "malformed", "content-type must be application/json");
+  }
+}
+
+function parseJsonObject(raw: Buffer): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+  } catch {
+    throw new HttpError(400, "malformed", "request body is not JSON");
+  }
+  return parsed;
+}
+
+async function authenticate(runtime: Runtime, req: http.IncomingMessage): Promise<Actor> {
+  const header = req.headers.authorization;
+  const token = bearerToken(Array.isArray(header) ? undefined : header);
+  if (token === null) {
+    throw new HttpError(401, "unauthorized", "unauthorized");
+  }
+  if (apiKeyMatches(token, runtime.adminKeyHash.toString("hex"), runtime.pepper)) {
+    return { kind: "admin" };
+  }
+  const client = await runtime.store.clientByKeyHash(hashApiKey(token, runtime.pepper).toString("hex"));
+  if (client === null) {
+    throw new HttpError(401, "unauthorized", "unauthorized");
+  }
+  return { kind: "client", client };
+}
+
+function assertAllowed(result: { allowed: boolean; retryAfterSeconds: number }): void {
+  if (!result.allowed) {
+    throw new HttpError(429, "rate_limited", "too many requests", result.retryAfterSeconds);
+  }
+}
+
+function assertClientLimit(actor: Actor, clientWrite: FixedWindowLimiter): void {
+  const bucket = actor.kind === "admin" ? "admin" : actor.client.clientId;
+  assertAllowed(clientWrite.take(bucket));
+}
+
+async function recordDenial(
+  runtime: Runtime,
+  requestId: string,
+  clientId: string | null,
+  reason: string,
+  extra: Record<string, unknown> = {},
+): Promise<void> {
+  try {
+    await runtime.store.audit({
+      event: "denied",
+      clientId,
+      certId: null,
+      detail: { request_id: requestId, reason, ...extra },
+    });
+  } catch {
+    runtime.logger.error("audit_failed", { request_id: requestId });
+  }
+}
+
+function singleHeader(req: http.IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  if (Array.isArray(value)) {
+    throw new HttpError(400, "malformed", "duplicate header");
+  }
+  return value;
+}
+
+function verifyPop(subjectPublicKey: string, header: string | undefined, body: Buffer): void {
+  if (header === undefined || header.length === 0 || header.length > 512) {
+    throw new HttpError(401, "pop_invalid", "subject proof of possession is missing or invalid");
+  }
+  try {
+    verifyBytes(loadPublicKey(subjectPublicKey), header, body, "hop");
+  } catch {
+    throw new HttpError(401, "pop_invalid", "subject proof of possession is missing or invalid");
+  }
+}
+
+function idempotencyKey(req: http.IncomingMessage): string | null {
+  const raw = singleHeader(req, "idempotency-key");
+  if (raw === undefined) {
+    return null;
+  }
+  if (!CERT_ID_RE.test(raw)) {
+    throw new HttpError(400, "malformed", "Idempotency-Key is invalid");
+  }
+  return raw;
+}
+
+function reasonText(value: unknown): string {
+  if (value === undefined) {
+    return "revoked";
+  }
+  if (typeof value !== "string") {
+    throw new HttpError(400, "malformed", "reason must be a string");
+  }
+  const clean = value.replace(/[^\u0020-\u007e]/g, "").trim();
+  if (clean.length === 0 || clean.length > 200) {
+    throw new HttpError(400, "malformed", "reason must be 1-200 printable characters");
+  }
+  return clean;
+}
+
+async function handle(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  limiters: { ipRead: FixedWindowLimiter; ipWrite: FixedWindowLimiter; clientWrite: FixedWindowLimiter },
+): Promise<void> {
+  if (req.url === undefined || req.url.includes("\\") || req.url.includes("\0")) {
+    throw new HttpError(400, "malformed", "request path was rejected");
+  }
+  const url = new URL(req.url, "http://127.0.0.1");
+  const path = url.pathname;
+  const method = req.method ?? "GET";
+  const ip = clientAddress(req, runtime.trustProxy);
+  const write = method === "POST";
+  if (!write) {
+    assertAllowed(limiters.ipRead.take(ip));
+  }
+
+  if (method === "GET" && path === "/health") {
+    const ok = await runtime.store.ready();
+    if (!ok) {
+      sendJson(res, 503, { ok: false, error: "unavailable", message: "dependency check failed", request_id: requestId });
+      return;
+    }
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (method === "GET" && path === "/version") {
+    sendJson(res, 200, {
+      service: SERVICE_NAME,
+      version: runtime.serviceVersion,
+      caar: "0.5.0",
+      mode: runtime.mode,
+      party_id: runtime.partyId,
+      epoch: runtime.epoch,
+      active_key_id: runtime.activeKeyId,
+    });
+    return;
+  }
+  if (method === "GET" && path === "/") {
+    sendJson(res, 200, {
+      service: SERVICE_NAME,
+      caar: "0.5.0",
+      mode: runtime.mode,
+      endpoints: {
+        health: "/health",
+        version: "/version",
+        trust: "/v1/trust",
+        revocations: "/v1/revocations",
+        issue: "POST /v1/capcerts",
+        ...(runtime.demo === null ? {} : { demo: "/demo" }),
+      },
+    });
+    return;
+  }
+  if (method === "GET" && path === "/v1/trust") {
+    sendJson(res, 200, runtime.trustDocument, { "cache-control": "public, max-age=60" });
+    return;
+  }
+  if (method === "GET" && path === "/v1/revocations") {
+    const ids = await runtime.store.revokedIds(runtime.revocationListCap + 1);
+    if (ids.length > runtime.revocationListCap) {
+      throw new HttpError(503, "unavailable", "revocation list is too large");
+    }
+    sendJson(res, 200, { v: "caar.revocations/v0", revoked: ids });
+    return;
+  }
+  const oneRevocation = /^\/v1\/revocations\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})$/.exec(path);
+  if (method === "GET" && oneRevocation !== null) {
+    const certId = oneRevocation[1] ?? "";
+    sendJson(res, 200, { cert_id: certId, revoked: await runtime.store.isRevoked(certId) });
+    return;
+  }
+  if (path === "/demo" || path === "/demo/manifest" || path === "/demo/call") {
+    if (runtime.demo === null) {
+      sendJson(res, 404, { ok: false, error: "not_found", message: "not found", request_id: requestId });
+      return;
+    }
+    await handleDemo(runtime, req, res, requestId, path, method, ip, limiters.ipWrite);
+    return;
+  }
+  if (method === "POST" && path === "/v1/capcerts") {
+    await handleIssue(runtime, req, res, requestId, ip, limiters);
+    return;
+  }
+  if (method === "POST" && path === "/v1/revocations") {
+    await handleRevoke(runtime, req, res, requestId, ip, limiters);
+    return;
+  }
+  if (path === "/v1/admin/clients" && (method === "GET" || method === "POST")) {
+    await handleClients(runtime, req, res, requestId, ip, limiters, method);
+    return;
+  }
+  const disable = /^\/v1\/admin\/clients\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})\/disable$/.exec(path);
+  if (method === "POST" && disable !== null) {
+    await handleDisable(runtime, req, res, requestId, ip, limiters, disable[1] ?? "");
+    return;
+  }
+  if (method === "GET" && path === "/v1/admin/audit") {
+    await handleAudit(runtime, req, res, requestId, url);
+    return;
+  }
+  if (method !== "GET" && method !== "POST") {
+    throw new HttpError(405, "method_not_allowed", "method is not allowed");
+  }
+  sendJson(res, 404, { ok: false, error: "not_found", message: "not found", request_id: requestId });
+}
+
+async function handleDemo(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  path: string,
+  method: string,
+  ip: string,
+  ipWrite: FixedWindowLimiter,
+): Promise<void> {
+  const demo = runtime.demo;
+  if (demo === null) {
+    throw new HttpError(404, "not_found", "not found");
+  }
+  if (method === "GET" && path === "/demo") {
+    sendJson(res, 200, {
+      ok: true,
+      service: "caar-demo",
+      note: "Toy tools only. Issuance still uses POST /v1/capcerts. This surface is off unless demo mode is explicit.",
+      audience: demo.audience,
+      hop_header: demo.hopHeader,
+      server_capcert: demo.serverCert,
+      tools: demo.tools,
+      call: "POST /demo/call",
+    });
+    return;
+  }
+  if (method === "GET" && path === "/demo/manifest") {
+    sendJson(res, 200, await demo.manifest());
+    return;
+  }
+  if (method === "POST" && path === "/demo/call") {
+    assertAllowed(ipWrite.take(ip));
+    requireJson(req);
+    const body = await readBody(req, Math.min(runtime.limits.maxBodyBytes, 4_096));
+    const header = singleHeader(req, "x-caar-hop");
+    if (header === undefined || header.length === 0 || header.length > 65_536) {
+      throw new HttpError(400, "malformed", "X-CAAR-Hop is missing or invalid");
+    }
+    const outcome = await demo.call(header, body);
+    sendJson(res, 200, {
+      ok: true,
+      tool: outcome.tool,
+      result: outcome.result,
+      receipt: outcome.receipt,
+      server_capcert: outcome.serverCapcert,
+      request_id: requestId,
+    });
+    return;
+  }
+  throw new HttpError(405, "method_not_allowed", "method is not allowed");
+}
+
+async function handleIssue(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  ip: string,
+  limiters: { ipWrite: FixedWindowLimiter; clientWrite: FixedWindowLimiter },
+): Promise<void> {
+  assertAllowed(limiters.ipWrite.take(ip));
+  requireJson(req);
+  const raw = await readBody(req, runtime.limits.maxBodyBytes);
+  const actor = await authenticate(runtime, req);
+  assertClientLimit(actor, limiters.clientWrite);
+  if (actor.kind !== "client") {
+    throw new HttpError(403, "policy_denied", "admin credentials cannot issue certificates");
+  }
+  const client = actor.client;
+  if (client.disabled) {
+    await recordDenial(runtime, requestId, client.clientId, "client_disabled");
+    throw new HttpError(403, "client_disabled", "client is disabled");
+  }
+  let parsed: ReturnType<typeof parseIssueRequest>;
+  try {
+    parsed = parseIssueRequest(parseJsonObject(raw));
+  } catch (err) {
+    if (err instanceof HttpError) {
+      await recordDenial(runtime, requestId, client.clientId, err.code);
+    }
+    throw err;
+  }
+  try {
+    verifyPop(parsed.subjectPublicKey, singleHeader(req, "x-caar-pop"), raw);
+  } catch (err) {
+    await recordDenial(runtime, requestId, client.clientId, "pop_invalid", {
+      subject_id: parsed.subjectId,
+    });
+    throw err;
+  }
+  try {
+    const outcome = await issueCertificate(runtime, client, raw, parsed, idempotencyKey(req), requestId);
+    sendJson(res, outcome.status, { ok: true, capcert: outcome.cert, request_id: requestId });
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 400 || err.status === 403 || err.status === 409)) {
+      await recordDenial(runtime, requestId, client.clientId, err.code, {
+        subject_id: parsed.subjectId,
+        role: parsed.role,
+        scopes: parsed.scopes,
+        tools: parsed.tools,
+        ttl_seconds: parsed.ttlSeconds,
+      });
+    }
+    throw err;
+  }
+}
+
+async function handleRevoke(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  ip: string,
+  limiters: { ipWrite: FixedWindowLimiter; clientWrite: FixedWindowLimiter },
+): Promise<void> {
+  assertAllowed(limiters.ipWrite.take(ip));
+  requireJson(req);
+  const raw = await readBody(req, runtime.limits.maxBodyBytes);
+  const actor = await authenticate(runtime, req);
+  assertClientLimit(actor, limiters.clientWrite);
+  if (actor.kind === "client" && actor.client.disabled) {
+    throw new HttpError(403, "client_disabled", "client is disabled");
+  }
+  const body = parseJsonObject(raw);
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "malformed", "request body must be a JSON object");
+  }
+  const record = body as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "cert_id" && key !== "reason") {
+      throw new HttpError(400, "malformed", "request has unknown fields");
+    }
+  }
+  const certId = record.cert_id;
+  if (typeof certId !== "string" || !CERT_ID_RE.test(certId)) {
+    throw new HttpError(400, "malformed", "cert_id is invalid");
+  }
+  const result = await runtime.store.revoke({
+    certId,
+    actor: actor.kind === "admin" ? "admin" : actor.client.clientId,
+    reason: reasonText(record.reason),
+    ownerClientId: actor.kind === "admin" ? null : actor.client.clientId,
+  });
+  if (result === "missing" || result === "forbidden") {
+    throw new HttpError(404, "not_found", "certificate was not found");
+  }
+  sendJson(res, 200, {
+    ok: true,
+    cert_id: certId,
+    revoked: true,
+    already: result === "already",
+    request_id: requestId,
+  });
+}
+
+async function handleClients(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  ip: string,
+  limiters: { ipWrite: FixedWindowLimiter; clientWrite: FixedWindowLimiter },
+  method: string,
+): Promise<void> {
+  if (method === "GET") {
+    const actor = await authenticate(runtime, req);
+    if (actor.kind !== "admin") {
+      throw new HttpError(403, "policy_denied", "admin credentials are required");
+    }
+    const clients = await runtime.store.listClients();
+    sendJson(res, 200, {
+      ok: true,
+      clients: clients.map((client) => ({
+        client_id: client.clientId,
+        disabled: client.disabled,
+        policy: policyToJson(client.policy),
+      })),
+      request_id: requestId,
+    });
+    return;
+  }
+  assertAllowed(limiters.ipWrite.take(ip));
+  requireJson(req);
+  const raw = await readBody(req, runtime.limits.maxBodyBytes);
+  const actor = await authenticate(runtime, req);
+  assertClientLimit(actor, limiters.clientWrite);
+  if (actor.kind !== "admin") {
+    throw new HttpError(403, "policy_denied", "admin credentials are required");
+  }
+  const body = parseJsonObject(raw);
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "malformed", "request body must be a JSON object");
+  }
+  const record = body as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "client_id" && key !== "policy") {
+      throw new HttpError(400, "malformed", "request has unknown fields");
+    }
+  }
+  const clientId = record.client_id;
+  if (typeof clientId !== "string" || !CLIENT_ID_RE.test(clientId) || clientId === "admin" || clientId === "demo") {
+    throw new HttpError(400, "malformed", "client_id is invalid");
+  }
+  const policy = parseClientPolicy(record.policy, runtime.maxTtlSeconds);
+  let apiKey = "";
+  let keyHash = "";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    apiKey = generateApiKey();
+    const hash = hashApiKey(apiKey, runtime.pepper);
+    if (hash.length === runtime.adminKeyHash.length && timingSafeEqual(hash, runtime.adminKeyHash)) {
+      continue;
+    }
+    keyHash = hash.toString("hex");
+    break;
+  }
+  if (keyHash === "") {
+    throw new HttpError(500, "internal", "request failed");
+  }
+  const created = await runtime.store.createClient({ clientId, keyHash, policy });
+  if (created === "exists") {
+    throw new HttpError(409, "client_exists", "client_id or key is already registered");
+  }
+  await runtime.store.audit({
+    event: "client_created",
+    clientId,
+    certId: null,
+    detail: { request_id: requestId },
+  });
+  runtime.logger.info("client_created", { request_id: requestId, client_id: clientId });
+  sendJson(res, 201, { ok: true, client_id: clientId, api_key: apiKey, request_id: requestId });
+}
+
+async function handleDisable(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  ip: string,
+  limiters: { ipWrite: FixedWindowLimiter; clientWrite: FixedWindowLimiter },
+  clientId: string,
+): Promise<void> {
+  assertAllowed(limiters.ipWrite.take(ip));
+  requireJson(req);
+  const raw = await readBody(req, runtime.limits.maxBodyBytes);
+  const actor = await authenticate(runtime, req);
+  assertClientLimit(actor, limiters.clientWrite);
+  if (actor.kind !== "admin") {
+    throw new HttpError(403, "policy_denied", "admin credentials are required");
+  }
+  const body = parseJsonObject(raw);
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "malformed", "request body must be a JSON object");
+  }
+  const record = body as Record<string, unknown>;
+  if (Object.keys(record).some((key) => key !== "disabled") || typeof record.disabled !== "boolean") {
+    throw new HttpError(400, "malformed", "disabled must be a boolean");
+  }
+  const result = await runtime.store.setDisabled(clientId, record.disabled);
+  if (result === "missing") {
+    throw new HttpError(404, "not_found", "client was not found");
+  }
+  await runtime.store.audit({
+    event: record.disabled ? "client_disabled" : "client_enabled",
+    clientId,
+    certId: null,
+    detail: { request_id: requestId },
+  });
+  sendJson(res, 200, { ok: true, client_id: clientId, disabled: record.disabled, request_id: requestId });
+}
+
+async function handleAudit(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  url: URL,
+): Promise<void> {
+  const actor = await authenticate(runtime, req);
+  if (actor.kind !== "admin") {
+    throw new HttpError(403, "policy_denied", "admin credentials are required");
+  }
+  const rawLimit = url.searchParams.get("limit") ?? "50";
+  if (!/^[0-9]+$/.test(rawLimit)) {
+    throw new HttpError(400, "malformed", "limit is invalid");
+  }
+  const limit = Number(rawLimit);
+  if (limit < 1 || limit > 200) {
+    throw new HttpError(400, "malformed", "limit is invalid");
+  }
+  const events = await runtime.store.recentAudit(limit);
+  sendJson(res, 200, {
+    ok: true,
+    events: events.map((event) => ({
+      event: event.event,
+      client_id: event.clientId,
+      cert_id: event.certId,
+      detail: event.detail,
+    })),
+    request_id: requestId,
+  });
+}

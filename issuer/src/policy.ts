@@ -1,0 +1,360 @@
+/**
+ * Per-client issuance policy. No matching rule means deny.
+ *
+ * A rule names one subject and the roles, scopes, tools, and max TTL that
+ * subject may be granted. The requested grant must be a subset. Subject keys
+ * are an allow-list unless the operator sets `allow_any_subject_key`.
+ */
+
+import { loadPublicKey, publicKeyB64u } from "caar-mcp";
+import { HttpError } from "./http-error.js";
+
+export type CapCertRole = "caller" | "server";
+
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+
+export interface SubjectRule {
+  subjectId: string;
+  subjectPublicKeys: readonly string[];
+  allowAnySubjectKey: boolean;
+  roles: readonly CapCertRole[];
+  scopes: readonly string[];
+  tools: readonly string[];
+  maxTtlSeconds: number;
+  requireToolDigests: boolean;
+}
+
+export interface ClientPolicy {
+  rules: readonly SubjectRule[];
+}
+
+export interface IssueGrant {
+  subjectId: string;
+  subjectPublicKey: string;
+  role: CapCertRole;
+  scopes: string[];
+  tools: string[];
+  toolDigests: Record<string, string>;
+  ttlSeconds: number;
+  notBefore: Date;
+  issuerKeyId: string | null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function requireId(value: unknown, what: string): string {
+  if (typeof value !== "string" || !ID_RE.test(value)) {
+    throw new HttpError(400, "malformed", `${what} must match ${ID_RE.source}`);
+  }
+  return value;
+}
+
+function uniqueLabels(value: unknown, what: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new HttpError(400, "malformed", `${what} must be an array`);
+  }
+  if (value.length > 32) {
+    throw new HttpError(400, "malformed", `${what} has too many entries`);
+  }
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || !LABEL_RE.test(item)) {
+      throw new HttpError(400, "malformed", `${what} entries must be short labels`);
+    }
+    if (seen.has(item)) {
+      throw new HttpError(400, "malformed", `${what} contains duplicates`);
+    }
+    seen.add(item);
+  }
+  return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function canonicalKeys(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new HttpError(400, "malformed", "subject_public_keys must be an array");
+  }
+  if (value.length > 32) {
+    throw new HttpError(400, "malformed", "subject_public_keys has too many entries");
+  }
+  const seen = new Set<string>();
+  for (const item of value) {
+    let canonical: string;
+    try {
+      canonical = publicKeyB64u(loadPublicKey(item));
+    } catch {
+      throw new HttpError(400, "malformed", "subject_public_keys must be Ed25519 or P-256 public keys");
+    }
+    if (seen.has(canonical)) {
+      throw new HttpError(400, "malformed", "subject_public_keys contains duplicates");
+    }
+    seen.add(canonical);
+  }
+  return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function parseRule(value: unknown, maxTtlCeiling: number): SubjectRule {
+  if (!isPlainObject(value)) {
+    throw new HttpError(400, "malformed", "policy rule must be an object");
+  }
+  const allowed = new Set([
+    "subject_id",
+    "subject_public_keys",
+    "allow_any_subject_key",
+    "roles",
+    "scopes",
+    "tools",
+    "max_ttl_seconds",
+    "require_tool_digests",
+  ]);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new HttpError(400, "malformed", "policy rule has unknown fields");
+    }
+  }
+  const subjectId = requireId(value.subject_id, "subject_id");
+  const allowAny = value.allow_any_subject_key === true;
+  if (value.allow_any_subject_key !== undefined && typeof value.allow_any_subject_key !== "boolean") {
+    throw new HttpError(400, "malformed", "allow_any_subject_key must be a boolean");
+  }
+  const keys = canonicalKeys(value.subject_public_keys ?? []);
+  if (allowAny && keys.length > 0) {
+    throw new HttpError(400, "malformed", "allow_any_subject_key cannot be combined with a key allow-list");
+  }
+  if (!allowAny && keys.length === 0) {
+    throw new HttpError(400, "malformed", "subject_public_keys is required unless allow_any_subject_key is true");
+  }
+  const roles = uniqueLabels(value.roles, "roles");
+  if (roles.length === 0 || roles.some((role) => role !== "caller" && role !== "server")) {
+    throw new HttpError(400, "malformed", "roles must be caller, server, or both");
+  }
+  const scopes = uniqueLabels(value.scopes ?? [], "scopes");
+  const tools = uniqueLabels(value.tools ?? [], "tools");
+  if (scopes.length === 0 && tools.length === 0) {
+    throw new HttpError(400, "malformed", "a rule must allow a scope or a tool");
+  }
+  const maxTtl = value.max_ttl_seconds;
+  if (typeof maxTtl !== "number" || !Number.isInteger(maxTtl) || maxTtl < 1 || maxTtl > maxTtlCeiling) {
+    throw new HttpError(400, "malformed", "max_ttl_seconds exceeds the issuer ceiling or is not a positive integer");
+  }
+  const requireDigests = value.require_tool_digests === true;
+  if (value.require_tool_digests !== undefined && typeof value.require_tool_digests !== "boolean") {
+    throw new HttpError(400, "malformed", "require_tool_digests must be a boolean");
+  }
+  return {
+    subjectId,
+    subjectPublicKeys: keys,
+    allowAnySubjectKey: allowAny,
+    roles: roles as CapCertRole[],
+    scopes,
+    tools,
+    maxTtlSeconds: maxTtl,
+    requireToolDigests: requireDigests,
+  };
+}
+
+export function parseClientPolicy(value: unknown, maxTtlCeiling: number): ClientPolicy {
+  if (!isPlainObject(value)) {
+    throw new HttpError(400, "malformed", "policy must be an object");
+  }
+  if (Object.keys(value).some((key) => key !== "rules")) {
+    throw new HttpError(400, "malformed", "policy has unknown fields");
+  }
+  if (!Array.isArray(value.rules) || value.rules.length === 0 || value.rules.length > 32) {
+    throw new HttpError(400, "malformed", "policy rules must be a non-empty list of at most 32");
+  }
+  const rules = value.rules.map((rule) => parseRule(rule, maxTtlCeiling));
+  const seen = new Set<string>();
+  for (const rule of rules) {
+    for (const role of rule.roles) {
+      const id = `${rule.subjectId}\0${role}`;
+      if (seen.has(id)) {
+        throw new HttpError(400, "malformed", "two rules cover the same subject and role");
+      }
+      seen.add(id);
+    }
+  }
+  return { rules };
+}
+
+export function policyToJson(policy: ClientPolicy): Record<string, unknown> {
+  return {
+    rules: policy.rules.map((rule) => ({
+      subject_id: rule.subjectId,
+      subject_public_keys: [...rule.subjectPublicKeys],
+      allow_any_subject_key: rule.allowAnySubjectKey,
+      roles: [...rule.roles],
+      scopes: [...rule.scopes],
+      tools: [...rule.tools],
+      max_ttl_seconds: rule.maxTtlSeconds,
+      require_tool_digests: rule.requireToolDigests,
+    })),
+  };
+}
+
+const DIGEST_RE = /^[0-9a-f]{64}$/;
+
+function parseDigests(value: unknown, tools: readonly string[]): Record<string, string> {
+  if (value === undefined) {
+    return {};
+  }
+  if (!isPlainObject(value)) {
+    throw new HttpError(400, "malformed", "tool_digests must be an object");
+  }
+  const toolSet = new Set(tools);
+  const out: Record<string, string> = {};
+  for (const [name, digest] of Object.entries(value)) {
+    if (!toolSet.has(name)) {
+      throw new HttpError(400, "malformed", "tool_digests keys must be members of allowed_tools");
+    }
+    if (typeof digest !== "string" || !DIGEST_RE.test(digest)) {
+      throw new HttpError(400, "malformed", "tool_digests values must be lowercase sha256 hex");
+    }
+    out[name] = digest;
+  }
+  return out;
+}
+
+export interface ParsedIssueRequest {
+  subjectId: string;
+  subjectPublicKey: string;
+  subjectAlg: string | null;
+  role: CapCertRole;
+  scopes: string[];
+  tools: string[];
+  toolDigests: Record<string, string>;
+  ttlSeconds: number;
+  notBefore: string | null;
+  issuerKeyId: string | null;
+}
+
+export function parseIssueRequest(value: unknown): ParsedIssueRequest {
+  if (!isPlainObject(value)) {
+    throw new HttpError(400, "malformed", "request body must be a JSON object");
+  }
+  const allowed = new Set([
+    "subject_id",
+    "subject_public_key",
+    "subject_alg",
+    "role",
+    "allowed_scopes",
+    "allowed_tools",
+    "tool_digests",
+    "ttl_seconds",
+    "not_before",
+    "issuer_key_id",
+  ]);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new HttpError(400, "malformed", "request has unknown fields");
+    }
+  }
+  const subjectId = requireId(value.subject_id, "subject_id");
+  let subjectPublicKey: string;
+  try {
+    subjectPublicKey = publicKeyB64u(loadPublicKey(value.subject_public_key));
+  } catch {
+    throw new HttpError(400, "malformed", "subject_public_key must be an Ed25519 or P-256 public key");
+  }
+  let subjectAlg: string | null = null;
+  if (value.subject_alg !== undefined) {
+    if (value.subject_alg !== "EdDSA" && value.subject_alg !== "ES256") {
+      throw new HttpError(400, "malformed", "subject_alg must be EdDSA or ES256");
+    }
+    subjectAlg = value.subject_alg;
+  }
+  if (value.role !== "caller" && value.role !== "server") {
+    throw new HttpError(400, "malformed", "role must be caller or server");
+  }
+  const scopes = uniqueLabels(value.allowed_scopes ?? [], "allowed_scopes");
+  const tools = uniqueLabels(value.allowed_tools ?? [], "allowed_tools");
+  if (scopes.length === 0 && tools.length === 0) {
+    throw new HttpError(400, "malformed", "certificate must grant a scope or a tool");
+  }
+  const ttl = value.ttl_seconds;
+  if (typeof ttl !== "number" || !Number.isInteger(ttl) || ttl < 1) {
+    throw new HttpError(400, "malformed", "ttl_seconds must be a positive integer");
+  }
+  let notBefore: string | null = null;
+  if (value.not_before !== undefined) {
+    if (typeof value.not_before !== "string" || value.not_before.length > 40) {
+      throw new HttpError(400, "malformed", "not_before must be an RFC 3339 timestamp");
+    }
+    notBefore = value.not_before;
+  }
+  let issuerKeyId: string | null = null;
+  if (value.issuer_key_id !== undefined) {
+    issuerKeyId = requireId(value.issuer_key_id, "issuer_key_id");
+  }
+  return {
+    subjectId,
+    subjectPublicKey,
+    subjectAlg,
+    role: value.role,
+    scopes,
+    tools,
+    toolDigests: parseDigests(value.tool_digests, tools),
+    ttlSeconds: ttl,
+    notBefore,
+    issuerKeyId,
+  };
+}
+
+function isSubset(requested: readonly string[], allowed: readonly string[]): boolean {
+  const grant = new Set(allowed);
+  return requested.every((item) => grant.has(item));
+}
+
+/**
+ * Apply the client's rules. Throws HttpError on every refusal.
+ * Server certificates must pin a digest for every tool they name.
+ */
+export function authorizeIssue(
+  policy: ClientPolicy,
+  request: ParsedIssueRequest,
+  options: { maxTtlSeconds: number; issuerPublicKeys: ReadonlySet<string> },
+): { rule: SubjectRule } {
+  if (options.issuerPublicKeys.has(request.subjectPublicKey)) {
+    throw new HttpError(400, "malformed", "subject key must not be an issuer key");
+  }
+  if (request.ttlSeconds > options.maxTtlSeconds) {
+    throw new HttpError(403, "ttl_exceeds_policy", "requested ttl exceeds the issuer maximum");
+  }
+  const rule = policy.rules.find(
+    (item) => item.subjectId === request.subjectId && item.roles.includes(request.role),
+  );
+  if (rule === undefined) {
+    const subjectKnown = policy.rules.some((item) => item.subjectId === request.subjectId);
+    if (!subjectKnown) {
+      throw new HttpError(403, "subject_not_allowed", "subject is not allowed for this client");
+    }
+    throw new HttpError(403, "role_not_allowed", "requested role is not allowed for this subject");
+  }
+  if (!rule.allowAnySubjectKey && !rule.subjectPublicKeys.includes(request.subjectPublicKey)) {
+    throw new HttpError(403, "subject_key_not_allowed", "subject public key is not allowed");
+  }
+  if (!isSubset(request.scopes, rule.scopes)) {
+    throw new HttpError(403, "scope_not_allowed", "requested scope is not allowed");
+  }
+  if (!isSubset(request.tools, rule.tools)) {
+    throw new HttpError(403, "tool_not_allowed", "requested tool is not allowed");
+  }
+  if (request.ttlSeconds > rule.maxTtlSeconds) {
+    throw new HttpError(403, "ttl_exceeds_policy", "requested ttl exceeds the policy maximum");
+  }
+  const digestRequired = request.role === "server" || rule.requireToolDigests;
+  if (digestRequired) {
+    for (const tool of request.tools) {
+      if (request.toolDigests[tool] === undefined) {
+        throw new HttpError(403, "tool_digests_required", "every tool on this certificate needs a digest");
+      }
+    }
+  }
+  return { rule };
+}
