@@ -154,3 +154,9 @@ class AnchorCacheStale(CaarError):
     """A cached trust registry is older than its configured max age."""
 
     code = "anchor_cache_stale"
+
+
+class IssuerPartyMismatch(CaarError):
+    """The CapCert party does not own the issuer key that signed it."""
+
+    code = "issuer_party_mismatch"

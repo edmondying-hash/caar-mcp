@@ -8,6 +8,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import {
+  ALG_EDDSA,
   ANCHOR_TEN,
   AcceptAnyOf,
   AcceptTenOnly,
@@ -21,16 +22,21 @@ import {
   CaarClientMiddleware,
   CapCertEpochMismatch,
   CapCertKeyMismatch,
+  CapCertRevoked,
   FunctionCaller,
   FunctionRegistry,
   FunctionVerifier,
+  IssuerPartyMismatch,
+  Malformed,
   MemoryNonceStore,
   OPENAI_FORMAT,
+  PartyIssuerKey,
   ROLE_CALLER,
   ROLE_SERVER,
   RequireAll,
   RoleViolation,
   ScopeViolation,
+  TenRelationship,
   TenTrustBackend,
   TrustAnchor,
   TrustAnchorRegistry,
@@ -96,7 +102,7 @@ function cert(
   subjectId: string,
   subject: ReturnType<typeof generatePrivateKey>,
   role: typeof ROLE_CALLER | typeof ROLE_SERVER,
-  extra: { anchor?: string; epoch?: number } = {},
+  extra: { anchor?: string; epoch?: number; issuerPartyId?: string } = {},
 ) {
   const [notBefore, expiresAt] = window(NOW);
   return issueCapcert({
@@ -111,6 +117,7 @@ function cert(
     allowedScopes: ["ledger.read"],
     role,
     anchor: extra.anchor ?? null,
+    issuerPartyId: extra.issuerPartyId ?? null,
   });
 }
 
@@ -282,6 +289,87 @@ describe("trust-anchor backends", () => {
         recordNonce: false,
       }),
     ).toThrow(AnchorNotAccepted);
+  });
+
+  it("binds a TEN CapCert to the party that owns the signing key", () => {
+    const partyA = generatePrivateKey();
+    const partyB = generatePrivateKey();
+    const subject = generatePrivateKey();
+    const parties = [
+      new PartyIssuerKey("pty_a", publicKeyB64u(partyA), 1, { keyId: "a-1" }),
+      new PartyIssuerKey("pty_b", publicKeyB64u(partyB), 1, { keyId: "b-1" }),
+    ];
+    expect(parties[0]!.alg).toBe(ALG_EDDSA);
+    const backend = new TenTrustBackend(undefined, { parties });
+    const registry = new TrustAnchorRegistry([backend]);
+    const issued = cert(partyA, "pty_a", "subject", subject, ROLE_CALLER, { issuerPartyId: "pty_a" });
+    const verified = verifyCapcert(issued, registry, { now: NOW, expectedRole: ROLE_CALLER });
+    expect(verified.issuer_party_id).toBe("pty_a");
+
+    const stolen = resign(
+      cert(partyB, "pty_a", "subject", subject, ROLE_CALLER) as unknown as Record<string, unknown>,
+      partyB,
+      "signature",
+      { issuer_party_id: "pty_a", issuer_public_key: publicKeyB64u(partyB) },
+    );
+    expect(() => verifyCapcert(stolen, registry, { now: NOW })).toThrow(IssuerPartyMismatch);
+
+    const revoked = new TenTrustBackend(undefined, {
+      parties: [
+        new PartyIssuerKey("pty_a", publicKeyB64u(partyA), 1, { keyId: "a-1", revoked: true }),
+        parties[1]!,
+      ],
+    });
+    expect(() => verifyCapcert(issued, new TrustAnchorRegistry([revoked]), { now: NOW })).toThrow(CapCertRevoked);
+
+    const narrow = new TenTrustBackend(undefined, {
+      parties,
+      relationships: [
+        new TenRelationship(
+          "pty_a",
+          "subject",
+          publicKeyB64u(subject),
+          ROLE_CALLER,
+          ["other"],
+          ["ledger_balance"],
+        ),
+      ],
+    });
+    expect(() => verifyCapcert(issued, new TrustAnchorRegistry([narrow]), { now: NOW })).toThrow(ScopeViolation);
+
+    const allowed = new TenTrustBackend(undefined, {
+      parties,
+      relationships: [
+        new TenRelationship(
+          "pty_a",
+          "subject",
+          publicKeyB64u(subject),
+          ROLE_CALLER,
+          ["ledger.read"],
+          ["ledger_balance"],
+        ),
+      ],
+    });
+    expect(verifyCapcert(issued, new TrustAnchorRegistry([allowed]), { now: NOW }).subject_id).toBe("subject");
+
+    expect(() => new PartyIssuerKey("pty_a", publicKeyB64u(partyA), 1, { alg: "ES256" })).toThrow(Malformed);
+    expect(
+      () =>
+        new TenTrustBackend(undefined, {
+          parties: [
+            new PartyIssuerKey("pty_a", publicKeyB64u(partyA), 1),
+            new PartyIssuerKey("pty_b", publicKeyB64u(partyA), 1),
+          ],
+        }),
+    ).toThrow(Malformed);
+
+    const anchor = new TrustAnchor("caar-root", publicKeyOf(partyA), 1);
+    const legacy = cert(partyA, "caar-root", "subject", subject, ROLE_CALLER);
+    expect(verifyCapcert(legacy, anchor, { now: NOW }).issuer_party_id).toBeUndefined();
+    const mismatched = resign(legacy as unknown as Record<string, unknown>, partyA, "signature", {
+      issuer_party_id: "pty_other",
+    });
+    expect(() => verifyCapcert(mismatched, anchor, { now: NOW })).toThrow(IssuerPartyMismatch);
   });
 
   it("lets a tool policy accept a chain CapCert the server policy rejects", () => {

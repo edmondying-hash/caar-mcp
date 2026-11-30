@@ -21,9 +21,11 @@ from caar_mcp import (
     FunctionCaller,
     FunctionRegistry,
     FunctionVerifier,
+    PartyIssuerKey,
     RequireAll,
     ROLE_CALLER,
     ROLE_SERVER,
+    TenRelationship,
     TenTrustBackend,
     TrustAnchor,
     TrustAnchorRegistry,
@@ -42,6 +44,9 @@ from caar_mcp.errors import (
     AnchorNotAccepted,
     CapCertEpochMismatch,
     CapCertKeyMismatch,
+    CapCertRevoked,
+    IssuerPartyMismatch,
+    Malformed,
     RoleViolation,
     ScopeViolation,
 )
@@ -294,6 +299,96 @@ def test_require_all_needs_every_anchor_on_the_hop() -> None:
     with pytest.raises(AnchorNotAccepted) as raised:
         verify_hop(stripped, anchor=registry, now=NOW, nonce_cache=NonceCache(), record_nonce=False)
     assert raised.value.code == "anchor_not_accepted"
+
+
+def test_ten_registry_binds_each_capcert_to_the_party_that_owns_the_key() -> None:
+    party_a = generate_private_key()
+    party_b = generate_private_key()
+    subject = generate_private_key()
+    parties = [
+        PartyIssuerKey("pty_a", public_key_b64u(party_a), epoch=1, key_id="a-1"),
+        PartyIssuerKey("pty_b", public_key_b64u(party_b), epoch=1, key_id="b-1"),
+    ]
+    assert parties[0].alg == "EdDSA"
+    backend = TenTrustBackend(parties=parties)
+    registry = TrustAnchorRegistry([backend])
+    cert = _cert(
+        party_a,
+        "pty_a",
+        "subject",
+        subject,
+        ROLE_CALLER,
+        issuer_party_id="pty_a",
+    )
+    verified = verify_capcert(cert, registry, NOW, expected_role=ROLE_CALLER)
+    assert verified["issuer_party_id"] == "pty_a"
+
+    stolen = resign(
+        _cert(party_b, "pty_a", "subject", subject, ROLE_CALLER, issuer_party_id="pty_a"),
+        party_b,
+        "signature",
+        issuer_public_key=public_key_b64u(party_b),
+    )
+    with pytest.raises(IssuerPartyMismatch) as raised:
+        verify_capcert(stolen, registry, NOW)
+    assert raised.value.code == "issuer_party_mismatch"
+
+    revoked = TenTrustBackend(
+        parties=[
+            PartyIssuerKey("pty_a", public_key_b64u(party_a), epoch=1, key_id="a-1", revoked=True),
+            parties[1],
+        ]
+    )
+    with pytest.raises(CapCertRevoked):
+        verify_capcert(cert, TrustAnchorRegistry([revoked]), NOW)
+
+    narrow = TenTrustBackend(
+        parties=parties,
+        relationships=[
+            TenRelationship(
+                "pty_a",
+                "subject",
+                public_key_b64u(subject),
+                ROLE_CALLER,
+                frozenset({"other"}),
+                frozenset({"ledger_balance"}),
+            )
+        ],
+    )
+    with pytest.raises(ScopeViolation):
+        verify_capcert(cert, TrustAnchorRegistry([narrow]), NOW)
+    allowed = TenTrustBackend(
+        parties=parties,
+        relationships=[
+            TenRelationship(
+                "pty_a",
+                "subject",
+                public_key_b64u(subject),
+                ROLE_CALLER,
+                frozenset({"ledger.read"}),
+                frozenset({"ledger_balance"}),
+            )
+        ],
+    )
+    assert verify_capcert(cert, TrustAnchorRegistry([allowed]), NOW)["subject_id"] == "subject"
+
+    with pytest.raises(Malformed):
+        PartyIssuerKey("pty_a", public_key_b64u(party_a), epoch=1, alg="ES256")
+    with pytest.raises(Malformed):
+        TenTrustBackend(
+            parties=[
+                PartyIssuerKey("pty_a", public_key_b64u(party_a), epoch=1),
+                PartyIssuerKey("pty_b", public_key_b64u(party_a), epoch=1),
+            ]
+        )
+
+    # A single TrustAnchor is still one party. Certificates without issuer_party_id verify.
+    anchor = TrustAnchor("caar-root", party_a.public_key(), epoch=1)
+    legacy = _cert(party_a, "caar-root", "subject", subject, ROLE_CALLER)
+    assert "issuer_party_id" not in verify_capcert(legacy, anchor, NOW)
+    mismatched = resign(legacy, party_a, "signature", issuer_party_id="pty_other")
+    with pytest.raises(IssuerPartyMismatch):
+        verify_capcert(mismatched, anchor, NOW)
 
 
 def test_per_tool_policy_overrides_the_server_default() -> None:

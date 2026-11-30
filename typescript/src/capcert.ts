@@ -60,7 +60,13 @@ const CAPCERT_REQUIRED = new Set([
   "allowed_scopes",
   "tool_digests",
 ]);
-const CAPCERT_OPTIONAL = new Set(["not_after", "expires_at", "issuer_public_key", "anchor"]);
+const CAPCERT_OPTIONAL = new Set([
+  "not_after",
+  "expires_at",
+  "issuer_public_key",
+  "anchor",
+  "issuer_party_id",
+]);
 const CAPCERT_ALLOWED = new Set([...CAPCERT_REQUIRED, ...CAPCERT_OPTIONAL]);
 
 export interface CapCert {
@@ -80,6 +86,8 @@ export interface CapCert {
   issuer_public_key?: string;
   /** Omitted on the wire means `ten`. */
   anchor?: string;
+  /** Party that owns the issuer key. Omitted means `issuer_id` is that party. */
+  issuer_party_id?: string;
   signature: string;
 }
 
@@ -142,6 +150,7 @@ export interface IssueCapCertOptions {
   toolDigests?: Record<string, string> | null;
   certId?: string | null;
   anchor?: string | null;
+  issuerPartyId?: string | null;
 }
 
 /** Sign a CapCert with the issuer key. The subject key is inside the signed body. */
@@ -162,6 +171,7 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
     toolDigests = null,
     certId = null,
     anchor = null,
+    issuerPartyId = null,
   } = options;
 
   if (!isEd25519PrivateKey(issuerPrivateKey)) {
@@ -210,7 +220,19 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
   };
   // Omitted anchor is `ten` on verify. Issuance leaves it off unless the
   // caller names one, so v0.4 certificates stay byte-identical.
-  const signedBody = anchor === null ? body : { ...body, anchor: parseAnchorId(anchor) };
+  let signedBody: typeof body & { anchor?: string; issuer_party_id?: string } = body;
+  if (anchor !== null) {
+    signedBody = { ...signedBody, anchor: parseAnchorId(anchor) };
+  }
+  if (issuerPartyId !== null) {
+    if (typeof issuerPartyId !== "string" || !issuerPartyId) {
+      throw new Malformed("issuer_party_id must be a non-empty string");
+    }
+    if (issuerPartyId !== issuerId) {
+      throw new Malformed("issuer_party_id does not match issuer_id");
+    }
+    signedBody = { ...signedBody, issuer_party_id: issuerPartyId };
+  }
   const signature = signBytes(issuerPrivateKey, canonicalize(signedBody));
   return { ...signedBody, signature };
 }
@@ -309,7 +331,12 @@ export function verifyCapcert(
     registry.enforceMember(anchorId, toolName);
   }
   const backend = registry.require(anchorId);
-  if (backend instanceof TenTrustBackend) {
+  if (
+    backend instanceof TenTrustBackend &&
+    backend.legacySingleKey &&
+    backend.anchor !== null &&
+    !Object.prototype.hasOwnProperty.call(body, "issuer_party_id")
+  ) {
     const echoed = body.issuer_public_key;
     const anchorKey = publicKeyB64u(backend.anchor.publicKey);
     if (echoed !== undefined && !samePublicKey(String(echoed), anchorKey)) {
@@ -393,6 +420,12 @@ function checkShape(body: Record<string, unknown>): void {
       throw new Malformed("CapCert anchor must be a non-empty string");
     }
     parseAnchorId(body.anchor);
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "issuer_party_id")) {
+    const partyId = body.issuer_party_id;
+    if (typeof partyId !== "string" || !partyId) {
+      throw new Malformed("issuer_party_id must be a non-empty string");
+    }
   }
   const tools = body.allowed_tools;
   const scopes = body.allowed_scopes;

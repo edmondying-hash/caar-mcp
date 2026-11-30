@@ -30,6 +30,7 @@ A gateway that does not host the functions uses a signed tool manifest instead. 
 | `subject_public_key` | The only key that may sign hops (caller) or receipts/manifests (server) |
 | `role` | `"server"` (default of `issue_function_capcert`) or `"caller"`. Enforced on hops, servers, and manifests (`role_violation` on mismatch) |
 | `anchor` | Optional. `ten` or `chain:<registry-id>`. Omitted means `ten`. Pass `anchor=` to `issue_function_capcert` to include it. Unknown or unaccepted anchors are `anchor_not_accepted` |
+| `issuer_party_id` | Optional. Party that owns the issuer key. Must equal `issuer_id`. Omitted means `issuer_id` is that party |
 
 Issue one cert for the function runtime (`role="server"`) and one for the caller (`role="caller"`). Both pin the same digests. A later edit to the description, schema, source, bytecode, symbol/variable tables, defaults, nested code, or closure cells changes the live digest. The cert keeps the old pin.
 

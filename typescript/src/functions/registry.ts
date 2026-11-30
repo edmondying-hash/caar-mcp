@@ -282,6 +282,7 @@ export interface IssueFunctionCapcertOptions {
   certId?: string | null;
   role?: CapCertRole;
   anchor?: string | null;
+  issuerPartyId?: string | null;
 }
 
 /** Issue a CapCert whose tools are these functions and whose digests pin them. */
@@ -307,6 +308,7 @@ export function issueFunctionCapcert(
     certId = null,
     role = ROLE_SERVER,
     anchor = null,
+    issuerPartyId = null,
   } = options;
 
   if (typeof role !== "string" || !VALID_ROLES.has(role)) {
@@ -367,6 +369,7 @@ export function issueFunctionCapcert(
     certId,
     role,
     anchor,
+    issuerPartyId,
   });
 }
 

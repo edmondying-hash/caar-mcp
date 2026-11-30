@@ -17,6 +17,7 @@ CapCert (`caar.capcert/v0`), signed by the issuer:
 * `allowed_tools`, `allowed_scopes` (sorted, unique, exact strings)
 * `tool_digests`: optional map of tool name to the binding digest below. A server cert must pin every tool it serves. A caller cert may pin a tool; if it does, the hop's `tool_digest` has to match.
 * `anchor`: optional. Names the trust-anchor backend, `ten` or `chain:<registry-id>`. A certificate that omits it is `ten`. `issue_capcert` omits the field unless the caller passes `anchor`, so certificates issued the v0.4 way stay byte-identical. Unknown kinds, and anchors the verifier's policy does not accept, are `anchor_not_accepted`.
+* `issuer_party_id`: optional. The party that owns the issuer key (`pty_...`). Omitted means `issuer_id` is that party. When present it must equal `issuer_id`. A key registered to a different party is `issuer_party_mismatch`.
 * Unknown top-level fields are rejected with `malformed` (except `issuer_public_key`, whose mismatch still raises `capcert_key_mismatch`).
 
 Tool binding (`caar.tool-binding/v0`), one digest:
@@ -78,7 +79,9 @@ The client checks the returned CapCert against the cert it was configured with (
 
 Verification asks a backend whether an issuer is trusted for a CapCert right now: issuer key, subject, role, scopes, and time. The backend returns the issuer public key that must verify the signature, or raises an existing typed error (`capcert_key_mismatch`, `capcert_epoch_mismatch`, `scope_violation`, `role_violation`, `revoked`). A key inside the certificate is never the verification key by itself.
 
-`TenTrustBackend` wraps `TrustAnchor`. It still checks only that issuer key, `issuer_id`, and `epoch`. The signed CapCert remains the grant. Passing a bare `TrustAnchor` builds an accept-ten-only registry, which is the previous behavior.
+TEN is not an issuer. Each party (`party_id`, for example `pty_...`) signs CapCerts for its own agents and adapters with its own root key. `TenTrustBackend` is a registry of those keys. Every key carries `alg` (default `EdDSA`) and an optional `key_id`, plus an epoch and a revocation flag. A CapCert is bound to the party that owns the signing key: `issuer_id` is that party, and optional `issuer_party_id` must name the same party when it is present. Verification fails with `issuer_party_mismatch` when the key is registered to a different party, and with `revoked` when that key is revoked. Optional `TenRelationship` records narrow the cert by role, subject, scopes, and tools. With no relationships, the signed CapCert is still the grant.
+
+A `TrustAnchor` is a one-party registry: its `issuer_id` is the party and its public key is that party's EdDSA key with no `key_id`. Certificates that omit `issuer_party_id` take the historical check order, so existing certs keep verifying. Passing a bare `TrustAnchor` still builds an accept-ten-only registry.
 
 The verifier holds a registry of backends and an acceptance policy, at server scope and optionally per tool:
 

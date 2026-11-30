@@ -175,7 +175,9 @@ The issuer private key is stored as an encrypted PKCS#8 PEM, created atomically 
 
 v0.5.0 keeps that TEN anchor and puts it behind a backend interface. Given a CapCert — issuer key, subject, role, scopes, and the time of the check — a backend decides whether that issuer is trusted for it right now. It returns the issuer public key that must verify the signature, or raises one of the existing typed errors (`capcert_key_mismatch`, `capcert_epoch_mismatch`, `scope_violation`, `role_violation`, `revoked`). A key written inside the certificate is still not the verification key by itself.
 
-`TenTrustBackend` wraps today's `TrustAnchor`. It checks the same issuer key, `issuer_id`, and epoch. The signed CapCert is still the grant. A verifier configured with a bare `TrustAnchor` is an accept-ten-only registry, so existing deployments do not change behavior.
+TEN is not itself an issuer. Each party (`party_id`, for example `pty_...`) issues CapCerts for its own agents and adapters from its own root key, which may live in a KMS or HSM. `TenTrustBackend` stores the public keys TEN has registered for those parties. Each key carries `alg` (default `EdDSA`), an optional `key_id`, an epoch, and a revocation flag. The CapCert is bound to the party that owns the signing key: `issuer_id` is that party, and an optional `issuer_party_id` must name the same party when it is set. Verification fails with `issuer_party_mismatch` if the key is registered to a different party, and with `revoked` if TEN has revoked that key. When the registry includes relationships, TEN also narrows the certificate by role, subject, scopes, and tools. With no relationships, the signed CapCert remains the grant.
+
+A single `TrustAnchor` is a one-party registry. Its `issuer_id` is the party and its public key is that party's EdDSA key. Certificates that omit `issuer_party_id` still follow the historical check order, so existing deployments do not change. A verifier configured with a bare `TrustAnchor` is an accept-ten-only registry.
 
 A CapCert may name its backend in an optional `anchor` field: `ten`, or `chain:<registry-id>`. A certificate that omits the field is `ten`. Issuance leaves the field off unless the caller sets it, so certificates signed the v0.4 way still verify. Unknown anchor kinds, and anchors the verifier's policy does not accept, fail with `anchor_not_accepted`.
 
@@ -198,6 +200,7 @@ Key properties:
 - **Role separation.** A required signed `role` field takes `"caller"` or `"server"` (`ROLE_CALLER`, `ROLE_SERVER`); certificates omitting `role` or carrying any other value are rejected as `malformed`. Verifiers unconditionally check `expected_role="caller"` on hop certificates and `expected_role="server"` on server certificates and `caar.tool-manifest/v0`, rejecting mismatches with `role_violation` so neither a server certificate can sign caller hops nor a caller certificate can sign server receipts or tool manifests.
 - **Strict top-level schema.** Unknown top-level fields on a CapCert are rejected with `malformed` (while preserving the explicit `issuer_public_key` mismatch check that yields `capcert_key_mismatch`). The optional `anchor` field is on the allowlist.
 - **Anchor.** `anchor` names the trust-anchor backend (Section 4.2.1). Missing means `ten`.
+- **Party.** Optional `issuer_party_id` names the party that owns the issuer key. Omitted means `issuer_id` is that party. A key registered to another party is `issuer_party_mismatch`.
 - **Time bounds.** `not_before` and `not_after` are signed. The default lifetime is 24 hours. The same instant is also written as `expires_at` for backward compatibility; if both are present they must match.
 - **Epoch.** The certificate's `epoch` must equal the verifier's anchor epoch exactly. Raising the epoch invalidates every older certificate, and all verifiers must move together.
 - **Revocation.** `cert_id` identifies the certificate. A verifier can be given a set of revoked ids, loaded from a JSON file. A listed id is rejected with code `revoked` after the signature has been checked.
@@ -370,6 +373,7 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `tool_digests` | Tool name to binding digest; required for every tool on a server certificate |
 | `signature` | Issuer's Ed25519 signature |
 | `anchor` | Optional. `ten` or `chain:<registry-id>`. Omitted means `ten` |
+| `issuer_party_id` | Optional. Party that owns the issuer key. Omitted means `issuer_id` is that party |
 
 ### 5.3 Hop (`caar.hop/v0`)
 
@@ -479,6 +483,7 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 | `anchor_not_accepted` | CapCert `anchor` is an unknown kind, or this verifier's policy does not accept it |
 | `anchor_key_conflict` | The same issuer public key is trusted by two backends |
 | `anchor_cache_stale` | A cached trust registry is older than its max age (fail closed) |
+| `issuer_party_mismatch` | The CapCert's party does not own the issuer key that signed it |
 
 `hop_not_yet_valid` exists in the code but is unused; the future-skew check uses `future`.
 

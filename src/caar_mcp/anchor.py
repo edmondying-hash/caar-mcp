@@ -28,6 +28,7 @@ from caar_mcp.errors import (
     CapCertEpochMismatch,
     CapCertKeyMismatch,
     CapCertRevoked,
+    IssuerPartyMismatch,
     Malformed,
     RoleViolation,
     ScopeViolation,
@@ -37,6 +38,8 @@ from caar_mcp.timeutil import ensure_utc
 
 ANCHOR_TEN = "ten"
 CHAIN_PREFIX = "chain:"
+# Absent ``alg`` on a CapCert means this value. ES256 is a separate signer change.
+ALG_EDDSA = "EdDSA"
 _CHAIN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
@@ -129,28 +132,134 @@ def _query_matches_cert(
         raise Malformed("trust query does not match the CapCert")
 
 
-class TenTrustBackend:
-    """Today's out-of-band ``TrustAnchor`` as a trust-anchor backend.
+@dataclass(frozen=True)
+class PartyIssuerKey:
+    """One issuer public key TEN has registered to a party.
 
-    The signed CapCert is the grant. This backend does not keep a second list
-    of subjects or scopes. It accepts the configured issuer key, and only that
-    key, when ``issuer_id`` and ``epoch`` match. ``now`` is part of the
-    interface; certificate lifetime stays in ``verify_capcert``, as it does
-    today.
+    TEN is not the issuer. The party signs with this key. ``alg`` defaults to
+    EdDSA and ``key_id`` is optional so a later signer can select among
+    rotation keys without changing this record. Only EdDSA keys are verified
+    in this version.
+    """
+
+    party_id: str
+    public_key: str
+    epoch: int
+    alg: str = ALG_EDDSA
+    key_id: str | None = None
+    revoked: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.party_id, str) or not self.party_id:
+            raise Malformed("party_id must be a non-empty string")
+        if not isinstance(self.alg, str) or not self.alg:
+            raise Malformed("issuer key alg must be a non-empty string")
+        if self.alg != ALG_EDDSA:
+            raise Malformed("issuer key alg must be EdDSA")
+        if self.key_id is not None and (not isinstance(self.key_id, str) or not self.key_id):
+            raise Malformed("issuer key_id must be a non-empty string")
+        if not isinstance(self.revoked, bool):
+            raise Malformed("issuer key revoked must be a boolean")
+        if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
+            raise Malformed("epoch must be a non-negative integer")
+        object.__setattr__(self, "public_key", public_key_b64u(load_public_key(self.public_key)))
+
+
+@dataclass(frozen=True)
+class TenRelationship:
+    """A relationship TEN uses to narrow what a party's CapCert may grant.
+
+    ``scopes`` and ``tools`` are the maximums. The certificate's lists must
+    be subsets. Omit relationships on the backend to skip this narrowing.
+    """
+
+    party_id: str
+    subject_id: str
+    subject_public_key: str
+    role: str
+    scopes: frozenset[str]
+    tools: frozenset[str]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.party_id, str) or not self.party_id:
+            raise Malformed("party_id must be a non-empty string")
+        if not isinstance(self.subject_id, str) or not self.subject_id:
+            raise Malformed("subject_id must be a non-empty string")
+        if self.role not in {"caller", "server"}:
+            raise Malformed("relationship role must be 'caller' or 'server'")
+        object.__setattr__(
+            self,
+            "subject_public_key",
+            public_key_b64u(load_public_key(self.subject_public_key)),
+        )
+        object.__setattr__(self, "scopes", _string_set(self.scopes, what="relationship scopes"))
+        object.__setattr__(self, "tools", _string_set(self.tools, what="relationship tools"))
+
+
+class TenTrustBackend:
+    """TEN as a registry of per-party issuer keys, not a global issuer.
+
+    A ``TrustAnchor`` is accepted as a registry of one party (its
+    ``issuer_id`` and public key, EdDSA). Existing certificates keep
+    verifying under that party. A multi-party registry binds each CapCert to
+    the party that owns the key which signed it.
     """
 
     kind = "ten"
     anchor_id = ANCHOR_TEN
 
-    def __init__(self, anchor: Any) -> None:
-        from caar_mcp.capcert import TrustAnchor
+    def __init__(
+        self,
+        anchor: Any = None,
+        *,
+        parties: Sequence[PartyIssuerKey] | None = None,
+        relationships: Sequence[TenRelationship] | None = None,
+    ) -> None:
+        if anchor is not None and parties is not None:
+            raise Malformed("pass a TrustAnchor or party keys, not both")
+        self.anchor = None
+        self._legacy = False
+        if anchor is not None:
+            from caar_mcp.capcert import TrustAnchor
 
-        if not isinstance(anchor, TrustAnchor):
-            raise Malformed("TEN backend requires a TrustAnchor")
-        self.anchor = anchor
+            if not isinstance(anchor, TrustAnchor):
+                raise Malformed("TEN backend requires a TrustAnchor")
+            self.anchor = anchor
+            self._legacy = True
+            loaded = _parties_from_anchor(anchor)
+        elif parties is not None:
+            if not isinstance(parties, Sequence) or isinstance(parties, (str, bytes)) or not parties:
+                raise Malformed("TEN registry needs at least one party key")
+            if not all(isinstance(item, PartyIssuerKey) for item in parties):
+                raise Malformed("TEN party keys must be PartyIssuerKey values")
+            loaded = tuple(parties)
+        else:
+            raise Malformed("TEN backend needs a TrustAnchor or at least one party key")
+        self._parties = _index_parties(loaded)
+        if relationships is None:
+            self._relationships: tuple[TenRelationship, ...] | None = None
+        else:
+            if not isinstance(relationships, Sequence) or isinstance(relationships, (str, bytes)):
+                raise Malformed("TEN relationships must be a list")
+            if not all(isinstance(item, TenRelationship) for item in relationships):
+                raise Malformed("TEN relationships must be TenRelationship values")
+            known = {party.party_id for party in self._parties}
+            for item in relationships:
+                if item.party_id not in known:
+                    raise Malformed("TEN relationship names a party with no registered key")
+            self._relationships = tuple(relationships)
+
+    @property
+    def legacy_single_key(self) -> bool:
+        """True for a one-key ``TrustAnchor`` with no key id.
+
+        Verification of a certificate that omits ``issuer_party_id`` then
+        follows the historical check order.
+        """
+        return self._legacy and len(self._parties) == 1 and self._parties[0].key_id is None
 
     def issuer_keys(self) -> frozenset[str]:
-        return frozenset({public_key_b64u(self.anchor.public_key)})
+        return frozenset(party.public_key for party in self._parties if not party.revoked)
 
     def trust(
         self,
@@ -172,19 +281,142 @@ class TenTrustBackend:
             role=role,
             scopes=scopes,
         )
-        key = public_key_b64u(self.anchor.public_key)
-        echoed = cert.get("issuer_public_key")
-        if echoed is not None and not same_public_key(str(echoed), key):
-            raise CapCertKeyMismatch("issuer_public_key does not match the trust anchor")
-        if issuer_public_key is not None and not same_public_key(issuer_public_key, key):
-            raise CapCertKeyMismatch("issuer_public_key does not match the trust anchor")
-        if cert.get("issuer_id") != self.anchor.issuer_id:
-            raise CapCertKeyMismatch("issuer_id does not match the trust anchor")
-        if cert.get("epoch") != self.anchor.epoch:
+        party_id = _party_id_of(cert)
+        selected = self._select_key(party_id, cert)
+        if selected.revoked:
+            raise CapCertRevoked("issuer key is revoked")
+        if cert.get("epoch") != selected.epoch:
             raise CapCertEpochMismatch(
-                f"CapCert epoch {cert.get('epoch')} does not match anchor epoch {self.anchor.epoch}"
+                f"CapCert epoch {cert.get('epoch')} does not match anchor epoch {selected.epoch}"
             )
-        return key
+        self._narrow(selected, cert, subject_id, subject_public_key, role, scopes)
+        return selected.public_key
+
+    def _select_key(self, party_id: str, cert: Mapping[str, Any]) -> PartyIssuerKey:
+        echoed = cert.get("issuer_public_key")
+        key_id = cert.get("issuer_key_id")
+        if key_id is not None and (not isinstance(key_id, str) or not key_id):
+            raise Malformed("issuer_key_id must be a non-empty string")
+        owned = [item for item in self._parties if item.party_id == party_id]
+        if echoed is not None:
+            if not isinstance(echoed, str) or not echoed:
+                raise CapCertKeyMismatch("issuer public key is not registered to this party")
+            canonical = public_key_b64u(load_public_key(echoed))
+            owner = next((item for item in self._parties if item.public_key == canonical), None)
+            if owner is None:
+                raise CapCertKeyMismatch("issuer public key is not registered to this party")
+            if owner.party_id != party_id:
+                raise IssuerPartyMismatch("issuer key is not registered to this party")
+            if key_id is not None and owner.key_id != key_id:
+                raise CapCertKeyMismatch("issuer_key_id does not match the registered key")
+            return owner
+        if key_id is not None:
+            matches = [item for item in owned if item.key_id == key_id]
+            if not matches:
+                raise IssuerPartyMismatch("issuer key is not registered to this party")
+            return matches[0]
+        if len(owned) == 1:
+            return owned[0]
+        if not owned:
+            raise IssuerPartyMismatch("issuer key is not registered to this party")
+        raise CapCertKeyMismatch("issuer public key is not registered to this party")
+
+    def _narrow(
+        self,
+        selected: PartyIssuerKey,
+        cert: Mapping[str, Any],
+        subject_id: str,
+        subject_public_key: str,
+        role: str,
+        scopes: Sequence[str],
+    ) -> None:
+        if self._relationships is None:
+            return
+        subject_key = public_key_b64u(load_public_key(subject_public_key))
+        same_party = [item for item in self._relationships if item.party_id == selected.party_id]
+        same_subject = [
+            item
+            for item in same_party
+            if item.subject_id == subject_id and item.subject_public_key == subject_key
+        ]
+        if not same_subject:
+            raise CapCertKeyMismatch("issuer is not trusted for this subject")
+        role_matches = [item for item in same_subject if item.role == role]
+        if not role_matches:
+            raise RoleViolation("issuer is not trusted for this role")
+        scope_set = set(scopes)
+        tools = cert.get("allowed_tools")
+        if not isinstance(tools, list):
+            raise Malformed("allowed_tools must be a list of non-empty strings")
+        tool_set = set(tools)
+        granted = [
+            item
+            for item in role_matches
+            if scope_set <= set(item.scopes) and tool_set <= set(item.tools)
+        ]
+        if granted:
+            return
+        if any(scope_set <= set(item.scopes) for item in role_matches):
+            raise ScopeViolation("tools are not granted by the party relationship")
+        raise ScopeViolation("scopes are not granted by the party relationship")
+
+
+def _parties_from_anchor(anchor: Any) -> tuple[PartyIssuerKey, ...]:
+    """One party per ``TrustAnchor``. Extra ``keys`` are read if present.
+
+    The optional ``key_id`` and ``keys`` attributes match a signer that
+    rotates keys. They are absent on today's ``TrustAnchor``.
+    """
+    primary = PartyIssuerKey(
+        party_id=anchor.issuer_id,
+        public_key=public_key_b64u(anchor.public_key),
+        epoch=anchor.epoch,
+        alg=ALG_EDDSA,
+        key_id=getattr(anchor, "key_id", None),
+    )
+    extras: list[PartyIssuerKey] = []
+    for item in getattr(anchor, "keys", ()) or ():
+        extras.append(
+            PartyIssuerKey(
+                party_id=anchor.issuer_id,
+                public_key=public_key_b64u(item.public_key),
+                epoch=anchor.epoch,
+                alg=ALG_EDDSA,
+                key_id=item.key_id,
+            )
+        )
+    return (primary, *extras)
+
+
+def _index_parties(parties: Sequence[PartyIssuerKey]) -> tuple[PartyIssuerKey, ...]:
+    seen_keys: set[str] = set()
+    seen_ids: set[tuple[str, str | None]] = set()
+    for item in parties:
+        if item.public_key in seen_keys:
+            raise Malformed("issuer public key is registered to more than one party")
+        seen_keys.add(item.public_key)
+        identity = (item.party_id, item.key_id)
+        if identity in seen_ids:
+            raise Malformed("party issuer key_id must be unique")
+        seen_ids.add(identity)
+    return tuple(parties)
+
+
+def _party_id_of(cert: Mapping[str, Any]) -> str:
+    """Party that must own the signing key.
+
+    ``issuer_id`` is that party when ``issuer_party_id`` is omitted. When
+    both are present they must name the same party.
+    """
+    issuer_id = cert.get("issuer_id")
+    if not isinstance(issuer_id, str) or not issuer_id:
+        raise Malformed("issuer_id must be a non-empty string")
+    party_id = cert.get("issuer_party_id", issuer_id)
+    if not isinstance(party_id, str) or not party_id:
+        raise Malformed("issuer_party_id must be a non-empty string")
+    if party_id != issuer_id:
+        raise IssuerPartyMismatch("issuer_party_id does not match issuer_id")
+    return party_id
 
 
 @dataclass(frozen=True)

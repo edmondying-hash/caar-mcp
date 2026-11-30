@@ -1,12 +1,15 @@
 """CAAR-MCP: CapCert, signed hops, and receipts for MCP and function calls."""
 
 from caar_mcp.anchor import (
+    ALG_EDDSA,
     AcceptAnyOf,
     AcceptTenOnly,
     CachedGrant,
     CachedIssuer,
     CachedRegistryBackend,
+    PartyIssuerKey,
     RequireAll,
+    TenRelationship,
     TenTrustBackend,
     TrustAnchorRegistry,
 )
@@ -47,6 +50,7 @@ from caar_mcp.functions import (
 )
 
 __all__ = [
+    "ALG_EDDSA",
     "AcceptAnyOf",
     "AcceptTenOnly",
     "AttestedTools",
@@ -59,11 +63,13 @@ __all__ = [
     "FunctionRegistry",
     "FunctionVerifier",
     "MemoryNonceStore",
+    "PartyIssuerKey",
     "NonceCache",
     "ROLE_CALLER",
     "ROLE_SERVER",
     "RequireAll",
     "SqliteNonceStore",
+    "TenRelationship",
     "TenTrustBackend",
     "TrustAnchor",
     "TrustAnchorRegistry",

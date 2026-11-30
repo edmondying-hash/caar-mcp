@@ -68,7 +68,9 @@ _CAPCERT_REQUIRED = frozenset(
         "tool_digests",
     }
 )
-_CAPCERT_OPTIONAL = frozenset({"not_after", "expires_at", "issuer_public_key", "anchor"})
+_CAPCERT_OPTIONAL = frozenset(
+    {"not_after", "expires_at", "issuer_public_key", "anchor", "issuer_party_id"}
+)
 _CAPCERT_ALLOWED = _CAPCERT_REQUIRED | _CAPCERT_OPTIONAL
 
 
@@ -114,6 +116,7 @@ def issue_capcert(
     tool_digests: dict[str, str] | None = None,
     cert_id: str | None = None,
     anchor: str | None = None,
+    issuer_party_id: str | None = None,
 ) -> dict[str, Any]:
     """Sign a CapCert with the issuer key. The subject key is inside the signed body."""
     if not isinstance(issuer_private_key, Ed25519PrivateKey):
@@ -158,6 +161,12 @@ def issue_capcert(
     # caller names one, so v0.4 certificates stay byte-identical.
     if anchor is not None:
         body["anchor"] = parse_anchor_id(anchor)
+    if issuer_party_id is not None:
+        if not isinstance(issuer_party_id, str) or not issuer_party_id:
+            raise Malformed("issuer_party_id must be a non-empty string")
+        if issuer_party_id != issuer_id:
+            raise Malformed("issuer_party_id does not match issuer_id")
+        body["issuer_party_id"] = issuer_party_id
     signed = dict(body)
     signed["signature"] = sign_bytes(issuer_private_key, canonicalize(body))
     return signed
@@ -250,8 +259,9 @@ def verify_capcert(
     if enforce_policy:
         registry.enforce_member(anchor_id, tool_name)
     backend = registry.require(anchor_id)
-    if isinstance(backend, TenTrustBackend):
+    if isinstance(backend, TenTrustBackend) and backend.legacy_single_key and "issuer_party_id" not in body:
         # Same order as v0.4: echoed key, signature, issuer id, epoch.
+        # One TrustAnchor is a one-party registry and takes this path.
         echoed = body.get("issuer_public_key")
         anchor_key = public_key_b64u(backend.anchor.public_key)
         if echoed is not None and not same_public_key(str(echoed), anchor_key):
@@ -318,6 +328,10 @@ def _check_shape(body: dict[str, Any]) -> None:
         if not isinstance(body.get("anchor"), str) or not body["anchor"]:
             raise Malformed("CapCert anchor must be a non-empty string")
         parse_anchor_id(body["anchor"])
+    if "issuer_party_id" in body:
+        party_id = body.get("issuer_party_id")
+        if not isinstance(party_id, str) or not party_id:
+            raise Malformed("issuer_party_id must be a non-empty string")
     tools = body.get("allowed_tools")
     scopes = body.get("allowed_scopes")
     if tools != _string_set(tools, what="allowed_tools"):

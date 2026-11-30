@@ -36,13 +36,16 @@ export type {
 } from "./capcert.js";
 
 export {
+  ALG_EDDSA,
   ANCHOR_TEN,
   AcceptAnyOf,
   AcceptTenOnly,
   CachedGrant,
   CachedIssuer,
   CachedRegistryBackend,
+  PartyIssuerKey,
   RequireAll,
+  TenRelationship,
   TenTrustBackend,
   TrustAnchorRegistry,
   capcertAnchorId,
@@ -56,6 +59,7 @@ export {
   AnchorCacheStale,
   AnchorKeyConflict,
   AnchorNotAccepted,
+  IssuerPartyMismatch,
   AudienceMismatch,
   CaarError,
   CanonicalizationError,

@@ -277,6 +277,7 @@ def issue_function_capcert(
     cert_id: str | None = None,
     role: str = ROLE_SERVER,
     anchor: str | None = None,
+    issuer_party_id: str | None = None,
 ) -> dict[str, Any]:
     """Issue a CapCert whose tools are these functions and whose digests pin them.
 
@@ -328,6 +329,7 @@ def issue_function_capcert(
         cert_id=cert_id,
         role=role,
         anchor=anchor,
+        issuer_party_id=issuer_party_id,
     )
 
 

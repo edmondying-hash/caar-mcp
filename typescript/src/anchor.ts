@@ -21,6 +21,7 @@ import {
   CapCertEpochMismatch,
   CapCertKeyMismatch,
   CapCertRevoked,
+  IssuerPartyMismatch,
   Malformed,
   RoleViolation,
   ScopeViolation,
@@ -30,6 +31,8 @@ import { ensureUtc } from "./timeutil.js";
 
 export const ANCHOR_TEN = "ten";
 export const CHAIN_PREFIX = "chain:";
+/** Absent `alg` on a CapCert means this value. ES256 is a separate signer change. */
+export const ALG_EDDSA = "EdDSA";
 const CHAIN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export function parseAnchorId(value: unknown): string {
@@ -134,42 +137,288 @@ function queryMatchesCert(query: TrustQuery): void {
   }
 }
 
+/** One issuer public key TEN has registered to a party. */
+export class PartyIssuerKey {
+  readonly partyId: string;
+  readonly publicKey: string;
+  readonly epoch: number;
+  readonly alg: string;
+  readonly keyId: string | null;
+  readonly revoked: boolean;
+
+  constructor(
+    partyId: string,
+    publicKey: string,
+    epoch: number,
+    options: { alg?: string | null; keyId?: string | null; revoked?: boolean } = {},
+  ) {
+    if (typeof partyId !== "string" || !partyId) {
+      throw new Malformed("party_id must be a non-empty string");
+    }
+    const alg = options.alg ?? ALG_EDDSA;
+    if (typeof alg !== "string" || !alg) {
+      throw new Malformed("issuer key alg must be a non-empty string");
+    }
+    if (alg !== ALG_EDDSA) {
+      throw new Malformed("issuer key alg must be EdDSA");
+    }
+    const keyId = options.keyId ?? null;
+    if (keyId !== null && (typeof keyId !== "string" || !keyId)) {
+      throw new Malformed("issuer key_id must be a non-empty string");
+    }
+    if (!Number.isInteger(epoch) || epoch < 0) {
+      throw new Malformed("epoch must be a non-negative integer");
+    }
+    this.partyId = partyId;
+    this.publicKey = publicKeyB64u(loadPublicKey(publicKey));
+    this.epoch = epoch;
+    this.alg = alg;
+    this.keyId = keyId;
+    this.revoked = options.revoked ?? false;
+  }
+}
+
+/** A relationship TEN uses to narrow what a party's CapCert may grant. */
+export class TenRelationship {
+  readonly partyId: string;
+  readonly subjectId: string;
+  readonly subjectPublicKey: string;
+  readonly role: string;
+  readonly scopes: ReadonlySet<string>;
+  readonly tools: ReadonlySet<string>;
+
+  constructor(
+    partyId: string,
+    subjectId: string,
+    subjectPublicKey: string,
+    role: string,
+    scopes: Iterable<string>,
+    tools: Iterable<string>,
+  ) {
+    if (typeof partyId !== "string" || !partyId) {
+      throw new Malformed("party_id must be a non-empty string");
+    }
+    if (typeof subjectId !== "string" || !subjectId) {
+      throw new Malformed("subject_id must be a non-empty string");
+    }
+    if (role !== "caller" && role !== "server") {
+      throw new Malformed("relationship role must be 'caller' or 'server'");
+    }
+    this.partyId = partyId;
+    this.subjectId = subjectId;
+    this.subjectPublicKey = publicKeyB64u(loadPublicKey(subjectPublicKey));
+    this.role = role;
+    this.scopes = stringSet(scopes, "relationship scopes");
+    this.tools = stringSet(tools, "relationship tools");
+  }
+}
+
+export interface TenTrustBackendOptions {
+  parties?: readonly PartyIssuerKey[] | null;
+  relationships?: readonly TenRelationship[] | null;
+}
+
+/**
+ * TEN as a registry of per-party issuer keys, not a global issuer.
+ *
+ * A `TrustAnchor` is a registry of one party. Pass `parties` for more than one.
+ */
 export class TenTrustBackend implements TrustAnchorBackend {
   readonly kind = "ten" as const;
   readonly anchorId = ANCHOR_TEN;
-  readonly anchor: TrustAnchor;
+  readonly anchor: TrustAnchor | null;
+  private readonly legacy: boolean;
+  private readonly parties: readonly PartyIssuerKey[];
+  private readonly relationships: readonly TenRelationship[] | null;
 
-  constructor(anchor: TrustAnchor) {
-    if (!(anchor instanceof TrustAnchor)) {
-      throw new Malformed("TEN backend requires a TrustAnchor");
+  constructor(anchor?: TrustAnchor | null, options: TenTrustBackendOptions = {}) {
+    const parties = options.parties ?? null;
+    if (anchor != null && parties != null) {
+      throw new Malformed("pass a TrustAnchor or party keys, not both");
     }
-    this.anchor = anchor;
+    if (anchor != null) {
+      if (!(anchor instanceof TrustAnchor)) {
+        throw new Malformed("TEN backend requires a TrustAnchor");
+      }
+      this.anchor = anchor;
+      this.legacy = true;
+      this.parties = partiesFromAnchor(anchor);
+    } else if (parties != null) {
+      if (!Array.isArray(parties) || parties.length === 0 || !parties.every((item) => item instanceof PartyIssuerKey)) {
+        throw new Malformed("TEN party keys must be PartyIssuerKey values");
+      }
+      this.anchor = null;
+      this.legacy = false;
+      this.parties = indexParties(parties);
+    } else {
+      throw new Malformed("TEN backend needs a TrustAnchor or at least one party key");
+    }
+    const relationships = options.relationships ?? null;
+    if (relationships == null) {
+      this.relationships = null;
+    } else {
+      if (!Array.isArray(relationships) || !relationships.every((item) => item instanceof TenRelationship)) {
+        throw new Malformed("TEN relationships must be TenRelationship values");
+      }
+      const known = new Set(this.parties.map((party) => party.partyId));
+      for (const item of relationships) {
+        if (!known.has(item.partyId)) {
+          throw new Malformed("TEN relationship names a party with no registered key");
+        }
+      }
+      this.relationships = relationships;
+    }
+  }
+
+  /** True for a one-key TrustAnchor with no key id. */
+  get legacySingleKey(): boolean {
+    return this.legacy && this.parties.length === 1 && this.parties[0]!.keyId === null;
   }
 
   issuerKeys(): ReadonlySet<string> {
-    return new Set([publicKeyB64u(this.anchor.publicKey)]);
+    return new Set(this.parties.filter((party) => !party.revoked).map((party) => party.publicKey));
   }
 
   trust(query: TrustQuery): string {
     queryMatchesCert(query);
-    const key = publicKeyB64u(this.anchor.publicKey);
-    const echoed = query.cert.issuer_public_key;
-    if (echoed !== undefined && !samePublicKey(String(echoed), key)) {
-      throw new CapCertKeyMismatch("issuer_public_key does not match the trust anchor");
+    const partyId = partyIdOf(query.cert);
+    const selected = this.selectKey(partyId, query.cert);
+    if (selected.revoked) {
+      throw new CapCertRevoked("issuer key is revoked");
     }
-    if (query.issuerPublicKey !== null && !samePublicKey(query.issuerPublicKey, key)) {
-      throw new CapCertKeyMismatch("issuer_public_key does not match the trust anchor");
-    }
-    if (query.cert.issuer_id !== this.anchor.issuerId) {
-      throw new CapCertKeyMismatch("issuer_id does not match the trust anchor");
-    }
-    if (query.cert.epoch !== this.anchor.epoch) {
+    if (query.cert.epoch !== selected.epoch) {
       throw new CapCertEpochMismatch(
-        `CapCert epoch ${String(query.cert.epoch)} does not match anchor epoch ${this.anchor.epoch}`,
+        `CapCert epoch ${String(query.cert.epoch)} does not match anchor epoch ${selected.epoch}`,
       );
     }
-    return key;
+    this.narrow(selected, query);
+    return selected.publicKey;
   }
+
+  private selectKey(partyId: string, cert: Record<string, unknown>): PartyIssuerKey {
+    const echoed = cert.issuer_public_key;
+    const keyId = cert.issuer_key_id;
+    if (keyId !== undefined && (typeof keyId !== "string" || !keyId)) {
+      throw new Malformed("issuer_key_id must be a non-empty string");
+    }
+    const owned = this.parties.filter((item) => item.partyId === partyId);
+    if (echoed !== undefined) {
+      if (typeof echoed !== "string" || !echoed) {
+        throw new CapCertKeyMismatch("issuer public key is not registered to this party");
+      }
+      const canonical = publicKeyB64u(loadPublicKey(echoed));
+      const owner = this.parties.find((item) => item.publicKey === canonical);
+      if (owner === undefined) {
+        throw new CapCertKeyMismatch("issuer public key is not registered to this party");
+      }
+      if (owner.partyId !== partyId) {
+        throw new IssuerPartyMismatch("issuer key is not registered to this party");
+      }
+      if (typeof keyId === "string" && owner.keyId !== keyId) {
+        throw new CapCertKeyMismatch("issuer_key_id does not match the registered key");
+      }
+      return owner;
+    }
+    if (typeof keyId === "string") {
+      const matches = owned.filter((item) => item.keyId === keyId);
+      if (matches.length === 0) {
+        throw new IssuerPartyMismatch("issuer key is not registered to this party");
+      }
+      return matches[0]!;
+    }
+    if (owned.length === 1) {
+      return owned[0]!;
+    }
+    if (owned.length === 0) {
+      throw new IssuerPartyMismatch("issuer key is not registered to this party");
+    }
+    throw new CapCertKeyMismatch("issuer public key is not registered to this party");
+  }
+
+  private narrow(selected: PartyIssuerKey, query: TrustQuery): void {
+    if (this.relationships === null) {
+      return;
+    }
+    const subjectKey = publicKeyB64u(loadPublicKey(query.subjectPublicKey));
+    const sameParty = this.relationships.filter((item) => item.partyId === selected.partyId);
+    const sameSubject = sameParty.filter(
+      (item) => item.subjectId === query.subjectId && item.subjectPublicKey === subjectKey,
+    );
+    if (sameSubject.length === 0) {
+      throw new CapCertKeyMismatch("issuer is not trusted for this subject");
+    }
+    const roleMatches = sameSubject.filter((item) => item.role === query.role);
+    if (roleMatches.length === 0) {
+      throw new RoleViolation("issuer is not trusted for this role");
+    }
+    const scopeSet = new Set(query.scopes);
+    const tools = query.cert.allowed_tools;
+    if (!Array.isArray(tools)) {
+      throw new Malformed("allowed_tools must be a list of non-empty strings");
+    }
+    const toolSet = new Set(tools as string[]);
+    const granted = roleMatches.filter(
+      (item) => isSubset(scopeSet, item.scopes) && isSubset(toolSet, item.tools),
+    );
+    if (granted.length > 0) {
+      return;
+    }
+    if (roleMatches.some((item) => isSubset(scopeSet, item.scopes))) {
+      throw new ScopeViolation("tools are not granted by the party relationship");
+    }
+    throw new ScopeViolation("scopes are not granted by the party relationship");
+  }
+}
+
+function partiesFromAnchor(anchor: TrustAnchor): PartyIssuerKey[] {
+  const withRotation = anchor as TrustAnchor & {
+    keyId?: string | null;
+    keys?: ReadonlyArray<{ publicKey: KeyObject; keyId: string }>;
+  };
+  const primary = new PartyIssuerKey(anchor.issuerId, publicKeyB64u(anchor.publicKey), anchor.epoch, {
+    alg: ALG_EDDSA,
+    keyId: withRotation.keyId ?? null,
+  });
+  const extras = (withRotation.keys ?? []).map(
+    (item) =>
+      new PartyIssuerKey(anchor.issuerId, publicKeyB64u(item.publicKey), anchor.epoch, {
+        alg: ALG_EDDSA,
+        keyId: item.keyId,
+      }),
+  );
+  return indexParties([primary, ...extras]);
+}
+
+function indexParties(parties: readonly PartyIssuerKey[]): PartyIssuerKey[] {
+  const seenKeys = new Set<string>();
+  const seenIds = new Set<string>();
+  for (const item of parties) {
+    if (seenKeys.has(item.publicKey)) {
+      throw new Malformed("issuer public key is registered to more than one party");
+    }
+    seenKeys.add(item.publicKey);
+    const identity = `${item.partyId}\0${item.keyId ?? ""}`;
+    if (seenIds.has(identity)) {
+      throw new Malformed("party issuer key_id must be unique");
+    }
+    seenIds.add(identity);
+  }
+  return [...parties];
+}
+
+function partyIdOf(cert: Record<string, unknown>): string {
+  const issuerId = cert.issuer_id;
+  if (typeof issuerId !== "string" || !issuerId) {
+    throw new Malformed("issuer_id must be a non-empty string");
+  }
+  const partyId = cert.issuer_party_id === undefined ? issuerId : cert.issuer_party_id;
+  if (typeof partyId !== "string" || !partyId) {
+    throw new Malformed("issuer_party_id must be a non-empty string");
+  }
+  if (partyId !== issuerId) {
+    throw new IssuerPartyMismatch("issuer_party_id does not match issuer_id");
+  }
+  return partyId;
 }
 
 export class AcceptTenOnly {

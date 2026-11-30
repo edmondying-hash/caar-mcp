@@ -147,3 +147,8 @@ export class AnchorKeyConflict extends CaarError {
 export class AnchorCacheStale extends CaarError {
   static override readonly code = "anchor_cache_stale";
 }
+
+/** The CapCert party does not own the issuer key that signed it. */
+export class IssuerPartyMismatch extends CaarError {
+  static override readonly code = "issuer_party_mismatch";
+}
