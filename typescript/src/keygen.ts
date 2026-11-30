@@ -9,19 +9,29 @@
  */
 
 import { fileURLToPath } from "node:url";
-import { PASSPHRASE_ENV, defaultPublicKeyPath, writeIssuerKeypair } from "./keys.js";
+import { type Algorithm, PASSPHRASE_ENV, defaultPublicKeyPath, writeIssuerKeypair } from "./keys.js";
 
 export function main(argv: string[] = process.argv.slice(2)): number {
   let outPath: string | undefined;
   let publicPath: string | undefined;
+  let algorithm: Algorithm = "EdDSA";
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--out" && i + 1 < argv.length) {
       outPath = argv[++i];
     } else if (arg === "--public" && i + 1 < argv.length) {
       publicPath = argv[++i];
+    } else if (arg === "--alg" && i + 1 < argv.length) {
+      const value = argv[++i];
+      if (value !== "EdDSA" && value !== "ES256") {
+        console.error("--alg must be EdDSA or ES256");
+        return 2;
+      }
+      algorithm = value;
     } else if (arg === "-h" || arg === "--help") {
-      console.log("Usage: caar-mcp-keygen --out <private.pem> [--public <public.pub.pem>]");
+      console.log(
+        "Usage: caar-mcp-keygen --out <private.pem> [--public <public.pub.pem>] [--alg EdDSA|ES256]",
+      );
       return 0;
     } else {
       console.error(`unknown argument: ${arg}`);
@@ -36,7 +46,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     console.error(`${PASSPHRASE_ENV} is not set`);
     return 2;
   }
-  writeIssuerKeypair(outPath, publicPath);
+  writeIssuerKeypair(outPath, publicPath, undefined, algorithm);
   const resolvedPub = publicPath ?? defaultPublicKeyPath(outPath);
   console.log(`wrote encrypted issuer key to ${outPath}`);
   console.log(`wrote issuer public key to ${resolvedPub}`);

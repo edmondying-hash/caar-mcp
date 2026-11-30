@@ -7,8 +7,9 @@
  * field drift.
  */
 
-import { KeyObject } from "node:crypto";
+import { type KeyObject } from "node:crypto";
 import { toolBindingDigest } from "../binding.js";
+import { type SyncSigner } from "../signer.js";
 import { canonicalize } from "../canonical.js";
 import {
   CapCert,
@@ -268,7 +269,7 @@ export class FunctionRegistry {
 }
 
 export interface IssueFunctionCapcertOptions {
-  issuerPrivateKey: KeyObject;
+  issuerPrivateKey: KeyObject | SyncSigner;
   issuerId: string;
   subjectId: string;
   subjectPublicKey: string;
@@ -283,6 +284,8 @@ export interface IssueFunctionCapcertOptions {
   role?: CapCertRole;
   anchor?: string | null;
   issuerPartyId?: string | null;
+  includeAlg?: boolean | null;
+  issuerKeyId?: string | null;
 }
 
 /** Issue a CapCert whose tools are these functions and whose digests pin them. */
@@ -309,6 +312,8 @@ export function issueFunctionCapcert(
     role = ROLE_SERVER,
     anchor = null,
     issuerPartyId = null,
+    includeAlg = null,
+    issuerKeyId = null,
   } = options;
 
   if (typeof role !== "string" || !VALID_ROLES.has(role)) {
@@ -370,6 +375,8 @@ export function issueFunctionCapcert(
     role,
     anchor,
     issuerPartyId,
+    includeAlg,
+    issuerKeyId,
   });
 }
 

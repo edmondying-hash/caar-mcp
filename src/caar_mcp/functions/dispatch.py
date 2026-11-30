@@ -17,8 +17,6 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from caar_mcp.binding import tool_binding_digest
 from caar_mcp.canonical import canonicalize, json_digest
 from caar_mcp.anchor import coerce_registry
@@ -56,6 +54,7 @@ from caar_mcp.hop import (
 from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
 from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, NonceCache, NonceStore
 from caar_mcp.receipt import result_digest_from_wire, sign_receipt, verify_receipt
+from caar_mcp.signer import as_signer
 from caar_mcp.timeutil import utc_now
 
 FUNCTIONS_VERSION = "caar.functions/v0"
@@ -121,7 +120,7 @@ class FunctionCaller:
     def __init__(
         self,
         *,
-        private_key: Ed25519PrivateKey,
+        private_key: object,
         capcert: dict[str, Any],
         anchor: TrustAnchor | Any,
         server_capcert: dict[str, Any],
@@ -133,8 +132,7 @@ class FunctionCaller:
         backing_capcerts: list[dict[str, Any]] | None = None,
         server_backing_capcerts: list[dict[str, Any]] | None = None,
     ) -> None:
-        if not isinstance(private_key, Ed25519PrivateKey):
-            raise Malformed("caller private_key must be an Ed25519 private key")
+        as_signer(private_key)
         coerce_registry(anchor)
         self._private_key = private_key
         self._capcert = capcert
@@ -288,7 +286,7 @@ class FunctionVerifier:
         *,
         registry: FunctionRegistry,
         anchor: TrustAnchor | Any,
-        server_private_key: Ed25519PrivateKey,
+        server_private_key: object,
         server_capcert: dict[str, Any],
         nonce_store: NonceStore | None = None,
         now: NowFn | None = None,
@@ -300,8 +298,7 @@ class FunctionVerifier:
         if not isinstance(registry, FunctionRegistry):
             raise Malformed("registry must be a FunctionRegistry")
         coerce_registry(anchor)
-        if not isinstance(server_private_key, Ed25519PrivateKey):
-            raise Malformed("server private_key must be an Ed25519 private key")
+        as_signer(server_private_key)
         self.registry = registry
         self.anchor = anchor
         self._server_private_key = server_private_key

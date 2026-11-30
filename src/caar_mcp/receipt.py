@@ -2,7 +2,8 @@
 
 The signature covers the hop id, nonce, tool digest, argument digest, and a
 digest of the tool result. It does not cover ``_meta``, so attaching the
-receipt cannot change the bytes it signs.
+receipt cannot change the bytes it signs. Absent ``alg`` means EdDSA.
+``server_key_id`` is the receipt signer's key id. It is a hint, not a verification key.
 """
 
 from __future__ import annotations
@@ -11,16 +12,41 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from caar_mcp.canonical import canonicalize, json_digest
 from caar_mcp.errors import Malformed, ReceiptInvalid
 from caar_mcp.hop import VerifiedHop
-from caar_mcp.keys import load_public_key, public_key_b64u, same_digest, same_public_key, sign_bytes, verify_bytes
+from caar_mcp.keys import (
+    bind_algorithm,
+    load_public_key,
+    public_key_b64u,
+    same_digest,
+    same_public_key,
+    sign_bytes,
+    sign_bytes_async,
+    verify_bytes,
+)
+from caar_mcp.signer import as_signer, signature_claims
 from caar_mcp.timeutil import ensure_utc, format_time, parse_time, utc_now
 
 RECEIPT_VERSION = "caar.receipt/v0"
 RESULT_VERSION = "caar.result/v0"
+_RECEIPT_REQUIRED = frozenset(
+    {
+        "v",
+        "receipt_id",
+        "hop_id",
+        "nonce",
+        "tool_name",
+        "tool_digest",
+        "args_digest",
+        "result_digest",
+        "status",
+        "issued_at",
+        "server_cert_id",
+    }
+)
+_RECEIPT_OPTIONAL = frozenset({"alg", "server_key_id"})
+_RECEIPT_ALLOWED = _RECEIPT_REQUIRED | _RECEIPT_OPTIONAL
 
 
 def result_material(
@@ -74,14 +100,70 @@ def result_digest_from_client(result: Any) -> str:
 
 def sign_receipt(
     *,
-    private_key: Ed25519PrivateKey,
+    private_key: object,
     server_subject_public_key: str,
     server_cert_id: str,
     hop: VerifiedHop,
     result: dict[str, Any],
     now: datetime | None = None,
+    include_alg: bool | None = None,
+    server_key_id: str | None = None,
 ) -> dict[str, Any]:
-    if not same_public_key(server_subject_public_key, public_key_b64u(private_key)):
+    body = _receipt_body(
+        private_key=private_key,
+        server_subject_public_key=server_subject_public_key,
+        server_cert_id=server_cert_id,
+        hop=hop,
+        result=result,
+        now=now,
+        include_alg=include_alg,
+        server_key_id=server_key_id,
+    )
+    signed = dict(body)
+    signed["signature"] = sign_bytes(as_signer(private_key), canonicalize(body))
+    return signed
+
+
+async def sign_receipt_async(
+    *,
+    private_key: object,
+    server_subject_public_key: str,
+    server_cert_id: str,
+    hop: VerifiedHop,
+    result: dict[str, Any],
+    now: datetime | None = None,
+    include_alg: bool | None = None,
+    server_key_id: str | None = None,
+) -> dict[str, Any]:
+    """Async ``sign_receipt``. The signer may implement ``sign_async``."""
+    body = _receipt_body(
+        private_key=private_key,
+        server_subject_public_key=server_subject_public_key,
+        server_cert_id=server_cert_id,
+        hop=hop,
+        result=result,
+        now=now,
+        include_alg=include_alg,
+        server_key_id=server_key_id,
+    )
+    signed = dict(body)
+    signed["signature"] = await sign_bytes_async(as_signer(private_key), canonicalize(body))
+    return signed
+
+
+def _receipt_body(
+    *,
+    private_key: object,
+    server_subject_public_key: str,
+    server_cert_id: str,
+    hop: VerifiedHop,
+    result: dict[str, Any],
+    now: datetime | None,
+    include_alg: bool | None,
+    server_key_id: str | None,
+) -> dict[str, Any]:
+    signer = as_signer(private_key)
+    if not same_public_key(server_subject_public_key, public_key_b64u(signer)):
         raise ReceiptInvalid("receipt signing key is not the server CapCert subject")
     now = utc_now() if now is None else ensure_utc(now, what="now")
     status = "error" if result.get("isError") else "ok"
@@ -98,9 +180,15 @@ def sign_receipt(
         "issued_at": format_time(now),
         "server_cert_id": server_cert_id,
     }
-    signed = dict(body)
-    signed["signature"] = sign_bytes(private_key, canonicalize(body))
-    return signed
+    body.update(
+        signature_claims(
+            signer,
+            include_alg=include_alg,
+            key_id=server_key_id,
+            key_id_field="server_key_id",
+        )
+    )
+    return body
 
 
 def verify_receipt(
@@ -121,15 +209,29 @@ def verify_receipt(
     if not isinstance(signature, str):
         raise Malformed("receipt signature is missing")
     body = {key: value for key, value in receipt.items() if key != "signature"}
+    unknown = set(body) - _RECEIPT_ALLOWED
+    if unknown:
+        raise Malformed(f"receipt has unknown fields: {', '.join(sorted(unknown))}")
+    missing = _RECEIPT_REQUIRED - set(body)
+    if missing:
+        raise Malformed(f"receipt is missing required fields: {', '.join(sorted(missing))}")
     if body.get("v") != RECEIPT_VERSION:
         raise Malformed("unsupported receipt version")
+    if "alg" in body and not isinstance(body["alg"], str):
+        raise Malformed("alg must be a string")
+    if "server_key_id" in body:
+        key_id = body["server_key_id"]
+        if not isinstance(key_id, str) or not key_id:
+            raise Malformed("server_key_id must be a non-empty string")
+    server_key = load_public_key(server_subject_public_key)
+    bind_algorithm(body, server_key)
     for field in ("receipt_id", "hop_id", "nonce", "tool_name", "server_cert_id", "status"):
         if not isinstance(body.get(field), str) or not body[field]:
             raise Malformed(f"receipt {field} must be a non-empty string")
     if body["status"] not in ("ok", "error"):
         raise Malformed("receipt status must be ok or error")
     verify_bytes(
-        load_public_key(server_subject_public_key),
+        server_key,
         signature,
         canonicalize(body),
         kind="receipt",

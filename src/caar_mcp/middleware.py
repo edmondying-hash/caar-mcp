@@ -17,7 +17,6 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from mcp.server import MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
@@ -87,7 +86,7 @@ def caar_server_middleware(
     *,
     anchor: TrustAnchor | Any,
     attested: AttestedTools,
-    server_private_key: Ed25519PrivateKey,
+    server_private_key: object,
     server_capcert: dict[str, Any],
     nonce_cache: NonceStore | None = None,
     now: NowFn | None = None,
@@ -188,7 +187,7 @@ class CaarClientMiddleware:
     def __init__(
         self,
         *,
-        private_key: Ed25519PrivateKey,
+        private_key: object,
         capcert: dict[str, Any],
         anchor: TrustAnchor | Any,
         server_capcert: dict[str, Any],

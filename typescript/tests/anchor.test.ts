@@ -41,6 +41,7 @@ import {
   TrustAnchor,
   TrustAnchorRegistry,
   attachCaarServerMiddleware,
+  generateEs256PrivateKey,
   generatePrivateKey,
   issueCapcert,
   issueFunctionCapcert,
@@ -352,6 +353,9 @@ describe("trust-anchor backends", () => {
     });
     expect(verifyCapcert(issued, new TrustAnchorRegistry([allowed]), { now: NOW }).subject_id).toBe("subject");
 
+    const p256 = generateEs256PrivateKey();
+    const esKey = new PartyIssuerKey("pty_a", publicKeyB64u(p256), 1, { alg: "ES256", keyId: "es-1" });
+    expect(esKey.alg).toBe("ES256");
     expect(() => new PartyIssuerKey("pty_a", publicKeyB64u(partyA), 1, { alg: "ES256" })).toThrow(Malformed);
     expect(
       () =>

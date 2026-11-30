@@ -152,3 +152,18 @@ export class AnchorCacheStale extends CaarError {
 export class IssuerPartyMismatch extends CaarError {
   static override readonly code = "issuer_party_mismatch";
 }
+
+/** Document `alg` does not match the algorithm of the trusted key. */
+export class AlgMismatch extends CaarError {
+  static override readonly code = "alg_mismatch";
+}
+
+/** `alg` is not EdDSA or ES256. `none` is rejected here. */
+export class UnsupportedAlg extends CaarError {
+  static override readonly code = "unsupported_alg";
+}
+
+/** `issuer_key_id` does not name a key registered for this party. */
+export class UnknownKeyId extends CaarError {
+  static override readonly code = "unknown_key_id";
+}

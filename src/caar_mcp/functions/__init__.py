@@ -19,6 +19,7 @@ from caar_mcp.functions.dispatch import (
 from caar_mcp.functions.manifest import (
     MANIFEST_VERSION,
     sign_tool_manifest,
+    sign_tool_manifest_async,
     verify_published_tool_list,
     verify_tool_manifest,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "post_function_call",
     "service_manifest_url",
     "sign_tool_manifest",
+    "sign_tool_manifest_async",
     "verify_published_tool_list",
     "verify_tool_list",
     "verify_tool_manifest",

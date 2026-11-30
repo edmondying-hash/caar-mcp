@@ -18,6 +18,7 @@ Hop verification uses ``check_and_record``.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import threading
@@ -211,3 +212,74 @@ class SqliteNonceStore:
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
+
+
+class AsyncNonceStore(Protocol):
+    async def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        """Insert ``nonce`` at ``issued_at``. False means it was already stored."""
+
+
+class AsyncMemoryNonceStore:
+    """Async in-memory ``NonceStore``. One ``asyncio.Lock`` makes check-and-record atomic."""
+
+    def __init__(
+        self,
+        max_entries: int = 10_000,
+        *,
+        window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._sync = MemoryNonceStore(max_entries, window=window, now=now)
+        self.window = self._sync.window
+        self.max_entries = self._sync.max_entries
+        self._lock = asyncio.Lock()
+
+    def __len__(self) -> int:
+        return len(self._sync)
+
+    async def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        async with self._lock:
+            return self._sync.check_and_record(nonce, issued_at)
+
+
+class AsyncSqliteNonceStore:
+    """Async file-backed store. SQLite runs on a worker thread via ``asyncio.to_thread``."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._sync = SqliteNonceStore(path, window=window, now=now)
+        self.path = self._sync.path
+        self.window = self._sync.window
+
+    async def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        return await asyncio.to_thread(self._sync.check_and_record, nonce, issued_at)
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self._sync.close)
+
+    async def __aenter__(self) -> AsyncSqliteNonceStore:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.aclose()
+
+    def close(self) -> None:
+        self._sync.close()
+
+
+class SyncNonceStoreAdapter:
+    """Run a sync ``NonceStore`` from async code, on a worker thread."""
+
+    def __init__(self, store: NonceStore) -> None:
+        self._store = store
+        window = getattr(store, "window", None)
+        if isinstance(window, timedelta):
+            self.window = window
+
+    async def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        return await asyncio.to_thread(self._store.check_and_record, nonce, issued_at)

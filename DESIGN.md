@@ -6,7 +6,14 @@ The v3 technical specification and the MCP implementation guide were the named i
 
 ## Wire format
 
-All signatures are Ed25519 over the RFC 8785 (JCS) bytes of the document with the signature field removed. Public keys are raw 32 bytes, unpadded base64url. Digests are lowercase SHA-256 hex.
+Signatures are over the RFC 8785 (JCS) bytes of the document with the signature field removed. Digests are lowercase SHA-256 hex. Public keys and signatures are unpadded base64url.
+
+`alg` is optional. Absent `alg` means `EdDSA`, so existing Ed25519 documents still verify. `ES256` must be written explicitly. The verifier takes the algorithm from the trusted key and rejects a document whose `alg` disagrees (`alg_mismatch`). Any other value, including `none`, is `unsupported_alg`. `alg` never selects the primitive.
+
+* **EdDSA.** Ed25519. Public key is the raw 32 bytes. Signature is the raw 64 bytes.
+* **ES256.** ECDSA on P-256 (secp256r1) with SHA-256. Public key is the SEC1 uncompressed point, 65 bytes `0x04 || X || Y`, checked on-curve. Compressed points, other curves, and off-curve points are `malformed`. Signature is JOSE raw `r || s`, two 32-byte big-endian integers. `s` must satisfy `1 <= s <= n/2` where `n` is the P-256 order. High-S, zero, and out-of-range components are rejected as an invalid signature. Signers emit low-S.
+
+`issuer_key_id` on a CapCert is a lookup hint for a trust anchor that holds more than one issuer key. It is not a key. Absent, the anchor's primary key is used. Present and unknown, verification fails with `unknown_key_id` and does not try the other keys. `signer_key_id` on a hop, receipt, or manifest is a signed hint for the subject signer. The verification key is still the CapCert subject public key.
 
 CapCert (`caar.capcert/v0`), signed by the issuer:
 
@@ -17,7 +24,10 @@ CapCert (`caar.capcert/v0`), signed by the issuer:
 * `allowed_tools`, `allowed_scopes` (sorted, unique, exact strings)
 * `tool_digests`: optional map of tool name to the binding digest below. A server cert must pin every tool it serves. A caller cert may pin a tool; if it does, the hop's `tool_digest` has to match.
 * `anchor`: optional. Names the trust-anchor backend, `ten` or `chain:<registry-id>`. A certificate that omits it is `ten`. `issue_capcert` omits the field unless the caller passes `anchor`, so certificates issued the v0.4 way stay byte-identical. Unknown kinds, and anchors the verifier's policy does not accept, are `anchor_not_accepted`.
-* `issuer_party_id`: optional. The party that owns the issuer key (`pty_...`). Omitted means `issuer_id` is that party. When present it must equal `issuer_id`. A key registered to a different party is `issuer_party_mismatch`.
+* `issuer_party_id`: optional. The party that owns the issuer key. Omitted means `issuer_id` is that party. When present it must equal `issuer_id`. A key registered to a different party is `issuer_party_mismatch`.
+* `alg`: optional issuer signature algorithm, `EdDSA` or `ES256`. Absent means EdDSA. A P-256 issuer key requires `ES256`. Anything else, including `none`, is `unsupported_alg`. A supported value that disagrees with the registered key is `alg_mismatch`. The registered key's algorithm is authoritative.
+* `subject_alg`: optional algorithm of `subject_public_key`. Absent means EdDSA. Hops signed by that subject must use the same algorithm.
+* `issuer_key_id`: optional lookup hint among the party's registered keys. Unknown ids are `unknown_key_id`. It is never a key.
 * Unknown top-level fields are rejected with `malformed` (except `issuer_public_key`, whose mismatch still raises `capcert_key_mismatch`).
 
 Tool binding (`caar.tool-binding/v0`), one digest:
@@ -44,6 +54,7 @@ Hop (`caar.hop/v0`), signed by the CapCert subject:
 * `parent_hop`: an earlier hop used as an attenuation, or null
 * `hop_signature`
 * `backing_capcerts`: optional list of additional caller CapCerts. Omitted when empty. A `require-all` policy needs one certificate from every required anchor; each must share the signing subject's key and grant the call. `accept-ten-only` and `accept-any-of` still authorize the hop from `capcert` alone.
+* Optional `alg`. It must match the subject key and the CapCert `subject_alg`. There is no hop key id.
 * Unknown top-level fields are rejected with `malformed` (except `signer_public_key` / `public_key`, whose mismatch still raises `capcert_key_mismatch`).
 
 Receipt (`caar.receipt/v0`), signed by the server subject key:
@@ -51,6 +62,7 @@ Receipt (`caar.receipt/v0`), signed by the server subject key:
 * hop id, nonce, tool name, tool digest, args digest
 * digest of the tool result content, excluding `_meta`
 * `server_cert_id`, `issued_at`, `status`
+* Optional `alg` and `server_key_id`. `server_key_id` is the receipt signer's key id and is not a verification key. Manifests use `signer_key_id` for that hint. Unknown top-level fields are `malformed`.
 
 MCP:
 
@@ -63,13 +75,13 @@ The client checks the returned CapCert against the cert it was configured with (
 
 1. **JCS, not `sort_keys`.** `json.dumps(..., sort_keys=True)` sorts by Unicode code point and does not use the ECMAScript number format. RFC 8785 sorts object keys by UTF-16 code units. The test vector is RFC 8785 section 3.3, plus a key above U+FFFF where `sort_keys` and JCS disagree. Implementation is `rfc8785` 0.1.4 (Trail of Bits).
 
-2. **Hop verification key is the CapCert subject.** `signer_public_key` and `public_key` on the envelope, if present, must equal that subject or verification fails with `capcert_key_mismatch`. They are never passed to Ed25519 verify. A signature that is valid under the envelope key and invalid under the subject is a mismatch, not a success. A signature that is valid under the subject while the envelope names a different key is also a mismatch.
+2. **Hop verification key is the CapCert subject.** `signer_public_key` and `public_key` on the envelope, if present, must equal that subject or verification fails with `capcert_key_mismatch`. They are never passed to verify. The hop `alg` must match that subject key and the CapCert `subject_alg`.
 
-3. **Issuer key is the trust anchor.** CapCert verify uses `TrustAnchor.public_key`, supplied out of band. If the document echoes `issuer_public_key`, that echo must equal the anchor. A self-signed cert that names the attacker's key is rejected even though the signature would verify under that key. v0.5 wraps that object as the `ten` backend. See below.
+3. **Issuer key is the trust anchor.** CapCert verify uses the party's registered key selected by `issuer_key_id`, or the single registered key when that field is absent. The registered key's `alg` is authoritative. If the document echoes `issuer_public_key`, that echo must equal the selected key. A self-signed cert that names the attacker's key is rejected. A bare `TrustAnchor` is the one-party `ten` backend. Extra rotation keys are `TrustAnchor.keys`. See below.
 
 4. **One tool digest.** Description, schema, and code are not three unsigned fields. Tampering any one of them changes the digest the server cert pins, and the middleware refuses the call before the tool runs.
 
-5. **Time and replay.** `not_before <= now < not_after` for the cert. The hop must fall inside the cert window, inside the 300 second freshness window, and inside 30 seconds of future skew, and `now < hop.expires_at`. The leaf hop's nonce is recorded only after hop authentication, freshness, audience, caller grant, delegation, and `args_digest` checks pass (before server policy and live digest checks). `verify_hop` rejects a nonce store whose `.window` is shorter than `freshness_window` (`malformed`). `NonceStore.check_and_record(nonce, issued_at)` returns false on a duplicate. `SqliteNonceStore` uses WAL, `idx_nonces_issued_at` index, `BEGIN IMMEDIATE`, `busy_timeout=5000`, a lock-guarded reusable connection, and `INSERT` against a primary key, so concurrent threads or processes cannot both observe success, and a new process on the same file still rejects the nonce. Entries older than the freshness window are deleted. `MemoryNonceStore` / `NonceCache` is still process-local. Embedded parent hops are evidence and do not consume a nonce.
+5. **Time and replay.** `not_before <= now < not_after` for the cert. The hop must fall inside the cert window, inside the 300 second freshness window, and inside 30 seconds of future skew, and `now < hop.expires_at`. The leaf hop's nonce is recorded only after hop authentication, freshness, audience, caller grant, delegation, and `args_digest` checks pass (before server policy and live digest checks). `verify_hop` rejects a nonce store whose `.window` is shorter than `freshness_window` (`malformed`). `NonceStore.check_and_record(nonce, issued_at)` returns false on a duplicate. `SqliteNonceStore` uses WAL, `idx_nonces_issued_at` index, `BEGIN IMMEDIATE`, `busy_timeout=5000`, a lock-guarded reusable connection, and `INSERT` against a primary key, so concurrent threads or processes cannot both observe success, and a new process on the same file still rejects the nonce. Entries older than the freshness window are deleted. `MemoryNonceStore` / `NonceCache` is still process-local. `AsyncNonceStore` is the same contract with `async def check_and_record` (Python) or a Promise (TypeScript). `AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` implement it. The SQLite one runs the sync store on a worker thread in Python (`asyncio.to_thread`) and serializes callers on the event loop in TypeScript. `verify_hop_async` uses it. The sync stores and `verify_hop` are unchanged. `SyncNonceStoreAdapter` wraps a sync store for the async path. Embedded parent hops are evidence and do not consume a nonce.
 
 6. **Downstream is attenuation.** A child tool and its scopes must be subsets of the parent `downstream` grant, and a child `downstream` must be a subset of that grant. A child must not outlive the parent. Missing `downstream` means no child call.
 
@@ -105,7 +117,7 @@ Left out on purpose, because this slice is the middleware and the certificates, 
 * SQL statement hash chains
 * federation across issuers or administrative domains
 * AI self-healing or automatic re-issue
-* HSM, TPM, or KMS custody of the root key. v0.2 encrypts the issuer PKCS#8 PEM with a passphrase from the environment. After load, the private key is still in process memory.
+* A shipped HSM or KMS. Signing goes through `Signer` (`sign(bytes) -> signature`, algorithm, public key, optional key id) so a remote signer can replace the in-process key. `Ed25519Signer` and `ES256Signer` are in-process. Async signing uses `sign_async` (Python) or `Promise` (TypeScript). The encrypted PKCS#8 PEM remains the default custody for an issuer key that lives on disk. After load, that private key is still in process memory.
 * a replay store shared across servers (no Redis, no cluster). SQLite is one file on one machine.
 * signing `tools/list` (the call path re-checks the live tool; the listing itself can still lie)
 

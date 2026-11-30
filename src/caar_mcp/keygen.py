@@ -18,12 +18,18 @@ from caar_mcp.keys import PASSPHRASE_ENV, write_issuer_keypair
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Write an encrypted PKCS#8 Ed25519 issuer key and its public PEM.")
+    parser = argparse.ArgumentParser(description="Write an encrypted PKCS#8 issuer key and its public PEM.")
     parser.add_argument("--out", required=True, help="Path for the encrypted private key")
     parser.add_argument(
         "--public",
         default=None,
         help="Path for the public key (default: the private path with .pub.pem)",
+    )
+    parser.add_argument(
+        "--alg",
+        default="EdDSA",
+        choices=("EdDSA", "ES256"),
+        help="Signature algorithm (default: EdDSA)",
     )
     args = parser.parse_args(argv)
     if not os.environ.get(PASSPHRASE_ENV):
@@ -31,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     private_path = args.out
     public_path = args.public
-    write_issuer_keypair(private_path, public_path)
+    write_issuer_keypair(private_path, public_path, algorithm=args.alg)
     if public_path is None:
         from pathlib import Path
 

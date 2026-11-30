@@ -3,25 +3,51 @@
  *
  * The signature covers the hop id, nonce, tool digest, argument digest, and a
  * digest of the tool result (`caar.result/v0`). It does not cover `_meta`, so
- * attaching the receipt cannot change the bytes it signs.
+ * attaching the receipt cannot change the bytes it signs. Absent `alg` means
+ * EdDSA. `server_key_id` is a signed hint and is not a verification key.
  */
 
-import { KeyObject, randomUUID } from "node:crypto";
+import { type KeyObject, randomUUID } from "node:crypto";
 import { canonicalize, jsonDigest } from "./canonical.js";
 import { Malformed, ReceiptInvalid } from "./errors.js";
 import { HopEnvelope, VerifiedHop } from "./hop.js";
 import {
+  bindAlgorithm,
   loadPublicKey,
   publicKeyB64u,
   sameDigest,
   samePublicKey,
-  signBytes,
   verifyBytes,
 } from "./keys.js";
+import {
+  type Signer,
+  type SyncSigner,
+  asSigner,
+  asSyncSigner,
+  signEncodedAsync,
+  signEncodedSync,
+  signatureClaims,
+} from "./signer.js";
 import { ensureUtc, formatTime, parseTime, utcNow } from "./timeutil.js";
 
 export const RECEIPT_VERSION = "caar.receipt/v0";
 export const RESULT_VERSION = "caar.result/v0";
+
+const RECEIPT_REQUIRED = new Set([
+  "v",
+  "receipt_id",
+  "hop_id",
+  "nonce",
+  "tool_name",
+  "tool_digest",
+  "args_digest",
+  "result_digest",
+  "status",
+  "issued_at",
+  "server_cert_id",
+]);
+const RECEIPT_OPTIONAL = new Set(["alg", "server_key_id"]);
+const RECEIPT_ALLOWED = new Set([...RECEIPT_REQUIRED, ...RECEIPT_OPTIONAL]);
 
 export interface ResultMaterial {
   v: typeof RESULT_VERSION;
@@ -51,6 +77,8 @@ export interface ReceiptBody {
   status: "ok" | "error";
   issued_at: string;
   server_cert_id: string;
+  alg?: string;
+  server_key_id?: string;
 }
 
 export interface SignedReceipt extends ReceiptBody {
@@ -105,15 +133,36 @@ export function resultDigestFromWire(result: WireToolResult): string {
 }
 
 export interface SignReceiptOptions {
-  privateKey: KeyObject;
+  privateKey: KeyObject | SyncSigner;
   serverSubjectPublicKey: string;
   serverCertId: string;
   hop: VerifiedHop;
   result: WireToolResult;
   now?: Date | null;
+  includeAlg?: boolean | null;
+  serverKeyId?: string | null;
 }
 
 export function signReceipt(options: SignReceiptOptions): SignedReceipt {
+  const body = receiptBody(options);
+  return {
+    ...body,
+    signature: signEncodedSync(asSyncSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+/** Async `signReceipt`. The signer may return a Promise from `sign`. */
+export async function signReceiptAsync(
+  options: SignReceiptOptions & { privateKey: KeyObject | Signer },
+): Promise<SignedReceipt> {
+  const body = receiptBody(options);
+  return {
+    ...body,
+    signature: await signEncodedAsync(asSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+function receiptBody(options: SignReceiptOptions): ReceiptBody {
   const {
     privateKey,
     serverSubjectPublicKey,
@@ -121,8 +170,11 @@ export function signReceipt(options: SignReceiptOptions): SignedReceipt {
     hop,
     result,
     now = null,
+    includeAlg = null,
+    serverKeyId = null,
   } = options;
-  if (!samePublicKey(serverSubjectPublicKey, publicKeyB64u(privateKey))) {
+  const signer = asSyncSigner(privateKey);
+  if (!samePublicKey(serverSubjectPublicKey, publicKeyB64u(signer))) {
     throw new ReceiptInvalid("receipt signing key is not the server CapCert subject");
   }
   const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
@@ -139,9 +191,13 @@ export function signReceipt(options: SignReceiptOptions): SignedReceipt {
     status,
     issued_at: formatTime(nowDate),
     server_cert_id: serverCertId,
+    ...signatureClaims(signer, {
+      includeAlg,
+      keyId: serverKeyId,
+      keyIdField: "server_key_id",
+    }),
   };
-  const signature = signBytes(privateKey, canonicalize(body));
-  return { ...body, signature };
+  return body;
 }
 
 export interface VerifyReceiptOptions {
@@ -182,9 +238,29 @@ export function verifyReceipt(
       body[key] = value;
     }
   }
+  const keys = Object.keys(body);
+  const unknown = keys.filter((key) => !RECEIPT_ALLOWED.has(key)).sort();
+  if (unknown.length > 0) {
+    throw new Malformed(`receipt has unknown fields: ${unknown.join(", ")}`);
+  }
+  const missing = [...RECEIPT_REQUIRED].filter((key) => !keys.includes(key)).sort();
+  if (missing.length > 0) {
+    throw new Malformed(`receipt is missing required fields: ${missing.join(", ")}`);
+  }
   if (body.v !== RECEIPT_VERSION) {
     throw new Malformed("unsupported receipt version");
   }
+  if (Object.prototype.hasOwnProperty.call(body, "alg") && typeof body.alg !== "string") {
+    throw new Malformed("alg must be a string");
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "server_key_id")) {
+    const keyId = body.server_key_id;
+    if (typeof keyId !== "string" || !keyId) {
+      throw new Malformed("server_key_id must be a non-empty string");
+    }
+  }
+  const serverKey = loadPublicKey(serverSubjectPublicKey);
+  bindAlgorithm(body, serverKey);
   for (const field of [
     "receipt_id",
     "hop_id",
@@ -201,7 +277,7 @@ export function verifyReceipt(
   if (body.status !== "ok" && body.status !== "error") {
     throw new Malformed("receipt status must be ok or error");
   }
-  verifyBytes(loadPublicKey(serverSubjectPublicKey), signature, canonicalize(body), "receipt");
+  verifyBytes(serverKey, signature, canonicalize(body), "receipt");
   if (body.server_cert_id !== serverCertId) {
     throw new ReceiptInvalid("receipt server_cert_id does not match the pinned CapCert");
   }

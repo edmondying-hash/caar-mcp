@@ -1,9 +1,11 @@
 /**
- * CapCert: an issuer-signed capability certificate bound to an Ed25519 subject key.
+ * CapCert: an issuer-signed capability certificate bound to a subject key.
  *
  * The signature is verified against the configured trust anchor. A public key
  * carried inside the certificate is never the verification key. If the document
- * contains `issuer_public_key`, it must equal the anchor or verification fails.
+ * contains `issuer_public_key`, it must equal the selected anchor key or
+ * verification fails. `issuer_key_id` only chooses which anchor key to try.
+ * `alg` must match that key. Absent `alg` means EdDSA.
  */
 
 import { KeyObject, randomUUID } from "node:crypto";
@@ -11,6 +13,8 @@ import fs from "node:fs";
 import {
   TenTrustBackend,
   TrustAnchor,
+  TrustAnchorKey,
+  type TrustAnchorOptions,
   capcertAnchorId,
   coerceRegistry,
   parseAnchorId,
@@ -30,13 +34,24 @@ import {
   RoleViolation,
 } from "./errors.js";
 import {
-  isEd25519PrivateKey,
+  ALG_EDDSA,
+  algorithmOfPublicKey,
+  bindAlgorithm,
+  bindSubjectAlgorithm,
   loadPublicKey,
   publicKeyB64u,
   samePublicKey,
-  signBytes,
   verifyBytes,
 } from "./keys.js";
+import {
+  type Signer,
+  type SyncSigner,
+  asSigner,
+  asSyncSigner,
+  signEncodedAsync,
+  signEncodedSync,
+  signatureClaims,
+} from "./signer.js";
 import { ensureUtc, formatTime, parseTime, utcNow } from "./timeutil.js";
 
 export const CAPCERT_VERSION = "caar.capcert/v0" as const;
@@ -66,6 +81,9 @@ const CAPCERT_OPTIONAL = new Set([
   "issuer_public_key",
   "anchor",
   "issuer_party_id",
+  "alg",
+  "subject_alg",
+  "issuer_key_id",
 ]);
 const CAPCERT_ALLOWED = new Set([...CAPCERT_REQUIRED, ...CAPCERT_OPTIONAL]);
 
@@ -88,10 +106,15 @@ export interface CapCert {
   anchor?: string;
   /** Party that owns the issuer key. Omitted means `issuer_id` is that party. */
   issuer_party_id?: string;
+  alg?: string;
+  /** Algorithm of `subject_public_key`. Absent means EdDSA. */
+  subject_alg?: string;
+  issuer_key_id?: string;
   signature: string;
 }
 
-export { TrustAnchor };
+export { TrustAnchor, TrustAnchorKey };
+export type { TrustAnchorOptions };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -135,7 +158,7 @@ function normalizeDigests(digests: unknown, tools: string[]): Record<string, str
 }
 
 export interface IssueCapCertOptions {
-  issuerPrivateKey: KeyObject;
+  issuerPrivateKey: KeyObject | SyncSigner;
   issuerId: string;
   subjectId: string;
   subjectPublicKey: string;
@@ -151,10 +174,25 @@ export interface IssueCapCertOptions {
   certId?: string | null;
   anchor?: string | null;
   issuerPartyId?: string | null;
+  includeAlg?: boolean | null;
+  issuerKeyId?: string | null;
 }
 
 /** Sign a CapCert with the issuer key. The subject key is inside the signed body. */
 export function issueCapcert(options: IssueCapCertOptions): CapCert {
+  const body = capcertBody(options);
+  const signature = signEncodedSync(asSyncSigner(options.issuerPrivateKey), canonicalize(body));
+  return { ...body, signature };
+}
+
+/** Async `issueCapcert`. The signer may return a Promise from `sign`. */
+export async function issueCapcertAsync(options: IssueCapCertOptions & { issuerPrivateKey: KeyObject | Signer }): Promise<CapCert> {
+  const body = capcertBody(options);
+  const signature = await signEncodedAsync(asSigner(options.issuerPrivateKey), canonicalize(body));
+  return { ...body, signature };
+}
+
+function capcertBody(options: IssueCapCertOptions): Omit<CapCert, "signature"> {
   const {
     issuerPrivateKey,
     issuerId,
@@ -172,11 +210,11 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
     certId = null,
     anchor = null,
     issuerPartyId = null,
+    includeAlg = null,
+    issuerKeyId = null,
   } = options;
 
-  if (!isEd25519PrivateKey(issuerPrivateKey)) {
-    throw new Malformed("issuer_private_key must be an Ed25519 private key");
-  }
+  const signer = asSyncSigner(issuerPrivateKey);
   if (typeof issuerId !== "string" || !issuerId) {
     throw new Malformed("issuer_id must be a non-empty string");
   }
@@ -217,10 +255,15 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
     allowed_tools: tools,
     allowed_scopes: scopes,
     tool_digests: digests,
+    ...signatureClaims(signer, {
+      includeAlg,
+      keyId: issuerKeyId,
+      keyIdField: "issuer_key_id",
+    }),
   };
   // Omitted anchor is `ten` on verify. Issuance leaves it off unless the
   // caller names one, so v0.4 certificates stay byte-identical.
-  let signedBody: typeof body & { anchor?: string; issuer_party_id?: string } = body;
+  let signedBody: typeof body & { anchor?: string; issuer_party_id?: string; subject_alg?: string } = body;
   if (anchor !== null) {
     signedBody = { ...signedBody, anchor: parseAnchorId(anchor) };
   }
@@ -233,8 +276,13 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
     }
     signedBody = { ...signedBody, issuer_party_id: issuerPartyId };
   }
-  const signature = signBytes(issuerPrivateKey, canonicalize(signedBody));
-  return { ...signedBody, signature };
+  const subjectAlg = algorithmOfPublicKey(loadPublicKey(subjectPublicKey));
+  if (subjectAlg !== ALG_EDDSA) {
+    signedBody = { ...signedBody, subject_alg: subjectAlg };
+  } else if (includeAlg) {
+    signedBody = { ...signedBody, subject_alg: ALG_EDDSA };
+  }
+  return signedBody;
 }
 
 /** Load revoked CapCert ids from a JSON list or `{"revoked": [...]}`. */
@@ -325,6 +373,7 @@ export function verifyCapcert(
     }
   }
   checkShape(body);
+  bindSubjectAlgorithm(body);
   const anchorId = capcertAnchorId(body);
   registry.assertExclusiveKeys();
   if (enforcePolicy) {
@@ -342,6 +391,7 @@ export function verifyCapcert(
     if (echoed !== undefined && !samePublicKey(String(echoed), anchorKey)) {
       throw new CapCertKeyMismatch("issuer_public_key does not match the trust anchor");
     }
+    bindAlgorithm(body, backend.anchor.publicKey);
     verifyBytes(backend.anchor.publicKey, signature, canonicalize(body), "capcert");
     if (body.issuer_id !== backend.anchor.issuerId) {
       throw new CapCertKeyMismatch("issuer_id does not match the trust anchor");
@@ -362,7 +412,9 @@ export function verifyCapcert(
       now: nowDate,
       cert: body,
     });
-    verifyBytes(loadPublicKey(verificationKey), signature, canonicalize(body), "capcert");
+    const selected = loadPublicKey(verificationKey);
+    bindAlgorithm(body, selected);
+    verifyBytes(selected, signature, canonicalize(body), "capcert");
   }
   if (revoked !== null && revoked.has(body.cert_id as string)) {
     throw new CapCertRevoked("CapCert is revoked");
@@ -399,6 +451,15 @@ function checkShape(body: Record<string, unknown>): void {
   }
   if (body.v !== CAPCERT_VERSION) {
     throw new Malformed("unsupported CapCert version");
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "alg") && typeof body.alg !== "string") {
+    throw new Malformed("alg must be a string");
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "issuer_key_id")) {
+    const keyId = body.issuer_key_id;
+    if (typeof keyId !== "string" || !keyId) {
+      throw new Malformed("issuer_key_id must be a non-empty string");
+    }
   }
   for (const field of ["cert_id", "issuer_id", "subject_id", "subject_public_key"] as const) {
     const val = body[field];

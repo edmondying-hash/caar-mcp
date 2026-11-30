@@ -37,7 +37,8 @@ import {
   signHop,
   verifyHop,
 } from "../hop.js";
-import { isEd25519PrivateKey, publicKeyB64u, sameDigest, samePublicKey } from "../keys.js";
+import { publicKeyB64u, sameDigest, samePublicKey } from "../keys.js";
+import { type SyncSigner, asSyncSigner } from "../signer.js";
 import { DEFAULT_FRESHNESS_WINDOW_MS, NonceCache, NonceStore } from "../nonce.js";
 import {
   ReceiptBody,
@@ -162,7 +163,7 @@ function requireCall(name: unknown, args: unknown): void {
 }
 
 export interface FunctionCallerOptions {
-  privateKey: KeyObject;
+  privateKey: KeyObject | SyncSigner;
   capcert: CapCert;
   anchor: unknown;
   serverCapcert: CapCert;
@@ -177,7 +178,7 @@ export interface FunctionCallerOptions {
 
 /** Sign hops for model-selected calls and check the signed receipt. */
 export class FunctionCaller {
-  private readonly _privateKey: KeyObject;
+  private readonly _privateKey: KeyObject | SyncSigner;
   private readonly _capcert: CapCert;
   private readonly _anchor: unknown;
   private readonly _serverCapcert: CapCert;
@@ -204,9 +205,7 @@ export class FunctionCaller {
       serverBackingCapcerts = null,
     } = options;
 
-    if (!isEd25519PrivateKey(privateKey)) {
-      throw new Malformed("caller private_key must be an Ed25519 private key");
-    }
+    asSyncSigner(privateKey);
     coerceRegistry(anchor);
     this._privateKey = privateKey;
     this._capcert = capcert;
@@ -366,7 +365,7 @@ export class FunctionCaller {
 export interface FunctionVerifierOptions {
   registry: FunctionRegistry;
   anchor: unknown;
-  serverPrivateKey: KeyObject;
+  serverPrivateKey: KeyObject | SyncSigner;
   serverCapcert: CapCert;
   nonceStore?: NonceStore;
   now?: NowFn;
@@ -383,7 +382,7 @@ export class FunctionVerifier {
   readonly serverCapcert: CapCert;
   readonly serverBackingCapcerts: CapCert[];
   readonly nonceStore: NonceStore;
-  private readonly _serverPrivateKey: KeyObject;
+  private readonly _serverPrivateKey: KeyObject | SyncSigner;
   private readonly _now: NowFn;
   private readonly _maxFutureSkewMs: number;
   private readonly _freshnessWindowMs: number;
@@ -411,9 +410,7 @@ export class FunctionVerifier {
       throw new Malformed("registry must be a FunctionRegistry");
     }
     coerceRegistry(anchor);
-    if (!isEd25519PrivateKey(serverPrivateKey)) {
-      throw new Malformed("server private_key must be an Ed25519 private key");
-    }
+    asSyncSigner(serverPrivateKey);
     this.registry = registry;
     this.anchor = anchor;
     this._serverPrivateKey = serverPrivateKey;

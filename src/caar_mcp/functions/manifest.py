@@ -19,8 +19,6 @@ import copy
 from datetime import datetime, timedelta
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from caar_mcp.binding import BINDING_VERSION, digest_hex_ok, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest, sha256_hex
 from caar_mcp.capcert import ROLE_SERVER, TrustAnchor, cert_not_after, verify_capcert
@@ -40,13 +38,25 @@ from caar_mcp.functions.registry import (
     _require_format,
 )
 from caar_mcp.hop import DEFAULT_FUTURE_SKEW
-from caar_mcp.keys import load_public_key, public_key_b64u, same_digest, same_public_key, sign_bytes, verify_bytes
+from caar_mcp.keys import (
+    bind_algorithm,
+    load_public_key,
+    public_key_b64u,
+    same_digest,
+    same_public_key,
+    sign_bytes,
+    sign_bytes_async,
+    verify_bytes,
+)
+from caar_mcp.signer import as_signer, signature_claims
 from caar_mcp.timeutil import ensure_utc, format_time, parse_time, utc_now
 
 MANIFEST_VERSION = "caar.tool-manifest/v0"
 DEFAULT_MANIFEST_TTL = timedelta(hours=1)
 
-_MANIFEST_FIELDS = frozenset({"v", "service_id", "issued_at", "not_after", "capcert", "tools"})
+_MANIFEST_REQUIRED = frozenset({"v", "service_id", "issued_at", "not_after", "capcert", "tools"})
+_MANIFEST_OPTIONAL = frozenset({"alg", "signer_key_id"})
+_MANIFEST_ALLOWED = _MANIFEST_REQUIRED | _MANIFEST_OPTIONAL
 _TOOL_FIELDS = frozenset(
     {
         "name",
@@ -97,7 +107,7 @@ def binding_digest_from_commitment(
 
 def sign_tool_manifest(
     *,
-    private_key: Ed25519PrivateKey,
+    private_key: object,
     capcert: dict[str, Any],
     anchor: TrustAnchor | Any,
     registry: FunctionRegistry,
@@ -106,6 +116,8 @@ def sign_tool_manifest(
     ttl: timedelta = DEFAULT_MANIFEST_TTL,
     names: list[str] | None = None,
     revoked: set[str] | None = None,
+    include_alg: bool | None = None,
+    signer_key_id: str | None = None,
 ) -> dict[str, Any]:
     """Sign a manifest of the live functions with the service subject key.
 
@@ -113,8 +125,72 @@ def sign_tool_manifest(
     that happened before publication is refused here. The manifest ``not_after``
     cannot outlive the CapCert.
     """
-    if not isinstance(private_key, Ed25519PrivateKey):
-        raise Malformed("manifest signing key must be an Ed25519 private key")
+    body = _manifest_body(
+        private_key=private_key,
+        capcert=capcert,
+        anchor=anchor,
+        registry=registry,
+        service_id=service_id,
+        now=now,
+        ttl=ttl,
+        names=names,
+        revoked=revoked,
+        include_alg=include_alg,
+        signer_key_id=signer_key_id,
+    )
+    signed = dict(body)
+    signed["signature"] = sign_bytes(as_signer(private_key), canonicalize(body))
+    return signed
+
+
+async def sign_tool_manifest_async(
+    *,
+    private_key: object,
+    capcert: dict[str, Any],
+    anchor: TrustAnchor,
+    registry: FunctionRegistry,
+    service_id: str,
+    now: datetime | None = None,
+    ttl: timedelta = DEFAULT_MANIFEST_TTL,
+    names: list[str] | None = None,
+    revoked: set[str] | None = None,
+    include_alg: bool | None = None,
+    signer_key_id: str | None = None,
+) -> dict[str, Any]:
+    """Async ``sign_tool_manifest``. The signer may implement ``sign_async``."""
+    body = _manifest_body(
+        private_key=private_key,
+        capcert=capcert,
+        anchor=anchor,
+        registry=registry,
+        service_id=service_id,
+        now=now,
+        ttl=ttl,
+        names=names,
+        revoked=revoked,
+        include_alg=include_alg,
+        signer_key_id=signer_key_id,
+    )
+    signed = dict(body)
+    signed["signature"] = await sign_bytes_async(as_signer(private_key), canonicalize(body))
+    return signed
+
+
+def _manifest_body(
+    *,
+    private_key: object,
+    capcert: dict[str, Any],
+    anchor: TrustAnchor,
+    registry: FunctionRegistry,
+    service_id: str,
+    now: datetime | None,
+    ttl: timedelta,
+    names: list[str] | None,
+    revoked: set[str] | None,
+    include_alg: bool | None,
+    signer_key_id: str | None,
+) -> dict[str, Any]:
+    signer = as_signer(private_key)
     if not isinstance(registry, FunctionRegistry):
         raise Malformed("registry must be a FunctionRegistry")
     if not isinstance(service_id, str) or not service_id:
@@ -129,7 +205,7 @@ def sign_tool_manifest(
         revoked=revoked,
         expected_role=ROLE_SERVER,
     )
-    if not same_public_key(verified["subject_public_key"], public_key_b64u(private_key)):
+    if not same_public_key(verified["subject_public_key"], public_key_b64u(signer)):
         raise CapCertKeyMismatch("manifest signing key is not the CapCert subject")
     if service_id != verified["subject_id"]:
         raise CapCertKeyMismatch("manifest service_id does not match the CapCert subject")
@@ -148,9 +224,15 @@ def sign_tool_manifest(
         "capcert": copy.deepcopy(verified),
         "tools": tools,
     }
-    signed = dict(body)
-    signed["signature"] = sign_bytes(private_key, canonicalize(body))
-    return signed
+    body.update(
+        signature_claims(
+            signer,
+            include_alg=include_alg,
+            key_id=signer_key_id,
+            key_id_field="signer_key_id",
+        )
+    )
+    return body
 
 
 def verify_tool_manifest(
@@ -175,10 +257,16 @@ def verify_tool_manifest(
     if not isinstance(signature, str):
         raise Malformed("tool manifest signature is missing")
     body = {key: copy.deepcopy(value) for key, value in manifest.items() if key != "signature"}
-    if set(body) != _MANIFEST_FIELDS:
+    if not _MANIFEST_REQUIRED <= set(body) <= _MANIFEST_ALLOWED:
         raise Malformed("tool manifest has unknown fields")
     if body.get("v") != MANIFEST_VERSION:
         raise Malformed("unsupported tool manifest version")
+    if "alg" in body and not isinstance(body["alg"], str):
+        raise Malformed("alg must be a string")
+    if "signer_key_id" in body:
+        key_id = body["signer_key_id"]
+        if not isinstance(key_id, str) or not key_id:
+            raise Malformed("signer_key_id must be a non-empty string")
     capcert = body.get("capcert")
     if not isinstance(capcert, dict):
         raise Malformed("tool manifest capcert must be an object")
@@ -194,8 +282,10 @@ def verify_tool_manifest(
         raise Malformed("service_id must be a non-empty string")
     if service_id != verified_cert["subject_id"]:
         raise CapCertKeyMismatch("manifest service_id does not match the CapCert subject")
+    subject_key = load_public_key(verified_cert["subject_public_key"])
+    bind_algorithm(body, subject_key)
     verify_bytes(
-        load_public_key(verified_cert["subject_public_key"]),
+        subject_key,
         signature,
         canonicalize(body),
         kind="manifest",

@@ -20,6 +20,7 @@ export {
   bindingDigestFromCommitment,
   publishedBindingDigest,
   signToolManifest,
+  signToolManifestAsync,
   verifyPublishedToolList,
   verifyToolManifest,
 } from "./manifest.js";

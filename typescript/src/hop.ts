@@ -1,13 +1,16 @@
 /**
  * Signed hop envelopes (`caar.hop/v0`).
  *
- * `hop_signature` is an Ed25519 signature over the JCS encoding of the envelope
- * with that field removed. Verification uses the subject public key inside the
- * issuer-signed CapCert. `signer_public_key` or `public_key` on the envelope,
- * when present, must equal that subject key and are never the verification key.
+ * `hop_signature` is a signature over the JCS encoding of the envelope with
+ * that field removed. Verification uses the subject public key inside the
+ * issuer-signed CapCert, and the algorithm of that key. `signer_public_key` or
+ * `public_key` on the envelope, when present, must equal that subject key and
+ * are never the verification key. Absent `alg` means EdDSA. A non-Ed25519
+ * subject key requires an explicit `alg`, which must match the CapCert
+ * `subject_alg`.
  */
 
-import { KeyObject, randomBytes, randomUUID } from "node:crypto";
+import { type KeyObject, createHash, randomBytes, randomUUID } from "node:crypto";
 import { capcertAnchorId, coerceRegistry, requireDistinctAnchors, requireOneSubject } from "./anchor.js";
 import { digestHexOk } from "./binding.js";
 import { canonicalize, jsonDigest } from "./canonical.js";
@@ -32,14 +35,29 @@ import {
   ToolPoisoned,
 } from "./errors.js";
 import {
+  bindAlgorithm,
   loadPublicKey,
   publicKeyB64u,
   sameDigest,
   samePublicKey,
-  signBytes,
   verifyBytes,
 } from "./keys.js";
-import { DEFAULT_FRESHNESS_WINDOW_MS, NonceCache, NonceStore } from "./nonce.js";
+import {
+  DEFAULT_FRESHNESS_WINDOW_MS,
+  type AsyncNonceStore,
+  MemoryNonceStore,
+  NonceCache,
+  type NonceStore,
+} from "./nonce.js";
+import {
+  type Signer,
+  type SyncSigner,
+  asSigner,
+  asSyncSigner,
+  signEncodedAsync,
+  signEncodedSync,
+  signatureClaims,
+} from "./signer.js";
 import { ensureUtc, formatTime, parseTime, utcNow } from "./timeutil.js";
 
 export const HOP_VERSION = "caar.hop/v0" as const;
@@ -62,7 +80,7 @@ const HOP_REQUIRED = new Set([
   "downstream",
   "parent_hop",
 ]);
-const HOP_OPTIONAL = new Set(["signer_public_key", "public_key", "backing_capcerts"]);
+const HOP_OPTIONAL = new Set(["signer_public_key", "public_key", "backing_capcerts", "alg"]);
 const HOP_ALLOWED = new Set([...HOP_REQUIRED, ...HOP_OPTIONAL]);
 const NONCE_RE = /^[A-Za-z0-9_-]{22,}$/;
 
@@ -88,6 +106,7 @@ export interface HopEnvelope {
   signer_public_key?: string;
   public_key?: string;
   backing_capcerts?: CapCert[];
+  alg?: string;
   hop_signature: string;
 }
 
@@ -104,6 +123,10 @@ export interface VerifiedHop {
   readonly capcert: CapCert;
   readonly raw: HopEnvelope;
   readonly audience: string;
+}
+
+export function requestBodyDigest(body: Uint8Array): string {
+  return createHash("sha256").update(body).digest("hex");
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -123,7 +146,7 @@ export function argsDigest(argumentsObj: Record<string, unknown> | null | undefi
 }
 
 export interface SignHopOptions {
-  privateKey: KeyObject;
+  privateKey: KeyObject | SyncSigner;
   capcert: CapCert;
   anchor: unknown;
   backingCapcerts?: readonly CapCert[] | null;
@@ -140,10 +163,31 @@ export interface SignHopOptions {
   nonce?: string | null;
   maxFutureSkewMs?: number;
   freshnessWindowMs?: number;
+  includeAlg?: boolean | null;
+  requestBody?: Uint8Array | null;
 }
 
-/** Sign a hop with the CapCert subject's private key. */
+/** Sign a hop with the CapCert subject's private key or `Signer`. */
 export function signHop(options: SignHopOptions): HopEnvelope {
+  const body = hopBody(options);
+  return {
+    ...body,
+    hop_signature: signEncodedSync(asSyncSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+/** Async `signHop`. The signer may return a Promise from `sign`. */
+export async function signHopAsync(
+  options: SignHopOptions & { privateKey: KeyObject | Signer },
+): Promise<HopEnvelope> {
+  const body = hopBody(options);
+  return {
+    ...body,
+    hop_signature: await signEncodedAsync(asSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+function hopBody(options: SignHopOptions): Omit<HopEnvelope, "hop_signature"> {
   const {
     privateKey,
     capcert,
@@ -162,8 +206,11 @@ export function signHop(options: SignHopOptions): HopEnvelope {
     maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
     freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
     backingCapcerts = null,
+    includeAlg = null,
+    requestBody = null,
   } = options;
 
+  const signer = asSyncSigner(privateKey);
   const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
   const verified = verifyCapcert(capcert, anchor, {
     now: nowDate,
@@ -171,7 +218,7 @@ export function signHop(options: SignHopOptions): HopEnvelope {
     toolName,
   });
   const subject = verified.subject_public_key;
-  if (!samePublicKey(subject, publicKeyB64u(privateKey))) {
+  if (!samePublicKey(subject, publicKeyB64u(signer))) {
     throw new CapCertKeyMismatch("hop signing key is not the CapCert subject");
   }
   if (!digestHexOk(toolDigest)) {
@@ -248,16 +295,16 @@ export function signHop(options: SignHopOptions): HopEnvelope {
     audience,
     tool_name: toolName,
     scopes: scopeList,
-    args_digest: argsDigest(args),
+    args_digest: requestBody !== null ? requestBodyDigest(requestBody) : argsDigest(args),
     tool_digest: toolDigest,
     downstream: normalizedDownstream,
     parent_hop: parentHop !== null ? structuredClone(parentHop) : null,
     ...(verifiedBacking.length > 0
       ? { backing_capcerts: verifiedBacking.map((cert) => structuredClone(cert)) }
       : {}),
+    ...signatureClaims(signer, { includeAlg }),
   };
-  const hopSignature = signBytes(privateKey, canonicalize(body));
-  return { ...body, hop_signature: hopSignature };
+  return body;
 }
 
 export interface VerifyHopOptions {
@@ -275,6 +322,43 @@ export interface VerifyHopOptions {
 /** Verify a hop. The CapCert subject key is the only hop verification key. */
 export function verifyHop(hop: unknown, options: VerifyHopOptions): VerifiedHop {
   return verifyHopInternal(hop, options, 0, undefined);
+}
+
+export interface VerifyHopAsyncOptions extends Omit<VerifyHopOptions, "nonceCache"> {
+  nonceStore: AsyncNonceStore;
+}
+
+/**
+ * Verify a hop, then record the nonce on `nonceStore`.
+ *
+ * Signature checks stay synchronous. The async store is used only for the
+ * atomic check-and-record that the sync path performs on `NonceStore`.
+ */
+export async function verifyHopAsync(hop: unknown, options: VerifyHopAsyncOptions): Promise<VerifiedHop> {
+  const {
+    nonceStore,
+    recordNonce = true,
+    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+    ...rest
+  } = options;
+  if (recordNonce) {
+    const storeWindow = nonceStore.windowMs;
+    if (typeof storeWindow === "number" && storeWindow < freshnessWindowMs) {
+      throw new Malformed("nonce store window must be at least the hop freshness_window");
+    }
+  }
+  const verified = verifyHop(hop, {
+    ...rest,
+    nonceCache: new MemoryNonceStore({ windowMs: freshnessWindowMs }),
+    recordNonce: false,
+    freshnessWindowMs,
+  });
+  if (recordNonce) {
+    if (!(await nonceStore.checkAndRecord(verified.nonce, verified.issuedAt))) {
+      throw new ReplayError("nonce was already used");
+    }
+  }
+  return verified;
 }
 
 function verifyHopInternal(
@@ -326,7 +410,9 @@ function verifyHopInternal(
   const capcert = presented[0]!;
   const subject = capcert.subject_public_key;
   rejectUnboundKey(body, subject);
-  verifyBytes(loadPublicKey(subject), signature, canonicalize(body), "hop");
+  const subjectKey = loadPublicKey(subject);
+  bindAlgorithm(body, subjectKey);
+  verifyBytes(subjectKey, signature, canonicalize(body), "hop");
 
   const issuedAt = parseTime(body.issued_at, "issued_at");
   const expiresAt = parseTime(body.expires_at, "expires_at");
@@ -445,6 +531,9 @@ function checkHopShape(body: Record<string, unknown>): void {
   }
   if (body.v !== HOP_VERSION) {
     throw new Malformed("unsupported hop version");
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "alg") && typeof body.alg !== "string") {
+    throw new Malformed("alg must be a string");
   }
   for (const field of ["hop_id", "nonce", "audience", "tool_name"] as const) {
     const val = body[field];

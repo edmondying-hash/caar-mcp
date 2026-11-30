@@ -19,6 +19,7 @@ import {
   ROLE_SERVER,
   SqliteNonceStore,
   TrustAnchor,
+  ES256Signer,
   generatePrivateKey,
   issueFunctionCapcert,
   publicKeyB64u,
@@ -115,6 +116,51 @@ function main(): void {
     nonceStore: new MemoryNonceStore({ maxEntries: 100_000, now }),
     now,
   });
+  const esIssuer = new ES256Signer();
+  const esAnchor = new TrustAnchor("caar-root", esIssuer.publicKey(), 1);
+  const esServer = new ES256Signer();
+  const esCallerKey = new ES256Signer();
+  const esServerCert = issueFunctionCapcert(registry, {
+    issuerPrivateKey: esIssuer,
+    issuerId: esAnchor.issuerId,
+    subjectId: "ledger-server",
+    subjectPublicKey: esServer.publicKeyB64u(),
+    epoch: 1,
+    notBefore,
+    expiresAt,
+    role: ROLE_SERVER,
+  });
+  const esCallerCert = issueFunctionCapcert(registry, {
+    issuerPrivateKey: esIssuer,
+    issuerId: esAnchor.issuerId,
+    subjectId: "ledger-client",
+    subjectPublicKey: esCallerKey.publicKeyB64u(),
+    epoch: 1,
+    notBefore,
+    expiresAt,
+    role: ROLE_CALLER,
+  });
+  const esCaller = new FunctionCaller({
+    privateKey: esCallerKey,
+    capcert: esCallerCert,
+    anchor: esAnchor,
+    serverCapcert: esServerCert,
+    now,
+  });
+  const esVerifier = new FunctionVerifier({
+    registry,
+    anchor: esAnchor,
+    serverPrivateKey: esServer,
+    serverCapcert: esServerCert,
+    nonceStore: new MemoryNonceStore({ maxEntries: 100_000, now }),
+    now,
+  });
+  const esStats = measure(() => {
+    const req = esCaller.signCall("ledger_balance", { account: "acct-100" }, ["ledger.read"]);
+    const res = esVerifier.dispatch(req);
+    esCaller.verifyResponse(res, req);
+  });
+
   const memStats = measure(() => {
     const req = caller.signCall("ledger_balance", { account: "acct-100" }, ["ledger.read"]);
     const res = memVerifier.dispatch(req);
@@ -153,7 +199,10 @@ function main(): void {
     `CAAR-MCP TypeScript microbenchmark | Node ${process.version} | ${os.platform()} ${os.arch()} | warmup=${WARMUP} iterations=${ITERATIONS}`,
   );
   console.log(
-    `sign+verify+receipt (MemoryNonceStore): median=${memStats.median.toFixed(3)} ms  p99=${memStats.p99.toFixed(3)} ms`,
+    `sign+verify+receipt (MemoryNonceStore, Ed25519): median=${memStats.median.toFixed(3)} ms  p99=${memStats.p99.toFixed(3)} ms`,
+  );
+  console.log(
+    `sign+verify+receipt (MemoryNonceStore, ES256):   median=${esStats.median.toFixed(3)} ms  p99=${esStats.p99.toFixed(3)} ms`,
   );
   console.log(
     `sign+verify+receipt (SqliteNonceStore): median=${sqlStats.median.toFixed(3)} ms  p99=${sqlStats.p99.toFixed(3)} ms`,

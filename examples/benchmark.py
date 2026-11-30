@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from caar_mcp import (
+    ES256Signer,
     FunctionCaller,
     FunctionRegistry,
     FunctionVerifier,
@@ -143,6 +144,55 @@ def main() -> None:
 
     mem_med, mem_p99 = _measure(mem_roundtrip, warmup=args.warmup, iterations=args.iterations)
 
+    es_issuer = ES256Signer()
+    es_anchor = TrustAnchor("caar-root-bench", es_issuer.public_key(), epoch=1)
+    es_server = ES256Signer()
+    es_caller = ES256Signer()
+    es_server_cert = issue_function_capcert(
+        registry,
+        issuer_private_key=es_issuer,
+        issuer_id=es_anchor.issuer_id,
+        subject_id="ledger-server",
+        subject_public_key=public_key_b64u(es_server),
+        epoch=1,
+        not_before=not_before,
+        expires_at=expires_at,
+        role=ROLE_SERVER,
+    )
+    es_caller_cert = issue_function_capcert(
+        registry,
+        issuer_private_key=es_issuer,
+        issuer_id=es_anchor.issuer_id,
+        subject_id="ledger-client",
+        subject_public_key=public_key_b64u(es_caller),
+        epoch=1,
+        not_before=not_before,
+        expires_at=expires_at,
+        role=ROLE_CALLER,
+    )
+    es_caller_api = FunctionCaller(
+        private_key=es_caller,
+        capcert=es_caller_cert,
+        anchor=es_anchor,
+        server_capcert=es_server_cert,
+        now=clock,
+    )
+    es_verifier = FunctionVerifier(
+        registry=registry,
+        anchor=es_anchor,
+        server_private_key=es_server,
+        server_capcert=es_server_cert,
+        nonce_store=MemoryNonceStore(max_entries=max(10_000, args.iterations + args.warmup + 100), now=clock),
+        now=clock,
+    )
+
+    def es_roundtrip() -> None:
+        req = es_caller_api.sign_call("ledger_balance", {"account": "acct-100"}, ["ledger.read"])
+        resp = es_verifier.dispatch(req)
+        es_caller_api.verify_response(resp, request=req)
+
+    es_med, es_p99 = _measure(es_roundtrip, warmup=args.warmup, iterations=args.iterations)
+
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "bench_nonces.sqlite"
         with SqliteNonceStore(db_path, now=clock) as sql_store:
@@ -175,7 +225,8 @@ def main() -> None:
         f"{platform.system()} {platform.machine()} | "
         f"warmup={args.warmup} iterations={args.iterations}"
     )
-    print(f"sign+verify+receipt (MemoryNonceStore): median={mem_med:.3f} ms  p99={mem_p99:.3f} ms")
+    print(f"sign+verify+receipt (MemoryNonceStore, Ed25519): median={mem_med:.3f} ms  p99={mem_p99:.3f} ms")
+    print(f"sign+verify+receipt (MemoryNonceStore, ES256):   median={es_med:.3f} ms  p99={es_p99:.3f} ms")
     print(f"sign+verify+receipt (SqliteNonceStore): median={sql_med:.3f} ms  p99={sql_p99:.3f} ms")
     print(f"gateway manifest verify (1 tool):       median={man_med:.3f} ms  p99={man_p99:.3f} ms")
 
