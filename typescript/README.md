@@ -50,3 +50,7 @@ JavaScript/V8 does not expose portable cross-process bytecode or reflective clos
 - `consts_sha256` hashes a canonical fingerprint of function metadata (`name`, `length`, async/generator flags), extracted literals/identifiers, own property descriptors on the function object, and optional explicit `bindings` passed at registration.
 
 All three hashes are deterministic across processes and Node versions, and fit the exact `caar.tool-binding/v0` schema so Python gateways verify TypeScript manifests and vice versa.
+
+## Hosted issuer
+
+The production CapCert issuer that signs with this package is [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app). Public reads are `/health`, `/version`, `/v1/trust`, and `/v1/revocations`. Pin `PartyIssuerKey` values from `GET /v1/trust` and check that document's signature. The snapshot in the [root README](../README.md) (party `caar-issuer`, epoch `0`, key `ed-2026-11`, EdDSA, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk`) is not a substitute for that response.

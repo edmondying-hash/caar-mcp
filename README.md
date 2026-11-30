@@ -198,6 +198,29 @@ A wire-compatible TypeScript implementation for Node.js 22+ (with `@modelcontext
 
 [`issuer/`](issuer/README.md) is a Railway-oriented HTTP service that issues `caar.capcert/v0` certificates for one TEN party. TEN pins `GET /v1/trust` into `TenTrustBackend` (`alg`, `key_id`, epoch, party id) and passes `GET /v1/revocations` into `verifyCapcert`. Issuance is authenticated (API key plus proof of possession of the subject key) and denied unless a per-client policy allows the subject, role, scopes, tools, and TTL. Production loads encrypted issuer keys from the environment and stores clients, certificates, revocations, and the audit log in Postgres. Demo mode, including toy `echo` / `time` / `add` tools, stays off unless it is selected explicitly. The issuer README has the local run, the Railway settings, and the exact values TEN has to pin.
 
+## Hosted CapCert issuer
+
+The production issuer is [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app).
+
+Public reads, no credentials:
+
+* [https://caar-issuer-production.up.railway.app/health](https://caar-issuer-production.up.railway.app/health)
+* [https://caar-issuer-production.up.railway.app/version](https://caar-issuer-production.up.railway.app/version)
+* [https://caar-issuer-production.up.railway.app/v1/trust](https://caar-issuer-production.up.railway.app/v1/trust)
+* [https://caar-issuer-production.up.railway.app/v1/revocations](https://caar-issuer-production.up.railway.app/v1/revocations)
+
+`GET /v1/trust` is the trust anchor. The document published at the time of this note names:
+
+| Field | Value |
+| --- | --- |
+| `party_id` | `caar-issuer` |
+| `epoch` | `0` |
+| `key_id` | `ed-2026-11` |
+| `alg` | `EdDSA` |
+| `public_key` | `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk` |
+
+`public_key` is the unpadded base64url Ed25519 key `PartyIssuerKey` accepts. Pin that key from the live `GET /v1/trust` response and check the document signature. This table is a snapshot, not the pin. Issuance is not one of these public routes.
+
 ## Security
 
 Supported versions and private vulnerability reports are in [SECURITY.md](SECURITY.md). Do not file security reports as public GitHub issues.

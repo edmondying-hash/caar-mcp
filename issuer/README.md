@@ -6,6 +6,19 @@ The service signs with `issueCapcertAsync` (the async `Signer` path). It does no
 
 This is the party's issuer, not a certificate authority for arbitrary names, and not the rest of the CAAR runtime.
 
+## Hosted service
+
+The production deployment is [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app).
+
+Public reads:
+
+* [https://caar-issuer-production.up.railway.app/health](https://caar-issuer-production.up.railway.app/health)
+* [https://caar-issuer-production.up.railway.app/version](https://caar-issuer-production.up.railway.app/version)
+* [https://caar-issuer-production.up.railway.app/v1/trust](https://caar-issuer-production.up.railway.app/v1/trust)
+* [https://caar-issuer-production.up.railway.app/v1/revocations](https://caar-issuer-production.up.railway.app/v1/revocations)
+
+The trust document published there at the time of this note is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, algorithm `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk` (unpadded base64url). Verifiers pin from `GET /v1/trust` and check that document's signature. Do not treat this paragraph as the trust anchor. Rotation and revocation change the live document without a README edit.
+
 ## Run locally (production shape)
 
 Node.js >= 22.13. Postgres must already be running. Build the library first so `file:../typescript` packs `dist/`.
@@ -151,9 +164,9 @@ If the revocation list would exceed `CAAR_ISSUER_REVOCATION_CAP` (default 10_000
 
 ## What TEN configures
 
-TEN does not trust this process's URL by itself. Pin the party out of band, then verify each fetch.
+TEN does not trust this process's URL by itself. Pin the party out of band, then verify each fetch. The hosted party is [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app). Fetch `/v1/trust` from that origin. The key printed under [Hosted service](#hosted-service) is a snapshot.
 
-1. Deploy this service for the party. Note `CAAR_ISSUER_PARTY_ID` and `CAAR_ISSUER_EPOCH`.
+1. Deploy this service for the party, or use the hosted origin above. Note `CAAR_ISSUER_PARTY_ID` and `CAAR_ISSUER_EPOCH` from `/version` or `/v1/trust`, not from memory.
 2. `GET /v1/trust`. Confirm `party_id`, `epoch`, and `active_key_id` with the operator. Verify `signatures[]` under a key you already pin: the signature is over the RFC 8785 bytes of the document **without** the `signatures` field (`canonicalize` in this package). A signature check detects a changed revocation flag or a swapped key. It is not permission to install a new key automatically.
 3. Register each pinned key:
 

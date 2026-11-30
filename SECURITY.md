@@ -48,7 +48,9 @@ Behavior that [README.md](README.md) and [docs/FUNCTIONS.md](docs/FUNCTIONS.md) 
 
 ## CapCert issuer service
 
-`issuer/` issues CapCerts for one party. It is in scope for this policy when a bug lets a caller obtain a certificate the party's policy did not allow, forge or swap a signature, skip the subject-key proof, read a private key or API key from a response or log, or make `GET /v1/revocations` omit an id that was revoked and is still inside the cap.
+`issuer/` issues CapCerts for one party. The hosted deployment is `https://caar-issuer-production.up.railway.app` (`/health`, `/version`, `/v1/trust`, `/v1/revocations`). Pin its keys from the live `/v1/trust` document and check that signature. A party id, epoch, or public key copied from the README is not the pin.
+
+It is in scope for this policy when a bug lets a caller obtain a certificate the party's policy did not allow, forge or swap a signature, skip the subject-key proof, read a private key or API key from a response or log, or make `GET /v1/revocations` omit an id that was revoked and is still inside the cap.
 
 Out of scope for the issuer, in addition to the library limits above:
 
