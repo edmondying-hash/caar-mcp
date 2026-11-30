@@ -25,7 +25,8 @@ import {
   CapCert,
   ROLE_CALLER,
   ROLE_SERVER,
-  TrustAnchor,
+  loadCapcertSet,
+  serverCapcertsForCall,
   verifyCapcert,
 } from "./capcert.js";
 import {
@@ -173,7 +174,7 @@ export class AttestedTools {
 }
 
 export interface CaarServerMiddlewareOptions {
-  anchor: TrustAnchor;
+  anchor: unknown;
   attested: AttestedTools;
   serverPrivateKey: KeyObject;
   serverCapcert: CapCert;
@@ -182,6 +183,7 @@ export interface CaarServerMiddlewareOptions {
   maxFutureSkewMs?: number;
   freshnessWindowMs?: number;
   revoked?: ReadonlySet<string> | null;
+  serverBackingCapcerts?: readonly CapCert[] | null;
 }
 
 function toWireResult(value: unknown): WireToolResult {
@@ -288,13 +290,16 @@ export function caarServerMiddleware(
     maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
     freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
     revoked = null,
+    serverBackingCapcerts = null,
   } = options;
+  const backing = [...(serverBackingCapcerts ?? [])];
 
-  const serverBody = verifyCapcert(serverCapcert, anchor, {
+  const serverBody = loadCapcertSet(serverCapcert, backing, anchor, {
     now: now(),
     revoked,
     expectedRole: ROLE_SERVER,
-  });
+    applyServerPolicyToPrimary: true,
+  })[0]!;
   if (!samePublicKey(serverBody.subject_public_key, publicKeyB64u(serverPrivateKey))) {
     throw new ReceiptInvalid("server signing key is not the CapCert subject");
   }
@@ -321,12 +326,19 @@ export function caarServerMiddleware(
         freshnessWindowMs,
         revoked,
       });
-      const serverNow = verifyCapcert(serverCapcert, anchor, {
+      const serverCerts = serverCapcertsForCall(serverCapcert, backing, anchor, {
         now: now(),
         revoked,
-        expectedRole: ROLE_SERVER,
+        toolName: verified.toolName,
       });
-      const tool = enforceServerPolicy(attested, serverNow, verified);
+      let tool: ReturnType<typeof enforceServerPolicy> | undefined;
+      for (const serverNow of serverCerts) {
+        tool = enforceServerPolicy(attested, serverNow, verified);
+      }
+      if (tool === undefined) {
+        throw new Malformed("server CapCert list is empty");
+      }
+      const serverNow = serverCerts[0]!;
       const rawOutcome = await tool.fn(rawArgs);
       const wire = toWireResult(rawOutcome);
       const receipt = signReceipt({
@@ -343,6 +355,7 @@ export function caarServerMiddleware(
           v: META_VERSION,
           receipt,
           server_capcert: serverCapcert,
+          ...(backing.length > 0 ? { server_backing_capcerts: backing } : {}),
         },
       };
       return {
@@ -380,12 +393,14 @@ export function attachCaarServerMiddleware(options: CaarServerMiddlewareOptions)
 export interface CaarClientMiddlewareOptions {
   privateKey: KeyObject;
   capcert: CapCert;
-  anchor: TrustAnchor;
+  anchor: unknown;
   serverCapcert: CapCert;
   now?: NowFn;
   hopTtlMs?: number;
   maxFutureSkewMs?: number;
   revoked?: ReadonlySet<string> | null;
+  backingCapcerts?: readonly CapCert[] | null;
+  serverBackingCapcerts?: readonly CapCert[] | null;
 }
 
 export interface BuildMetaOptions {
@@ -407,8 +422,10 @@ export interface CallToolOptions {
 export class CaarClientMiddleware {
   private readonly _privateKey: KeyObject;
   private readonly _capcert: CapCert;
-  private readonly _anchor: TrustAnchor;
+  private readonly _anchor: unknown;
   private readonly _serverCapcert: CapCert;
+  private readonly _backing: CapCert[];
+  private readonly _serverBacking: CapCert[];
   private readonly _now: NowFn;
   private readonly _hopTtlMs: number;
   private readonly _maxFutureSkewMs: number;
@@ -424,28 +441,34 @@ export class CaarClientMiddleware {
       hopTtlMs = 60 * 1000,
       maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
       revoked = null,
+      backingCapcerts = null,
+      serverBackingCapcerts = null,
     } = options;
     this._privateKey = privateKey;
     this._capcert = capcert;
     this._anchor = anchor;
     this._serverCapcert = serverCapcert;
+    this._backing = [...(backingCapcerts ?? [])];
+    this._serverBacking = [...(serverBackingCapcerts ?? [])];
     this._now = now;
     this._hopTtlMs = hopTtlMs;
     this._maxFutureSkewMs = maxFutureSkewMs;
     this._revoked = revoked;
 
-    const caller = verifyCapcert(capcert, anchor, {
+    const caller = loadCapcertSet(capcert, this._backing, anchor, {
       now: this._now(),
       revoked,
       expectedRole: ROLE_CALLER,
-    });
+      applyServerPolicyToPrimary: false,
+    })[0]!;
     if (!samePublicKey(caller.subject_public_key, publicKeyB64u(privateKey))) {
       throw new ReceiptInvalid("client signing key is not the CapCert subject");
     }
-    verifyCapcert(serverCapcert, anchor, {
+    loadCapcertSet(serverCapcert, this._serverBacking, anchor, {
       now: this._now(),
       revoked,
       expectedRole: ROLE_SERVER,
+      applyServerPolicyToPrimary: true,
     });
   }
 
@@ -480,6 +503,7 @@ export class CaarClientMiddleware {
       downstream,
       parentHop,
       maxFutureSkewMs: this._maxFutureSkewMs,
+      backingCapcerts: this._backing.length > 0 ? this._backing : null,
     });
     return { caar: { v: META_VERSION, hop } };
   }
@@ -528,6 +552,19 @@ export class CaarClientMiddleware {
     }
     if (!sameDigest(jsonDigest(presented), jsonDigest(this._serverCapcert))) {
       throw new ReceiptInvalid("server CapCert does not match the pinned cert");
+    }
+    if (this._serverBacking.length > 0) {
+      const presentedBacking = caar.server_backing_capcerts;
+      if (!Array.isArray(presentedBacking) || presentedBacking.length !== this._serverBacking.length) {
+        throw new ReceiptInvalid("server backing CapCerts do not match the pinned certs");
+      }
+      for (let i = 0; i < presentedBacking.length; i += 1) {
+        const got = presentedBacking[i];
+        const expected = this._serverBacking[i]!;
+        if (!isPlainObject(got) || !sameDigest(jsonDigest(got), jsonDigest(expected))) {
+          throw new ReceiptInvalid("server backing CapCerts do not match the pinned certs");
+        }
+      }
     }
     const server = verifyCapcert(this._serverCapcert, this._anchor, {
       now: this._now(),

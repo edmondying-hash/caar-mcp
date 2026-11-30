@@ -111,8 +111,8 @@ class World {
 }
 
 describe("Function calling (caar.functions/v0)", () => {
-  it("reports package version 0.4.0 and matches toolBindingDigest", () => {
-    expect(VERSION).toBe("0.4.0");
+  it("reports package version 0.5.0 and matches toolBindingDigest", () => {
+    expect(VERSION).toBe("0.5.0");
     const w = new World();
     expect(w.registry.digest("ledger_balance")).toBe(
       toolBindingDigest({

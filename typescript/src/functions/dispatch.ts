@@ -11,11 +11,13 @@
 import { KeyObject } from "node:crypto";
 import { toolBindingDigest } from "../binding.js";
 import { canonicalize, jsonDigest } from "../canonical.js";
+import { coerceRegistry } from "../anchor.js";
 import {
   CapCert,
   ROLE_CALLER,
   ROLE_SERVER,
-  TrustAnchor,
+  loadCapcertSet,
+  serverCapcertsForCall,
   verifyCapcert,
 } from "../capcert.js";
 import {
@@ -73,6 +75,7 @@ export interface FunctionCallSuccessResponse {
   is_error: false;
   receipt: SignedReceipt;
   server_capcert: CapCert;
+  server_backing_capcerts?: CapCert[];
 }
 
 export interface FunctionCallErrorResponse {
@@ -161,21 +164,25 @@ function requireCall(name: unknown, args: unknown): void {
 export interface FunctionCallerOptions {
   privateKey: KeyObject;
   capcert: CapCert;
-  anchor: TrustAnchor;
+  anchor: unknown;
   serverCapcert: CapCert;
   now?: NowFn;
   hopTtlMs?: number;
   maxFutureSkewMs?: number;
   freshnessWindowMs?: number;
   revoked?: ReadonlySet<string> | null;
+  backingCapcerts?: readonly CapCert[] | null;
+  serverBackingCapcerts?: readonly CapCert[] | null;
 }
 
 /** Sign hops for model-selected calls and check the signed receipt. */
 export class FunctionCaller {
   private readonly _privateKey: KeyObject;
   private readonly _capcert: CapCert;
-  private readonly _anchor: TrustAnchor;
+  private readonly _anchor: unknown;
   private readonly _serverCapcert: CapCert;
+  private readonly _backing: CapCert[];
+  private readonly _serverBacking: CapCert[];
   private readonly _now: NowFn;
   private readonly _hopTtlMs: number;
   private readonly _maxFutureSkewMs: number;
@@ -193,36 +200,40 @@ export class FunctionCaller {
       maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
       freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
       revoked = null,
+      backingCapcerts = null,
+      serverBackingCapcerts = null,
     } = options;
 
     if (!isEd25519PrivateKey(privateKey)) {
       throw new Malformed("caller private_key must be an Ed25519 private key");
     }
-    if (!(anchor instanceof TrustAnchor)) {
-      throw new Malformed("anchor must be a TrustAnchor");
-    }
+    coerceRegistry(anchor);
     this._privateKey = privateKey;
     this._capcert = capcert;
     this._anchor = anchor;
     this._serverCapcert = serverCapcert;
+    this._backing = [...(backingCapcerts ?? [])];
+    this._serverBacking = [...(serverBackingCapcerts ?? [])];
     this._now = now;
     this._hopTtlMs = hopTtlMs;
     this._maxFutureSkewMs = maxFutureSkewMs;
     this._freshnessWindowMs = freshnessWindowMs;
     this._revoked = revoked;
 
-    const caller = verifyCapcert(capcert, anchor, {
+    const caller = loadCapcertSet(capcert, this._backing, anchor, {
       now: this._now(),
       revoked,
       expectedRole: ROLE_CALLER,
-    });
+      applyServerPolicyToPrimary: false,
+    })[0]!;
     if (!samePublicKey(caller.subject_public_key, publicKeyB64u(privateKey))) {
       throw new CapCertKeyMismatch("caller signing key is not the CapCert subject");
     }
-    verifyCapcert(serverCapcert, anchor, {
+    loadCapcertSet(serverCapcert, this._serverBacking, anchor, {
       now: this._now(),
       revoked,
       expectedRole: ROLE_SERVER,
+      applyServerPolicyToPrimary: true,
     });
   }
 
@@ -263,6 +274,7 @@ export class FunctionCaller {
       ttlMs: this._hopTtlMs,
       maxFutureSkewMs: this._maxFutureSkewMs,
       freshnessWindowMs: this._freshnessWindowMs,
+      backingCapcerts: this._backing.length > 0 ? this._backing : null,
     });
     return {
       v: FUNCTIONS_VERSION,
@@ -295,6 +307,19 @@ export class FunctionCaller {
     }
     if (!sameDigest(jsonDigest(presented), jsonDigest(this._serverCapcert))) {
       throw new ReceiptInvalid("server CapCert does not match the pinned cert");
+    }
+    if (this._serverBacking.length > 0) {
+      const presentedBacking = response.server_backing_capcerts;
+      if (!Array.isArray(presentedBacking) || presentedBacking.length !== this._serverBacking.length) {
+        throw new ReceiptInvalid("server backing CapCerts do not match the pinned certs");
+      }
+      for (let i = 0; i < presentedBacking.length; i += 1) {
+        const got = presentedBacking[i];
+        const expected = this._serverBacking[i]!;
+        if (!isPlainObject(got) || !sameDigest(jsonDigest(got), jsonDigest(expected))) {
+          throw new ReceiptInvalid("server backing CapCerts do not match the pinned certs");
+        }
+      }
     }
     const hop = isPlainObject(request) ? request.hop : undefined;
     const args = isPlainObject(request) ? request.arguments : undefined;
@@ -340,7 +365,7 @@ export class FunctionCaller {
 
 export interface FunctionVerifierOptions {
   registry: FunctionRegistry;
-  anchor: TrustAnchor;
+  anchor: unknown;
   serverPrivateKey: KeyObject;
   serverCapcert: CapCert;
   nonceStore?: NonceStore;
@@ -348,13 +373,15 @@ export interface FunctionVerifierOptions {
   maxFutureSkewMs?: number;
   freshnessWindowMs?: number;
   revoked?: ReadonlySet<string> | null;
+  serverBackingCapcerts?: readonly CapCert[] | null;
 }
 
 /** Check a signed call, run the live function, and sign a receipt. */
 export class FunctionVerifier {
   readonly registry: FunctionRegistry;
-  readonly anchor: TrustAnchor;
+  readonly anchor: unknown;
   readonly serverCapcert: CapCert;
+  readonly serverBackingCapcerts: CapCert[];
   readonly nonceStore: NonceStore;
   private readonly _serverPrivateKey: KeyObject;
   private readonly _now: NowFn;
@@ -377,14 +404,13 @@ export class FunctionVerifier {
       maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
       freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
       revoked = null,
+      serverBackingCapcerts = null,
     } = options;
 
     if (!(registry instanceof FunctionRegistry)) {
       throw new Malformed("registry must be a FunctionRegistry");
     }
-    if (!(anchor instanceof TrustAnchor)) {
-      throw new Malformed("anchor must be a TrustAnchor");
-    }
+    coerceRegistry(anchor);
     if (!isEd25519PrivateKey(serverPrivateKey)) {
       throw new Malformed("server private_key must be an Ed25519 private key");
     }
@@ -392,17 +418,19 @@ export class FunctionVerifier {
     this.anchor = anchor;
     this._serverPrivateKey = serverPrivateKey;
     this.serverCapcert = serverCapcert;
+    this.serverBackingCapcerts = [...(serverBackingCapcerts ?? [])];
     this.nonceStore = nonceStore;
     this._now = now;
     this._maxFutureSkewMs = maxFutureSkewMs;
     this._freshnessWindowMs = freshnessWindowMs;
     this._revoked = revoked;
 
-    const server = verifyCapcert(serverCapcert, anchor, {
+    const server = loadCapcertSet(serverCapcert, this.serverBackingCapcerts, anchor, {
       now: this._now(),
       revoked,
       expectedRole: ROLE_SERVER,
-    });
+      applyServerPolicyToPrimary: true,
+    })[0]!;
     if (!samePublicKey(server.subject_public_key, publicKeyB64u(serverPrivateKey))) {
       throw new CapCertKeyMismatch("server signing key is not the CapCert subject");
     }
@@ -432,12 +460,19 @@ export class FunctionVerifier {
     if (name !== verified.toolName) {
       throw new ScopeViolation("function name does not match the signed hop");
     }
-    const server = verifyCapcert(this.serverCapcert, this.anchor, {
-      now,
-      revoked: this._revoked,
-      expectedRole: ROLE_SERVER,
-    });
-    const spec = this._enforce(server, verified, now);
+    const serverCerts = serverCapcertsForCall(
+      this.serverCapcert,
+      this.serverBackingCapcerts,
+      this.anchor,
+      {
+        now,
+        revoked: this._revoked,
+        toolName: verified.toolName,
+      },
+    );
+    const enforced = serverCerts.map((server) => this._enforce(server, verified, now));
+    const server = serverCerts[0]!;
+    const spec = enforced[0]!;
     validateArgumentsAgainstSchema(args, spec.parameters);
     const value = spec.fn(args);
     const wire = functionResultWire(value, false);
@@ -449,7 +484,7 @@ export class FunctionVerifier {
       result: wire,
       now,
     });
-    return {
+    const response: FunctionCallSuccessResponse = {
       v: FUNCTIONS_VERSION,
       ok: true,
       name: verified.toolName,
@@ -458,6 +493,10 @@ export class FunctionVerifier {
       receipt,
       server_capcert: this.serverCapcert,
     };
+    if (this.serverBackingCapcerts.length > 0) {
+      response.server_backing_capcerts = this.serverBackingCapcerts;
+    }
+    return response;
   }
 
   /** Remote-boundary form of `dispatch`. Returns an error object on `CaarError`. */

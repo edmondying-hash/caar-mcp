@@ -15,7 +15,6 @@ import {
   CapCertRole,
   DEFAULT_CAPCERT_LIFETIME_MS,
   ROLE_SERVER,
-  TrustAnchor,
   VALID_ROLES,
   issueCapcert,
   verifyCapcert,
@@ -229,7 +228,7 @@ export class FunctionRegistry {
   expose(
     capcert: CapCert,
     options: {
-      anchor: TrustAnchor;
+      anchor: unknown;
       format?: ToolFormat;
       now?: Date | null;
       revoked?: ReadonlySet<string> | null;
@@ -282,6 +281,8 @@ export interface IssueFunctionCapcertOptions {
   lifetimeMs?: number;
   certId?: string | null;
   role?: CapCertRole;
+  anchor?: string | null;
+  issuerPartyId?: string | null;
 }
 
 /** Issue a CapCert whose tools are these functions and whose digests pin them. */
@@ -306,6 +307,8 @@ export function issueFunctionCapcert(
     lifetimeMs = DEFAULT_CAPCERT_LIFETIME_MS,
     certId = null,
     role = ROLE_SERVER,
+    anchor = null,
+    issuerPartyId = null,
   } = options;
 
   if (typeof role !== "string" || !VALID_ROLES.has(role)) {
@@ -365,12 +368,14 @@ export function issueFunctionCapcert(
     toolDigests,
     certId,
     role,
+    anchor,
+    issuerPartyId,
   });
 }
 
 export interface VerifyToolListOptions {
   registry: FunctionRegistry;
-  anchor: TrustAnchor;
+  anchor: unknown;
   format?: ToolFormat | null;
   now?: Date | null;
   revoked?: ReadonlySet<string> | null;

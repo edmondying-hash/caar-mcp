@@ -16,6 +16,8 @@ CapCert (`caar.capcert/v0`), signed by the issuer:
 * `cert_id` is what a revocation list names. `verify_capcert(..., revoked=load_revocation_list(path))` rejects a listed id with `revoked` after the signature check.
 * `allowed_tools`, `allowed_scopes` (sorted, unique, exact strings)
 * `tool_digests`: optional map of tool name to the binding digest below. A server cert must pin every tool it serves. A caller cert may pin a tool; if it does, the hop's `tool_digest` has to match.
+* `anchor`: optional. Names the trust-anchor backend, `ten` or `chain:<registry-id>`. A certificate that omits it is `ten`. `issue_capcert` omits the field unless the caller passes `anchor`, so certificates issued the v0.4 way stay byte-identical. Unknown kinds, and anchors the verifier's policy does not accept, are `anchor_not_accepted`.
+* `issuer_party_id`: optional. The party that owns the issuer key (`pty_...`). Omitted means `issuer_id` is that party. When present it must equal `issuer_id`. A key registered to a different party is `issuer_party_mismatch`.
 * Unknown top-level fields are rejected with `malformed` (except `issuer_public_key`, whose mismatch still raises `capcert_key_mismatch`).
 
 Tool binding (`caar.tool-binding/v0`), one digest:
@@ -41,6 +43,7 @@ Hop (`caar.hop/v0`), signed by the CapCert subject:
 * `downstream`: `{allowed_tools, allowed_scopes}` or null
 * `parent_hop`: an earlier hop used as an attenuation, or null
 * `hop_signature`
+* `backing_capcerts`: optional list of additional caller CapCerts. Omitted when empty. A `require-all` policy needs one certificate from every required anchor; each must share the signing subject's key and grant the call. `accept-ten-only` and `accept-any-of` still authorize the hop from `capcert` alone.
 * Unknown top-level fields are rejected with `malformed` (except `signer_public_key` / `public_key`, whose mismatch still raises `capcert_key_mismatch`).
 
 Receipt (`caar.receipt/v0`), signed by the server subject key:
@@ -62,7 +65,7 @@ The client checks the returned CapCert against the cert it was configured with (
 
 2. **Hop verification key is the CapCert subject.** `signer_public_key` and `public_key` on the envelope, if present, must equal that subject or verification fails with `capcert_key_mismatch`. They are never passed to Ed25519 verify. A signature that is valid under the envelope key and invalid under the subject is a mismatch, not a success. A signature that is valid under the subject while the envelope names a different key is also a mismatch.
 
-3. **Issuer key is the trust anchor.** CapCert verify uses `TrustAnchor.public_key`, supplied out of band. If the document echoes `issuer_public_key`, that echo must equal the anchor. A self-signed cert that names the attacker's key is rejected even though the signature would verify under that key.
+3. **Issuer key is the trust anchor.** CapCert verify uses `TrustAnchor.public_key`, supplied out of band. If the document echoes `issuer_public_key`, that echo must equal the anchor. A self-signed cert that names the attacker's key is rejected even though the signature would verify under that key. v0.5 wraps that object as the `ten` backend. See below.
 
 4. **One tool digest.** Description, schema, and code are not three unsigned fields. Tampering any one of them changes the digest the server cert pins, and the middleware refuses the call before the tool runs.
 
@@ -71,6 +74,28 @@ The client checks the returned CapCert against the cert it was configured with (
 6. **Downstream is attenuation.** A child tool and its scopes must be subsets of the parent `downstream` grant, and a child `downstream` must be a subset of that grant. A child must not outlive the parent. Missing `downstream` means no child call.
 
 7. **Epoch is exact.** `cert.epoch` must equal `anchor.epoch`. There is no epoch gossip.
+
+## Trust-anchor backends (v0.5)
+
+Verification asks a backend whether an issuer is trusted for a CapCert right now: issuer key, subject, role, scopes, and time. The backend returns the issuer public key that must verify the signature, or raises an existing typed error (`capcert_key_mismatch`, `capcert_epoch_mismatch`, `scope_violation`, `role_violation`, `revoked`). A key inside the certificate is never the verification key by itself.
+
+TEN is not an issuer. Each party (`party_id`, for example `pty_...`) signs CapCerts for its own agents and adapters with its own root key. `TenTrustBackend` is a registry of those keys. Every key carries `alg` (default `EdDSA`) and an optional `key_id`, plus an epoch and a revocation flag. A CapCert is bound to the party that owns the signing key: `issuer_id` is that party, and optional `issuer_party_id` must name the same party when it is present. Verification fails with `issuer_party_mismatch` when the key is registered to a different party, and with `revoked` when that key is revoked. Optional `TenRelationship` records narrow the cert by role, subject, scopes, and tools. With no relationships, the signed CapCert is still the grant.
+
+A `TrustAnchor` is a one-party registry: its `issuer_id` is the party and its public key is that party's EdDSA key with no `key_id`. Certificates that omit `issuer_party_id` take the historical check order, so existing certs keep verifying. Passing a bare `TrustAnchor` still builds an accept-ten-only registry.
+
+The verifier holds a registry of backends and an acceptance policy, at server scope and optionally per tool:
+
+* **accept-ten-only** (default). Only `ten` is accepted.
+* **accept-any-of** a set of anchor ids. One CapCert from any of them is enough.
+* **require-all**. The call must present a CapCert from every id in the set (`capcert` plus `backing_capcerts` on the hop; the server's primary cert plus `server_backing_capcerts`). `verify_capcert` on one certificate checks that its anchor is a member. Coverage is enforced on the call.
+
+The same issuer public key must not be trusted by two backends. Registration and every verification check that and raise `anchor_key_conflict`.
+
+`CachedRegistryBackend` (`chain:<registry-id>`) is an in-memory test double of a synced registry cache. It stores issuer keys, receiver-owned grants, and revocations. `trust` refuses the certificate when `now` is before `synced_at` or more than `max_age` after it (`anchor_cache_stale`, fail closed). It does not open a chain RPC. Nothing in this package speaks to a chain.
+
+## Future work: on-chain CapCerts
+
+Participants will self-issue CapCerts under an on-chain DID whose key can rotate (for example `did:ethr`). Receivers grant relationships on-chain, receiver-owned, in the same role `allowedDocTypes` plays for TEN. A registry contract with timelocked governance stores DID keys, grants, and revocations. Verifiers sync that contract in the background and verify from a local cache with a max-staleness limit, failing closed past it. The call path does not make a chain RPC. `CachedRegistryBackend` is the stand-in for that cache. The contract, the sync job, and DID resolution are not in v0.5.
 
 ## Cuts relative to the v3 runtime
 

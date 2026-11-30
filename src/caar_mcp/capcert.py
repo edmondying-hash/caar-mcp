@@ -17,8 +17,17 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from caar_mcp.anchor import (
+    TenTrustBackend,
+    capcert_anchor_id,
+    coerce_registry,
+    parse_anchor_id,
+    require_distinct_anchors,
+    require_one_subject,
+)
 from caar_mcp.canonical import canonicalize
 from caar_mcp.errors import (
+    AnchorNotAccepted,
     CapCertEpochMismatch,
     CapCertExpired,
     CapCertKeyMismatch,
@@ -59,7 +68,9 @@ _CAPCERT_REQUIRED = frozenset(
         "tool_digests",
     }
 )
-_CAPCERT_OPTIONAL = frozenset({"not_after", "expires_at", "issuer_public_key"})
+_CAPCERT_OPTIONAL = frozenset(
+    {"not_after", "expires_at", "issuer_public_key", "anchor", "issuer_party_id"}
+)
 _CAPCERT_ALLOWED = _CAPCERT_REQUIRED | _CAPCERT_OPTIONAL
 
 
@@ -104,6 +115,8 @@ def issue_capcert(
     role: str,
     tool_digests: dict[str, str] | None = None,
     cert_id: str | None = None,
+    anchor: str | None = None,
+    issuer_party_id: str | None = None,
 ) -> dict[str, Any]:
     """Sign a CapCert with the issuer key. The subject key is inside the signed body."""
     if not isinstance(issuer_private_key, Ed25519PrivateKey):
@@ -144,6 +157,16 @@ def issue_capcert(
     }
     if not isinstance(body["cert_id"], str) or not body["cert_id"]:
         raise Malformed("cert_id must be a non-empty string")
+    # Omitted anchor is ``ten`` on verify. Issuance leaves it off unless the
+    # caller names one, so v0.4 certificates stay byte-identical.
+    if anchor is not None:
+        body["anchor"] = parse_anchor_id(anchor)
+    if issuer_party_id is not None:
+        if not isinstance(issuer_party_id, str) or not issuer_party_id:
+            raise Malformed("issuer_party_id must be a non-empty string")
+        if issuer_party_id != issuer_id:
+            raise Malformed("issuer_party_id does not match issuer_id")
+        body["issuer_party_id"] = issuer_party_id
     signed = dict(body)
     signed["signature"] = sign_bytes(issuer_private_key, canonicalize(body))
     return signed
@@ -197,38 +220,72 @@ def cert_not_after(cert: dict[str, Any]) -> datetime:
 
 def verify_capcert(
     cert: dict[str, Any],
-    anchor: TrustAnchor,
+    anchor: TrustAnchor | Any,
     now: datetime | None = None,
     *,
     revoked: set[str] | None = None,
     expected_role: str | None = None,
+    tool_name: str | None = None,
+    enforce_policy: bool = True,
 ) -> dict[str, Any]:
     """Verify ``cert`` under ``anchor``. Returns a deep copy of the document.
 
-    The anchor public key is the only key that can make the signature succeed.
+    ``anchor`` is a ``TrustAnchor`` or a ``TrustAnchorRegistry``. A bare
+    ``TrustAnchor`` is accept-ten-only. The verification key comes from that
+    backend. A public key carried inside the certificate is never the
+    verification key by itself.
+
+    ``require-all`` coverage is a property of a call, not of this single
+    certificate. This function checks that the certificate's anchor is one
+    the policy accepts. Hop and server call paths check that every required
+    anchor was presented.
     """
     if not isinstance(cert, dict):
         raise Malformed("CapCert must be an object")
-    if not isinstance(anchor, TrustAnchor):
-        raise Malformed("anchor must be a TrustAnchor")
+    registry = coerce_registry(anchor)
     if expected_role is not None and (not isinstance(expected_role, str) or expected_role not in VALID_ROLES):
         raise Malformed("expected_role must be 'caller' or 'server'")
+    if tool_name is not None and (not isinstance(tool_name, str) or not tool_name):
+        raise Malformed("tool_name must be a non-empty string")
     now = utc_now() if now is None else ensure_utc(now, what="now")
     signature = cert.get("signature")
     if not isinstance(signature, str):
         raise Malformed("CapCert signature is missing")
     body = {key: copy.deepcopy(value) for key, value in cert.items() if key != "signature"}
     _check_shape(body)
-    echoed = body.get("issuer_public_key")
-    if echoed is not None and not same_public_key(str(echoed), public_key_b64u(anchor.public_key)):
-        raise CapCertKeyMismatch("issuer_public_key does not match the trust anchor")
-    verify_bytes(anchor.public_key, signature, canonicalize(body), kind="capcert")
-    if body["issuer_id"] != anchor.issuer_id:
-        raise CapCertKeyMismatch("issuer_id does not match the trust anchor")
-    if body["epoch"] != anchor.epoch:
-        raise CapCertEpochMismatch(
-            f"CapCert epoch {body['epoch']} does not match anchor epoch {anchor.epoch}"
+    anchor_id = capcert_anchor_id(body)
+    # Re-read keys so a cache that gained an overlapping issuer fails closed.
+    registry.assert_exclusive_keys()
+    if enforce_policy:
+        registry.enforce_member(anchor_id, tool_name)
+    backend = registry.require(anchor_id)
+    if isinstance(backend, TenTrustBackend) and backend.legacy_single_key and "issuer_party_id" not in body:
+        # Same order as v0.4: echoed key, signature, issuer id, epoch.
+        # One TrustAnchor is a one-party registry and takes this path.
+        echoed = body.get("issuer_public_key")
+        anchor_key = public_key_b64u(backend.anchor.public_key)
+        if echoed is not None and not same_public_key(str(echoed), anchor_key):
+            raise CapCertKeyMismatch("issuer_public_key does not match the trust anchor")
+        verify_bytes(backend.anchor.public_key, signature, canonicalize(body), kind="capcert")
+        if body["issuer_id"] != backend.anchor.issuer_id:
+            raise CapCertKeyMismatch("issuer_id does not match the trust anchor")
+        if body["epoch"] != backend.anchor.epoch:
+            raise CapCertEpochMismatch(
+                f"CapCert epoch {body['epoch']} does not match anchor epoch {backend.anchor.epoch}"
+            )
+    else:
+        verification_key = backend.trust(
+            issuer_public_key=body.get("issuer_public_key")
+            if isinstance(body.get("issuer_public_key"), str)
+            else None,
+            subject_id=body["subject_id"],
+            subject_public_key=body["subject_public_key"],
+            role=body["role"],
+            scopes=body["allowed_scopes"],
+            now=now,
+            cert=body,
         )
+        verify_bytes(load_public_key(verification_key), signature, canonicalize(body), kind="capcert")
     if revoked is not None and body["cert_id"] in revoked:
         raise CapCertRevoked("CapCert is revoked")
     not_before = parse_time(body["not_before"], what="not_before")
@@ -267,6 +324,14 @@ def _check_shape(body: dict[str, Any]) -> None:
     role = body.get("role")
     if not isinstance(role, str) or role not in VALID_ROLES:
         raise Malformed("CapCert role must be 'caller' or 'server'")
+    if "anchor" in body:
+        if not isinstance(body.get("anchor"), str) or not body["anchor"]:
+            raise Malformed("CapCert anchor must be a non-empty string")
+        parse_anchor_id(body["anchor"])
+    if "issuer_party_id" in body:
+        party_id = body.get("issuer_party_id")
+        if not isinstance(party_id, str) or not party_id:
+            raise Malformed("issuer_party_id must be a non-empty string")
     tools = body.get("allowed_tools")
     scopes = body.get("allowed_scopes")
     if tools != _string_set(tools, what="allowed_tools"):
@@ -300,6 +365,105 @@ def _resolve_not_after(
     if expires_at is not None:
         return ensure_utc(expires_at, what="expires_at")
     return not_before + lifetime
+
+
+def load_capcert_set(
+    primary: dict[str, Any],
+    backing: list[dict[str, Any]] | None,
+    anchor: TrustAnchor | Any,
+    now: datetime | None = None,
+    *,
+    revoked: set[str] | None = None,
+    expected_role: str,
+    apply_server_policy_to_primary: bool,
+) -> list[dict[str, Any]]:
+    """Verify a primary CapCert and optional backing CapCerts at startup.
+
+    Backing certificates are checked under their own registered backend. The
+    primary must be accepted by the server policy when
+    ``apply_server_policy_to_primary`` is set, and otherwise by the server
+    policy or any per-tool policy. A require-all server policy demands the
+    whole set.
+    """
+    registry = coerce_registry(anchor)
+    if apply_server_policy_to_primary:
+        verified_primary = verify_capcert(
+            primary,
+            anchor,
+            now,
+            revoked=revoked,
+            expected_role=expected_role,
+        )
+    else:
+        verified_primary = verify_capcert(
+            primary,
+            anchor,
+            now,
+            revoked=revoked,
+            expected_role=expected_role,
+            enforce_policy=False,
+        )
+        anchor_id = capcert_anchor_id(verified_primary)
+        if not registry.accepts_anywhere(anchor_id):
+            raise AnchorNotAccepted(f"anchor {anchor_id!r} is not accepted")
+    verified = [verified_primary]
+    for cert in backing or []:
+        verified.append(
+            verify_capcert(
+                cert,
+                anchor,
+                now,
+                revoked=revoked,
+                expected_role=expected_role,
+                enforce_policy=False,
+            )
+        )
+    require_one_subject(verified)
+    anchor_ids = require_distinct_anchors(verified)
+    if registry.policy.kind == "require-all" and not registry.policy.coverage_ok(anchor_ids):
+        raise AnchorNotAccepted("call is not backed by every required anchor")
+    return verified
+
+
+def server_capcerts_for_call(
+    primary: dict[str, Any],
+    backing: list[dict[str, Any]] | None,
+    anchor: TrustAnchor | Any,
+    now: datetime | None,
+    *,
+    revoked: set[str] | None,
+    tool_name: str,
+) -> list[dict[str, Any]]:
+    """Verify the server CapCerts that authorize one tool call."""
+    registry = coerce_registry(anchor)
+    policy = registry.policy_for(tool_name)
+    if policy.kind == "require-all":
+        verified = [
+            verify_capcert(
+                cert,
+                anchor,
+                now,
+                revoked=revoked,
+                expected_role=ROLE_SERVER,
+                tool_name=tool_name,
+            )
+            for cert in [primary, *(backing or [])]
+        ]
+        require_one_subject(verified)
+        anchor_ids = require_distinct_anchors(verified)
+        if not policy.coverage_ok(anchor_ids):
+            raise AnchorNotAccepted("call is not backed by every required anchor")
+        return verified
+    return [
+        verify_capcert(
+            primary,
+            anchor,
+            now,
+            revoked=revoked,
+            expected_role=ROLE_SERVER,
+            tool_name=tool_name,
+        )
+    ]
 
 
 def default_window(now: datetime, *, ttl: timedelta = timedelta(hours=1)) -> tuple[datetime, datetime]:

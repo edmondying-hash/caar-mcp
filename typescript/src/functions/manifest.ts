@@ -15,7 +15,6 @@ import { canonicalize, jsonDigest, sha256Hex } from "../canonical.js";
 import {
   CapCert,
   ROLE_SERVER,
-  TrustAnchor,
   certNotAfter,
   verifyCapcert,
 } from "../capcert.js";
@@ -145,7 +144,7 @@ export function bindingDigestFromCommitment(options: {
 export interface SignToolManifestOptions {
   privateKey: KeyObject;
   capcert: CapCert;
-  anchor: TrustAnchor;
+  anchor: unknown;
   registry: FunctionRegistry;
   serviceId: string;
   now?: Date | null;
@@ -214,7 +213,7 @@ export function signToolManifest(options: SignToolManifestOptions): ToolManifest
 }
 
 export interface VerifyToolManifestOptions {
-  anchor: TrustAnchor;
+  anchor: unknown;
   now?: Date | null;
   revoked?: ReadonlySet<string> | null;
   maxFutureSkewMs?: number;
@@ -236,9 +235,6 @@ export function verifyToolManifest(
 
   if (!isPlainObject(manifest)) {
     throw new Malformed("tool manifest must be an object");
-  }
-  if (!(anchor instanceof TrustAnchor)) {
-    throw new Malformed("anchor must be a TrustAnchor");
   }
   const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
   const signature = manifest.signature;
@@ -307,7 +303,7 @@ export function verifyToolManifest(
 }
 
 export interface VerifyPublishedToolListOptions {
-  anchor: TrustAnchor;
+  anchor: unknown;
   format?: ToolFormat | null;
   now?: Date | null;
   revoked?: ReadonlySet<string> | null;

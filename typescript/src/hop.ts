@@ -8,16 +8,17 @@
  */
 
 import { KeyObject, randomBytes, randomUUID } from "node:crypto";
+import { capcertAnchorId, coerceRegistry, requireDistinctAnchors, requireOneSubject } from "./anchor.js";
 import { digestHexOk } from "./binding.js";
 import { canonicalize, jsonDigest } from "./canonical.js";
 import {
   CapCert,
   ROLE_CALLER,
-  TrustAnchor,
   certNotAfter,
   verifyCapcert,
 } from "./capcert.js";
 import {
+  AnchorNotAccepted,
   ArgsDigestMismatch,
   AudienceMismatch,
   CapCertKeyMismatch,
@@ -61,7 +62,7 @@ const HOP_REQUIRED = new Set([
   "downstream",
   "parent_hop",
 ]);
-const HOP_OPTIONAL = new Set(["signer_public_key", "public_key"]);
+const HOP_OPTIONAL = new Set(["signer_public_key", "public_key", "backing_capcerts"]);
 const HOP_ALLOWED = new Set([...HOP_REQUIRED, ...HOP_OPTIONAL]);
 const NONCE_RE = /^[A-Za-z0-9_-]{22,}$/;
 
@@ -86,6 +87,7 @@ export interface HopEnvelope {
   parent_hop: HopEnvelope | null;
   signer_public_key?: string;
   public_key?: string;
+  backing_capcerts?: CapCert[];
   hop_signature: string;
 }
 
@@ -123,7 +125,8 @@ export function argsDigest(argumentsObj: Record<string, unknown> | null | undefi
 export interface SignHopOptions {
   privateKey: KeyObject;
   capcert: CapCert;
-  anchor: TrustAnchor;
+  anchor: unknown;
+  backingCapcerts?: readonly CapCert[] | null;
   toolName: string;
   scopes: string[];
   arguments?: Record<string, unknown> | null;
@@ -158,12 +161,14 @@ export function signHop(options: SignHopOptions): HopEnvelope {
     nonce = null,
     maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
     freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+    backingCapcerts = null,
   } = options;
 
   const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
   const verified = verifyCapcert(capcert, anchor, {
     now: nowDate,
     expectedRole: ROLE_CALLER,
+    toolName,
   });
   const subject = verified.subject_public_key;
   if (!samePublicKey(subject, publicKeyB64u(privateKey))) {
@@ -176,7 +181,32 @@ export function signHop(options: SignHopOptions): HopEnvelope {
     throw new Malformed("hop audience must be a non-empty string");
   }
   const scopeList = stringList(scopes, "scopes");
+  const verifiedBacking = verifyBackingCapcerts(backingCapcerts, {
+    anchor,
+    now: nowDate,
+    toolName,
+    subjectPublicKey: verified.subject_public_key,
+  });
+  if (verifiedBacking.length > 0) {
+    requireDistinctAnchors([
+      verified as unknown as Record<string, unknown>,
+      ...(verifiedBacking as unknown as Record<string, unknown>[]),
+    ]);
+  }
   checkCallerGrant(verified, toolName, scopeList, toolDigest, downstream);
+  const policy = coerceRegistry(anchor).policyFor(toolName);
+  if (policy.kind === "require-all") {
+    const anchorIds = requireDistinctAnchors([
+      verified as unknown as Record<string, unknown>,
+      ...(verifiedBacking as unknown as Record<string, unknown>[]),
+    ]);
+    if (!policy.coverageOk(anchorIds)) {
+      throw new AnchorNotAccepted("call is not backed by every required anchor");
+    }
+    for (const extra of verifiedBacking) {
+      checkCallerGrant(extra, toolName, scopeList, toolDigest, downstream);
+    }
+  }
 
   const issuedAt = nowDate;
   let expiresAt = new Date(nowDate.getTime() + ttlMs);
@@ -222,13 +252,16 @@ export function signHop(options: SignHopOptions): HopEnvelope {
     tool_digest: toolDigest,
     downstream: normalizedDownstream,
     parent_hop: parentHop !== null ? structuredClone(parentHop) : null,
+    ...(verifiedBacking.length > 0
+      ? { backing_capcerts: verifiedBacking.map((cert) => structuredClone(cert)) }
+      : {}),
   };
   const hopSignature = signBytes(privateKey, canonicalize(body));
   return { ...body, hop_signature: hopSignature };
 }
 
 export interface VerifyHopOptions {
-  anchor: TrustAnchor;
+  anchor: unknown;
   now?: Date | null;
   nonceCache: NonceStore;
   recordNonce?: boolean;
@@ -289,11 +322,8 @@ function verifyHopInternal(
     }
   }
   checkHopShape(body);
-  const capcert = verifyCapcert(body.capcert, anchor, {
-    now: nowDate,
-    revoked,
-    expectedRole: ROLE_CALLER,
-  });
+  const presented = verifyPresentedCallerCerts(body, anchor, nowDate, revoked);
+  const capcert = presented[0]!;
   const subject = capcert.subject_public_key;
   rejectUnboundKey(body, subject);
   verifyBytes(loadPublicKey(subject), signature, canonicalize(body), "hop");
@@ -322,13 +352,15 @@ function verifyHopInternal(
     throw new AudienceMismatch("hop audience does not match the verifying server");
   }
   const scopes = [...(body.scopes as string[])];
-  checkCallerGrant(
-    capcert,
-    body.tool_name as string,
-    scopes,
-    body.tool_digest as string,
-    body.downstream as DownstreamGrant | null,
-  );
+  for (const presentedCert of presented) {
+    checkCallerGrant(
+      presentedCert,
+      body.tool_name as string,
+      scopes,
+      body.tool_digest as string,
+      body.downstream as DownstreamGrant | null,
+    );
+  }
 
   const seen = new Set(seenInput);
   const hopId = body.hop_id as string;
@@ -432,6 +464,12 @@ function checkHopShape(body: Record<string, unknown>): void {
   if (!isPlainObject(body.capcert)) {
     throw new Malformed("hop capcert must be an object");
   }
+  if (Object.prototype.hasOwnProperty.call(body, "backing_capcerts")) {
+    const extras = body.backing_capcerts;
+    if (!Array.isArray(extras) || extras.length === 0 || !extras.every((item) => isPlainObject(item))) {
+      throw new Malformed("backing_capcerts must be a non-empty list of CapCerts");
+    }
+  }
   if (body.downstream !== null) {
     const norm = normalizeDownstream(body.downstream);
     const raw = body.downstream as Record<string, unknown>;
@@ -481,6 +519,97 @@ function stringList(values: unknown, what: string): string[] {
 function isSubset(items: readonly string[], allowed: readonly string[]): boolean {
   const allowedSet = new Set(allowed);
   return items.every((item) => allowedSet.has(item));
+}
+
+function verifyBackingCapcerts(
+  backing: readonly CapCert[] | null,
+  options: {
+    anchor: unknown;
+    now: Date;
+    toolName: string;
+    subjectPublicKey: string;
+    revoked?: ReadonlySet<string> | null;
+  },
+): CapCert[] {
+  if (backing === null) {
+    return [];
+  }
+  if (!Array.isArray(backing)) {
+    throw new Malformed("backing_capcerts must be a non-empty list of CapCerts");
+  }
+  const verified: CapCert[] = [];
+  for (const cert of backing) {
+    const extra = verifyCapcert(cert, options.anchor, {
+      now: options.now,
+      revoked: options.revoked ?? null,
+      expectedRole: ROLE_CALLER,
+      toolName: options.toolName,
+    });
+    if (extra.subject_public_key !== options.subjectPublicKey) {
+      throw new CapCertKeyMismatch("backing CapCerts must share the caller subject key");
+    }
+    verified.push(extra);
+  }
+  if (verified.length > 0) {
+    const ids = verified.map((extra) => capcertAnchorId(extra as unknown as Record<string, unknown>));
+    if (new Set(ids).size !== ids.length) {
+      throw new Malformed("CapCerts repeat an anchor");
+    }
+  }
+  return verified;
+}
+
+function verifyPresentedCallerCerts(
+  body: Record<string, unknown>,
+  anchor: unknown,
+  now: Date,
+  revoked: ReadonlySet<string> | null,
+): CapCert[] {
+  const toolName = body.tool_name as string;
+  const extras = (body.backing_capcerts as unknown[] | undefined) ?? [];
+  const policy = coerceRegistry(anchor).policyFor(toolName);
+  if (policy.kind === "require-all") {
+    const verified = [body.capcert, ...extras].map((cert) =>
+      verifyCapcert(cert, anchor, {
+        now,
+        revoked,
+        expectedRole: ROLE_CALLER,
+        toolName,
+      }),
+    );
+    requireOneSubject(verified as unknown as Record<string, unknown>[]);
+    const anchorIds = requireDistinctAnchors(verified as unknown as Record<string, unknown>[]);
+    if (!policy.coverageOk(anchorIds)) {
+      throw new AnchorNotAccepted("call is not backed by every required anchor");
+    }
+    return verified;
+  }
+  const primary = verifyCapcert(body.capcert, anchor, {
+    now,
+    revoked,
+    expectedRole: ROLE_CALLER,
+    toolName,
+  });
+  const verifiedExtras: CapCert[] = [];
+  for (const cert of extras) {
+    const extra = verifyCapcert(cert, anchor, {
+      now,
+      revoked,
+      expectedRole: ROLE_CALLER,
+      toolName,
+    });
+    if (extra.subject_public_key !== primary.subject_public_key) {
+      throw new CapCertKeyMismatch("backing CapCerts must share the caller subject key");
+    }
+    verifiedExtras.push(extra);
+  }
+  if (verifiedExtras.length > 0) {
+    requireDistinctAnchors([
+      primary as unknown as Record<string, unknown>,
+      ...(verifiedExtras as unknown as Record<string, unknown>[]),
+    ]);
+  }
+  return [primary];
 }
 
 function checkCallerGrant(

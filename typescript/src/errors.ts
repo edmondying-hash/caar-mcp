@@ -132,3 +132,23 @@ export class AudienceMismatch extends CaarError {
 export class RoleViolation extends CaarError {
   static override readonly code = "role_violation";
 }
+
+/** CapCert `anchor` is unknown or not accepted by this verifier's policy. */
+export class AnchorNotAccepted extends CaarError {
+  static override readonly code = "anchor_not_accepted";
+}
+
+/** One issuer public key is trusted by two trust-anchor backends. */
+export class AnchorKeyConflict extends CaarError {
+  static override readonly code = "anchor_key_conflict";
+}
+
+/** A cached trust registry is older than its configured max age. */
+export class AnchorCacheStale extends CaarError {
+  static override readonly code = "anchor_cache_stale";
+}
+
+/** The CapCert party does not own the issuer key that signed it. */
+export class IssuerPartyMismatch extends CaarError {
+  static override readonly code = "issuer_party_mismatch";
+}

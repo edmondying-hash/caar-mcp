@@ -1,5 +1,18 @@
 """CAAR-MCP: CapCert, signed hops, and receipts for MCP and function calls."""
 
+from caar_mcp.anchor import (
+    ALG_EDDSA,
+    AcceptAnyOf,
+    AcceptTenOnly,
+    CachedGrant,
+    CachedIssuer,
+    CachedRegistryBackend,
+    PartyIssuerKey,
+    RequireAll,
+    TenRelationship,
+    TenTrustBackend,
+    TrustAnchorRegistry,
+)
 from caar_mcp.binding import tool_binding_digest, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest
 from caar_mcp.capcert import (
@@ -37,18 +50,29 @@ from caar_mcp.functions import (
 )
 
 __all__ = [
+    "ALG_EDDSA",
+    "AcceptAnyOf",
+    "AcceptTenOnly",
     "AttestedTools",
+    "CachedGrant",
+    "CachedIssuer",
+    "CachedRegistryBackend",
     "CaarClientMiddleware",
     "DEFAULT_CAPCERT_LIFETIME",
     "FunctionCaller",
     "FunctionRegistry",
     "FunctionVerifier",
     "MemoryNonceStore",
+    "PartyIssuerKey",
     "NonceCache",
     "ROLE_CALLER",
     "ROLE_SERVER",
+    "RequireAll",
     "SqliteNonceStore",
+    "TenRelationship",
+    "TenTrustBackend",
     "TrustAnchor",
+    "TrustAnchorRegistry",
     "VALID_ROLES",
     "VerifiedHop",
     "args_digest",
@@ -78,4 +102,4 @@ __all__ = [
     "write_issuer_keypair",
 ]
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

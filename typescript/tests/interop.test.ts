@@ -15,6 +15,10 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  AcceptAnyOf,
+  CachedGrant,
+  CachedIssuer,
+  CachedRegistryBackend,
   FunctionCaller,
   FunctionRegistry,
   FunctionVerifier,
@@ -23,8 +27,10 @@ import {
   ROLE_CALLER,
   ROLE_SERVER,
   TrustAnchor,
+  TrustAnchorRegistry,
   canonicalize,
   generatePrivateKey,
+  issueCapcert,
   issueFunctionCapcert,
   jsonDigest,
   loadIssuerPrivateKey,
@@ -68,7 +74,7 @@ function pythonAvailable(): boolean {
     env: { ...process.env, PYTHONPATH: PY_SRC },
     encoding: "utf-8",
   });
-  return res.status === 0 && res.stdout.trim() === "0.4.0";
+  return res.status === 0 && res.stdout.trim() === "0.5.0";
 }
 
 describe.runIf(pythonAvailable())("Python <-> TypeScript cross-language interoperability", () => {
@@ -357,5 +363,109 @@ print(json.dumps({
     ) as { tool: string; status: string; defs_count: number };
 
     expect(pyResult).toEqual({ tool: "ledger_balance", status: "ok", defs_count: 1 });
+  });
+
+  it("verifies a CapCert carrying anchor in both directions", () => {
+    const pyBundle = JSON.parse(
+      runPython(`
+import json
+from datetime import datetime, timedelta, timezone
+from caar_mcp import ROLE_CALLER, generate_private_key, issue_capcert, public_key_b64u
+now = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+issuer = generate_private_key()
+subject = generate_private_key()
+cert = issue_capcert(
+    issuer_private_key=issuer,
+    issuer_id="chain-root",
+    subject_id="py-subject",
+    subject_public_key=public_key_b64u(subject),
+    epoch=1,
+    not_before=now - timedelta(minutes=1),
+    expires_at=now + timedelta(hours=1),
+    allowed_tools=["ledger_balance"],
+    allowed_scopes=["ledger.read"],
+    role=ROLE_CALLER,
+    anchor="chain:interop",
+)
+print(json.dumps({
+    "issuer_pub": public_key_b64u(issuer),
+    "subject_pub": public_key_b64u(subject),
+    "cert": cert,
+}))
+`),
+    ) as { issuer_pub: string; subject_pub: string; cert: Record<string, unknown> };
+
+    const pyRegistry = new TrustAnchorRegistry(
+      [
+        new CachedRegistryBackend("interop", {
+          issuers: [new CachedIssuer("chain-root", pyBundle.issuer_pub, 1)],
+          grants: [
+            new CachedGrant(
+              pyBundle.issuer_pub,
+              "py-subject",
+              pyBundle.subject_pub,
+              ROLE_CALLER,
+              ["ledger.read"],
+              ["ledger_balance"],
+            ),
+          ],
+          syncedAt: NOW,
+          maxAgeMs: 60_000,
+        }),
+      ],
+      { policy: new AcceptAnyOf(["chain:interop"]) },
+    );
+    const pyVerified = verifyCapcert(pyBundle.cert, pyRegistry, { now: NOW, expectedRole: ROLE_CALLER });
+    expect(pyVerified.anchor).toBe("chain:interop");
+
+    const issuer = generatePrivateKey();
+    const subject = generatePrivateKey();
+    const [notBefore, expiresAt] = [new Date(NOW.getTime() - 60_000), new Date(NOW.getTime() + 3_600_000)];
+    const tsCert = issueCapcert({
+      issuerPrivateKey: issuer,
+      issuerId: "chain-root",
+      subjectId: "ts-subject",
+      subjectPublicKey: publicKeyB64u(subject),
+      epoch: 1,
+      notBefore,
+      expiresAt,
+      allowedTools: ["ledger_balance"],
+      allowedScopes: ["ledger.read"],
+      role: ROLE_CALLER,
+      anchor: "chain:interop",
+    });
+    const pyOut = JSON.parse(
+      runPython(
+        `
+import json, sys
+from datetime import datetime, timezone
+from caar_mcp import ROLE_CALLER, verify_capcert
+from caar_mcp.anchor import (
+    AcceptAnyOf, CachedGrant, CachedIssuer, CachedRegistryBackend, TrustAnchorRegistry,
+)
+bundle = json.loads(sys.stdin.read())
+now = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+backend = CachedRegistryBackend(
+    "interop",
+    issuers=[CachedIssuer("chain-root", bundle["issuer_pub"], 1)],
+    grants=[CachedGrant(
+        bundle["issuer_pub"], "ts-subject", bundle["subject_pub"], ROLE_CALLER,
+        frozenset({"ledger.read"}), frozenset({"ledger_balance"}),
+    )],
+    synced_at=now,
+    max_age=__import__("datetime").timedelta(seconds=60),
+)
+registry = TrustAnchorRegistry([backend], policy=AcceptAnyOf(frozenset({"chain:interop"})))
+verified = verify_capcert(bundle["cert"], registry, now, expected_role=ROLE_CALLER)
+print(json.dumps({"anchor": verified["anchor"], "subject_id": verified["subject_id"]}))
+`,
+        {
+          issuer_pub: publicKeyB64u(issuer),
+          subject_pub: publicKeyB64u(subject),
+          cert: tsCert,
+        },
+      ),
+    ) as { anchor: string; subject_id: string };
+    expect(pyOut).toEqual({ anchor: "chain:interop", subject_id: "ts-subject" });
   });
 });
