@@ -276,6 +276,7 @@ def issue_function_capcert(
     lifetime: timedelta = DEFAULT_CAPCERT_LIFETIME,
     cert_id: str | None = None,
     role: str = ROLE_SERVER,
+    anchor: str | None = None,
 ) -> dict[str, Any]:
     """Issue a CapCert whose tools are these functions and whose digests pin them.
 
@@ -326,6 +327,7 @@ def issue_function_capcert(
         tool_digests={fn_name: registry.digest(fn_name) for fn_name in names},
         cert_id=cert_id,
         role=role,
+        anchor=anchor,
     )
 
 

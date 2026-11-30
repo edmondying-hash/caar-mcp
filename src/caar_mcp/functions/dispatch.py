@@ -21,7 +21,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from caar_mcp.binding import tool_binding_digest
 from caar_mcp.canonical import canonicalize, json_digest
-from caar_mcp.capcert import ROLE_CALLER, ROLE_SERVER, TrustAnchor, verify_capcert
+from caar_mcp.anchor import coerce_registry
+from caar_mcp.capcert import (
+    ROLE_CALLER,
+    ROLE_SERVER,
+    TrustAnchor,
+    load_capcert_set,
+    server_capcerts_for_call,
+    verify_capcert,
+)
 from caar_mcp.errors import (
     CaarError,
     CapCertKeyMismatch,
@@ -115,42 +123,49 @@ class FunctionCaller:
         *,
         private_key: Ed25519PrivateKey,
         capcert: dict[str, Any],
-        anchor: TrustAnchor,
+        anchor: TrustAnchor | Any,
         server_capcert: dict[str, Any],
         now: NowFn | None = None,
         hop_ttl: timedelta = timedelta(seconds=60),
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
         revoked: set[str] | None = None,
+        backing_capcerts: list[dict[str, Any]] | None = None,
+        server_backing_capcerts: list[dict[str, Any]] | None = None,
     ) -> None:
         if not isinstance(private_key, Ed25519PrivateKey):
             raise Malformed("caller private_key must be an Ed25519 private key")
-        if not isinstance(anchor, TrustAnchor):
-            raise Malformed("anchor must be a TrustAnchor")
+        coerce_registry(anchor)
         self._private_key = private_key
         self._capcert = capcert
         self._anchor = anchor
         self._server_capcert = server_capcert
+        self._backing = list(backing_capcerts or [])
+        self._server_backing = list(server_backing_capcerts or [])
         self._now = now or utc_now
         self._hop_ttl = hop_ttl
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
         self._revoked = revoked
-        caller = verify_capcert(
+        caller = load_capcert_set(
             capcert,
+            self._backing,
             anchor,
             self._now(),
             revoked=revoked,
             expected_role=ROLE_CALLER,
-        )
+            apply_server_policy_to_primary=False,
+        )[0]
         if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
             raise CapCertKeyMismatch("caller signing key is not the CapCert subject")
-        verify_capcert(
+        load_capcert_set(
             server_capcert,
+            self._server_backing,
             anchor,
             self._now(),
             revoked=revoked,
             expected_role=ROLE_SERVER,
+            apply_server_policy_to_primary=True,
         )
 
     def sign_call(
@@ -191,6 +206,7 @@ class FunctionCaller:
             audience=server["subject_id"],
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
+            backing_capcerts=self._backing or None,
         )
         return {
             "v": FUNCTIONS_VERSION,
@@ -219,6 +235,13 @@ class FunctionCaller:
             raise ReceiptInvalid("function response is missing the server CapCert")
         if not same_digest(json_digest(presented), json_digest(self._server_capcert)):
             raise ReceiptInvalid("server CapCert does not match the pinned cert")
+        if self._server_backing:
+            presented_backing = response.get("server_backing_capcerts")
+            if not isinstance(presented_backing, list) or len(presented_backing) != len(self._server_backing):
+                raise ReceiptInvalid("server backing CapCerts do not match the pinned certs")
+            for got, expected in zip(presented_backing, self._server_backing, strict=True):
+                if not isinstance(got, dict) or not same_digest(json_digest(got), json_digest(expected)):
+                    raise ReceiptInvalid("server backing CapCerts do not match the pinned certs")
         hop = request.get("hop") if isinstance(request, dict) else None
         arguments = request.get("arguments") if isinstance(request, dict) else None
         if not isinstance(hop, dict) or not isinstance(arguments, dict):
@@ -264,7 +287,7 @@ class FunctionVerifier:
         self,
         *,
         registry: FunctionRegistry,
-        anchor: TrustAnchor,
+        anchor: TrustAnchor | Any,
         server_private_key: Ed25519PrivateKey,
         server_capcert: dict[str, Any],
         nonce_store: NonceStore | None = None,
@@ -272,17 +295,18 @@ class FunctionVerifier:
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
         revoked: set[str] | None = None,
+        server_backing_capcerts: list[dict[str, Any]] | None = None,
     ) -> None:
         if not isinstance(registry, FunctionRegistry):
             raise Malformed("registry must be a FunctionRegistry")
-        if not isinstance(anchor, TrustAnchor):
-            raise Malformed("anchor must be a TrustAnchor")
+        coerce_registry(anchor)
         if not isinstance(server_private_key, Ed25519PrivateKey):
             raise Malformed("server private_key must be an Ed25519 private key")
         self.registry = registry
         self.anchor = anchor
         self._server_private_key = server_private_key
         self.server_capcert = server_capcert
+        self.server_backing_capcerts = list(server_backing_capcerts or [])
         self.nonce_store = nonce_store if nonce_store is not None else NonceCache()
         self._now = now or utc_now
         self._max_future_skew = max_future_skew
@@ -291,13 +315,15 @@ class FunctionVerifier:
         self._published_manifest: dict[str, Any] | None = None
         self._published_manifest_service_id: str | None = None
         self._published_manifest_ttl: timedelta = DEFAULT_MANIFEST_TTL
-        server = verify_capcert(
+        server = load_capcert_set(
             server_capcert,
+            self.server_backing_capcerts,
             anchor,
             self._now(),
             revoked=revoked,
             expected_role=ROLE_SERVER,
-        )
+            apply_server_policy_to_primary=True,
+        )[0]
         if not same_public_key(server["subject_public_key"], public_key_b64u(server_private_key)):
             raise CapCertKeyMismatch("server signing key is not the CapCert subject")
         self._server_subject_id = server["subject_id"]
@@ -324,15 +350,18 @@ class FunctionVerifier:
         )
         if name != verified.tool_name:
             raise ScopeViolation("function name does not match the signed hop")
-        server = verify_capcert(
+        server_certs = server_capcerts_for_call(
             self.server_capcert,
+            self.server_backing_capcerts,
             self.anchor,
             now,
             revoked=self._revoked,
-            expected_role=ROLE_SERVER,
+            tool_name=verified.tool_name,
         )
-        # Call the same object the live digest just covered.
-        fn = self._enforce(server, verified, now)
+        # Every presented server CapCert must authorize the live function.
+        enforced = [self._enforce(server, verified, now) for server in server_certs]
+        server = server_certs[0]
+        fn = enforced[0]
         try:
             bound = inspect.signature(fn).bind(**arguments)
         except TypeError as exc:
@@ -347,7 +376,7 @@ class FunctionVerifier:
             result=wire,
             now=now,
         )
-        return {
+        response: dict[str, Any] = {
             "v": FUNCTIONS_VERSION,
             "ok": True,
             "name": verified.tool_name,
@@ -356,6 +385,9 @@ class FunctionVerifier:
             "receipt": receipt,
             "server_capcert": self.server_capcert,
         }
+        if self.server_backing_capcerts:
+            response["server_backing_capcerts"] = self.server_backing_capcerts
+        return response
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Remote-boundary form of :meth:`dispatch`. Always returns a dict.

@@ -136,3 +136,21 @@ class RoleViolation(CaarError):
     """CapCert ``role`` does not match the role required by this verifier."""
 
     code = "role_violation"
+
+
+class AnchorNotAccepted(CaarError):
+    """CapCert ``anchor`` is unknown or not accepted by this verifier's policy."""
+
+    code = "anchor_not_accepted"
+
+
+class AnchorKeyConflict(CaarError):
+    """One issuer public key is trusted by two trust-anchor backends."""
+
+    code = "anchor_key_conflict"
+
+
+class AnchorCacheStale(CaarError):
+    """A cached trust registry is older than its configured max age."""
+
+    code = "anchor_cache_stale"

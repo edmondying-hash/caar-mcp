@@ -17,9 +17,11 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from caar_mcp.anchor import capcert_anchor_id, coerce_registry, require_distinct_anchors, require_one_subject
 from caar_mcp.canonical import canonicalize, json_digest
 from caar_mcp.capcert import ROLE_CALLER, TrustAnchor, cert_not_after, verify_capcert
 from caar_mcp.errors import (
+    AnchorNotAccepted,
     ArgsDigestMismatch,
     AudienceMismatch,
     CapCertKeyMismatch,
@@ -59,7 +61,7 @@ _HOP_REQUIRED = frozenset(
         "parent_hop",
     }
 )
-_HOP_OPTIONAL = frozenset({"signer_public_key", "public_key"})
+_HOP_OPTIONAL = frozenset({"signer_public_key", "public_key", "backing_capcerts"})
 _HOP_ALLOWED = _HOP_REQUIRED | _HOP_OPTIONAL
 
 
@@ -91,7 +93,7 @@ def sign_hop(
     *,
     private_key: Ed25519PrivateKey,
     capcert: dict[str, Any],
-    anchor: TrustAnchor,
+    anchor: TrustAnchor | Any,
     tool_name: str,
     scopes: list[str],
     arguments: dict[str, Any] | None,
@@ -105,6 +107,7 @@ def sign_hop(
     nonce: str | None = None,
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+    backing_capcerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Sign a hop with the CapCert subject's private key."""
     now = utc_now() if now is None else ensure_utc(now, what="now")
@@ -113,6 +116,7 @@ def sign_hop(
         anchor,
         now,
         expected_role=ROLE_CALLER,
+        tool_name=tool_name,
     )
     subject = verified["subject_public_key"]
     if not same_public_key(subject, public_key_b64u(private_key)):
@@ -122,7 +126,23 @@ def sign_hop(
     if not isinstance(audience, str) or not audience:
         raise Malformed("hop audience must be a non-empty string")
     scope_list = _string_list(scopes, "scopes")
+    verified_backing = _verify_backing_capcerts(
+        backing_capcerts,
+        anchor=anchor,
+        now=now,
+        tool_name=tool_name,
+        subject_public_key=verified["subject_public_key"],
+    )
+    if verified_backing:
+        require_distinct_anchors([verified, *verified_backing])
     _check_caller_grant(verified, tool_name, scope_list, tool_digest, downstream)
+    policy = coerce_registry(anchor).policy_for(tool_name)
+    if policy.kind == "require-all":
+        anchor_ids = require_distinct_anchors([verified, *verified_backing])
+        if not policy.coverage_ok(anchor_ids):
+            raise AnchorNotAccepted("call is not backed by every required anchor")
+        for extra in verified_backing:
+            _check_caller_grant(extra, tool_name, scope_list, tool_digest, downstream)
     issued_at = now
     expires_at = now + ttl
     cert_expiry = cert_not_after(verified)
@@ -145,6 +165,8 @@ def sign_hop(
         "downstream": _downstream(downstream) if downstream is not None else None,
         "parent_hop": copy.deepcopy(parent_hop) if parent_hop is not None else None,
     }
+    if verified_backing:
+        body["backing_capcerts"] = verified_backing
     if not isinstance(body["hop_id"], str) or not body["hop_id"]:
         raise Malformed("hop_id must be a non-empty string")
     _check_nonce(body["nonce"])
@@ -167,7 +189,7 @@ def sign_hop(
 def verify_hop(
     hop: dict[str, Any],
     *,
-    anchor: TrustAnchor,
+    anchor: TrustAnchor | Any,
     now: datetime | None = None,
     nonce_cache: NonceStore,
     record_nonce: bool = True,
@@ -196,12 +218,11 @@ def verify_hop(
         raise Malformed("hop_signature is missing")
     body = {key: copy.deepcopy(value) for key, value in hop.items() if key != "hop_signature"}
     _check_hop_shape(body)
-    capcert = verify_capcert(
-        body["capcert"],
-        anchor,
-        now,
+    capcert, presented = _verify_presented_caller_certs(
+        body,
+        anchor=anchor,
+        now=now,
         revoked=revoked,
-        expected_role=ROLE_CALLER,
     )
     subject = capcert["subject_public_key"]
     _reject_unbound_key(body, subject)
@@ -223,7 +244,14 @@ def verify_hop(
     if expected_audience is not None and body["audience"] != expected_audience:
         raise AudienceMismatch("hop audience does not match the verifying server")
     scopes = tuple(body["scopes"])
-    _check_caller_grant(capcert, body["tool_name"], list(scopes), body["tool_digest"], body["downstream"])
+    for presented_cert in presented:
+        _check_caller_grant(
+            presented_cert,
+            body["tool_name"],
+            list(scopes),
+            body["tool_digest"],
+            body["downstream"],
+        )
     seen = set() if _seen is None else set(_seen)
     if body["hop_id"] in seen:
         raise Malformed("hop chain repeats hop_id")
@@ -301,6 +329,10 @@ def _check_hop_shape(body: dict[str, Any]) -> None:
         raise Malformed("hop scopes must be sorted unique strings")
     if not isinstance(body.get("capcert"), dict):
         raise Malformed("hop capcert must be an object")
+    if "backing_capcerts" in body:
+        extras = body["backing_capcerts"]
+        if not isinstance(extras, list) or not extras or not all(isinstance(item, dict) for item in extras):
+            raise Malformed("backing_capcerts must be a non-empty list of CapCerts")
     downstream = body.get("downstream")
     if downstream is not None and _downstream(downstream) != downstream:
         raise Malformed("hop downstream must be sorted unique string lists")
@@ -331,6 +363,94 @@ def _string_list(values: object, what: str) -> list[str]:
     if len(set(values)) != len(values):
         raise Malformed(f"{what} contains duplicates")
     return sorted(values)
+
+
+def _verify_backing_capcerts(
+    backing: list[dict[str, Any]] | None,
+    *,
+    anchor: TrustAnchor | Any,
+    now: datetime,
+    tool_name: str,
+    subject_public_key: str,
+    revoked: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    if backing is None:
+        backing = []
+    if not isinstance(backing, list):
+        raise Malformed("backing_capcerts must be a non-empty list of CapCerts")
+    verified: list[dict[str, Any]] = []
+    for cert in backing:
+        extra = verify_capcert(
+            cert,
+            anchor,
+            now,
+            revoked=revoked,
+            expected_role=ROLE_CALLER,
+            tool_name=tool_name,
+        )
+        if extra["subject_public_key"] != subject_public_key:
+            raise CapCertKeyMismatch("backing CapCerts must share the caller subject key")
+        verified.append(extra)
+    if not verified:
+        return verified
+    ids = [capcert_anchor_id(extra) for extra in verified]
+    if len(ids) != len(set(ids)):
+        raise Malformed("CapCerts repeat an anchor")
+    return verified
+
+
+def _verify_presented_caller_certs(
+    body: dict[str, Any],
+    *,
+    anchor: TrustAnchor | Any,
+    now: datetime,
+    revoked: set[str] | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return the signing CapCert and every CapCert that must grant the call."""
+    tool_name = body["tool_name"]
+    extras = body.get("backing_capcerts") or []
+    policy = coerce_registry(anchor).policy_for(tool_name)
+    if policy.kind == "require-all":
+        verified = [
+            verify_capcert(
+                cert,
+                anchor,
+                now,
+                revoked=revoked,
+                expected_role=ROLE_CALLER,
+                tool_name=tool_name,
+            )
+            for cert in [body["capcert"], *extras]
+        ]
+        require_one_subject(verified)
+        anchor_ids = require_distinct_anchors(verified)
+        if not policy.coverage_ok(anchor_ids):
+            raise AnchorNotAccepted("call is not backed by every required anchor")
+        return verified[0], verified
+    primary = verify_capcert(
+        body["capcert"],
+        anchor,
+        now,
+        revoked=revoked,
+        expected_role=ROLE_CALLER,
+        tool_name=tool_name,
+    )
+    verified_extras = []
+    for cert in extras:
+        extra = verify_capcert(
+            cert,
+            anchor,
+            now,
+            revoked=revoked,
+            expected_role=ROLE_CALLER,
+            tool_name=tool_name,
+        )
+        if extra["subject_public_key"] != primary["subject_public_key"]:
+            raise CapCertKeyMismatch("backing CapCerts must share the caller subject key")
+        verified_extras.append(extra)
+    if verified_extras:
+        require_distinct_anchors([primary, *verified_extras])
+    return primary, [primary]
 
 
 def _check_caller_grant(

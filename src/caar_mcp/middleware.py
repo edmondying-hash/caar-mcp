@@ -24,7 +24,14 @@ from mcp.types import INVALID_PARAMS
 
 from caar_mcp.binding import tool_binding_digest
 from caar_mcp.canonical import json_digest
-from caar_mcp.capcert import ROLE_CALLER, ROLE_SERVER, TrustAnchor, verify_capcert
+from caar_mcp.capcert import (
+    ROLE_CALLER,
+    ROLE_SERVER,
+    TrustAnchor,
+    load_capcert_set,
+    server_capcerts_for_call,
+    verify_capcert,
+)
 from caar_mcp.errors import CaarError, Malformed, ReceiptInvalid, ScopeViolation, ToolPoisoned
 from caar_mcp.hop import DEFAULT_FUTURE_SKEW, VerifiedHop, sign_hop, verify_hop
 from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
@@ -78,7 +85,7 @@ class AttestedTools:
 
 def caar_server_middleware(
     *,
-    anchor: TrustAnchor,
+    anchor: TrustAnchor | Any,
     attested: AttestedTools,
     server_private_key: Ed25519PrivateKey,
     server_capcert: dict[str, Any],
@@ -87,6 +94,7 @@ def caar_server_middleware(
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
     revoked: set[str] | None = None,
+    server_backing_capcerts: list[dict[str, Any]] | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Return middleware that refuses ``tools/call`` unless the hop verifies.
 
@@ -95,13 +103,16 @@ def caar_server_middleware(
     """
     clock = now or utc_now
     cache = nonce_cache or NonceCache()
-    server_body = verify_capcert(
+    backing = list(server_backing_capcerts or [])
+    server_body = load_capcert_set(
         server_capcert,
+        backing,
         anchor,
         clock(),
         revoked=revoked,
         expected_role=ROLE_SERVER,
-    )
+        apply_server_policy_to_primary=True,
+    )[0]
     if not same_public_key(server_body["subject_public_key"], public_key_b64u(server_private_key)):
         raise ReceiptInvalid("server signing key is not the CapCert subject")
     server_subject_id = server_body["subject_id"]
@@ -128,14 +139,17 @@ def caar_server_middleware(
                 freshness_window=freshness_window,
                 revoked=revoked,
             )
-            server_now = verify_capcert(
+            server_certs = server_capcerts_for_call(
                 server_capcert,
+                backing,
                 anchor,
                 clock(),
                 revoked=revoked,
-                expected_role=ROLE_SERVER,
+                tool_name=verified.tool_name,
             )
-            _enforce_server_policy(attested, server_now, verified)
+            for server_now in server_certs:
+                _enforce_server_policy(attested, server_now, verified)
+            server_now = server_certs[0]
             result = await call_next(ctx)
             if not isinstance(result, dict):
                 raise Malformed("tools/call result was not a wire object")
@@ -148,11 +162,14 @@ def caar_server_middleware(
                 now=clock(),
             )
             meta = dict(result.get("_meta") or {})
-            meta["caar"] = {
+            caar_meta: dict[str, Any] = {
                 "v": META_VERSION,
                 "receipt": receipt,
                 "server_capcert": server_capcert,
             }
+            if backing:
+                caar_meta["server_backing_capcerts"] = backing
+            meta["caar"] = caar_meta
             result["_meta"] = meta
             return result
         except CaarError as exc:
@@ -173,36 +190,44 @@ class CaarClientMiddleware:
         *,
         private_key: Ed25519PrivateKey,
         capcert: dict[str, Any],
-        anchor: TrustAnchor,
+        anchor: TrustAnchor | Any,
         server_capcert: dict[str, Any],
         now: NowFn | None = None,
         hop_ttl: timedelta = timedelta(seconds=60),
         max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
         revoked: set[str] | None = None,
+        backing_capcerts: list[dict[str, Any]] | None = None,
+        server_backing_capcerts: list[dict[str, Any]] | None = None,
     ) -> None:
         self._private_key = private_key
         self._capcert = capcert
         self._anchor = anchor
         self._server_capcert = server_capcert
+        self._backing = list(backing_capcerts or [])
+        self._server_backing = list(server_backing_capcerts or [])
         self._now = now or utc_now
         self._hop_ttl = hop_ttl
         self._max_future_skew = max_future_skew
         self._revoked = revoked
-        caller = verify_capcert(
+        caller = load_capcert_set(
             capcert,
+            self._backing,
             anchor,
             self._now(),
             revoked=revoked,
             expected_role=ROLE_CALLER,
-        )
+            apply_server_policy_to_primary=False,
+        )[0]
         if not same_public_key(caller["subject_public_key"], public_key_b64u(private_key)):
             raise ReceiptInvalid("client signing key is not the CapCert subject")
-        verify_capcert(
+        load_capcert_set(
             server_capcert,
+            self._server_backing,
             anchor,
             self._now(),
             revoked=revoked,
             expected_role=ROLE_SERVER,
+            apply_server_policy_to_primary=True,
         )
 
     def build_meta(
@@ -238,6 +263,7 @@ class CaarClientMiddleware:
             parent_hop=parent_hop,
             audience=server["subject_id"],
             max_future_skew=self._max_future_skew,
+            backing_capcerts=self._backing or None,
         )
         return {"caar": {"v": META_VERSION, "hop": hop}}
 
@@ -280,6 +306,13 @@ class CaarClientMiddleware:
             raise ReceiptInvalid("tool result is missing the server CapCert")
         if not same_digest(json_digest(presented), json_digest(self._server_capcert)):
             raise ReceiptInvalid("server CapCert does not match the pinned cert")
+        if self._server_backing:
+            presented_backing = caar.get("server_backing_capcerts")
+            if not isinstance(presented_backing, list) or len(presented_backing) != len(self._server_backing):
+                raise ReceiptInvalid("server backing CapCerts do not match the pinned certs")
+            for got, expected in zip(presented_backing, self._server_backing, strict=True):
+                if not isinstance(got, dict) or not same_digest(json_digest(got), json_digest(expected)):
+                    raise ReceiptInvalid("server backing CapCerts do not match the pinned certs")
         server = verify_capcert(
             self._server_capcert,
             self._anchor,

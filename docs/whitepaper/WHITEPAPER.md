@@ -6,10 +6,10 @@
 |---|---|
 | **Author** | Edmond Ying |
 | **Date** | November 2026 |
-| **Document version** | 1.1 |
-| **Describes** | CAAR-MCP prototype v0.4.0 (`caar-mcp` 0.4.0, Python, Apache-2.0 license) |
+| **Document version** | 1.2 |
+| **Describes** | CAAR-MCP prototype v0.5.0 (`caar-mcp` 0.5.0, Python and TypeScript, Apache-2.0 license) |
 | **Repository** | <https://github.com/edmondying-hash/caar-mcp> |
-| **Security policy** | `SECURITY.md` (private vulnerability reporting; `0.4.x` supported line) |
+| **Security policy** | `SECURITY.md` (private vulnerability reporting; `0.5.x` supported line) |
 | **Status** | Prototype. Not independently audited. Not production-ready as shipped. |
 
 ---
@@ -171,6 +171,24 @@ The `TrustAnchor` is the verifier's configuration: an issuer identifier, the iss
 
 The issuer private key is stored as an encrypted PKCS#8 PEM, created atomically with `0o600` permissions via `os.open(..., 0o600)`. The passphrase is read from the `CAAR_ISSUER_PASSPHRASE` environment variable rather than a command-line argument. A wrong passphrase is refused. Servers and clients load only the public PEM.
 
+### 4.2.1 Trust-anchor backends
+
+v0.5.0 keeps that TEN anchor and puts it behind a backend interface. Given a CapCert — issuer key, subject, role, scopes, and the time of the check — a backend decides whether that issuer is trusted for it right now. It returns the issuer public key that must verify the signature, or raises one of the existing typed errors (`capcert_key_mismatch`, `capcert_epoch_mismatch`, `scope_violation`, `role_violation`, `revoked`). A key written inside the certificate is still not the verification key by itself.
+
+`TenTrustBackend` wraps today's `TrustAnchor`. It checks the same issuer key, `issuer_id`, and epoch. The signed CapCert is still the grant. A verifier configured with a bare `TrustAnchor` is an accept-ten-only registry, so existing deployments do not change behavior.
+
+A CapCert may name its backend in an optional `anchor` field: `ten`, or `chain:<registry-id>`. A certificate that omits the field is `ten`. Issuance leaves the field off unless the caller sets it, so certificates signed the v0.4 way still verify. Unknown anchor kinds, and anchors the verifier's policy does not accept, fail with `anchor_not_accepted`.
+
+The verifier holds a registry of backends and an acceptance policy, set for the server and optionally overridden per tool:
+
+- **accept-ten-only** (the default). Only `ten`.
+- **accept-any-of** a set. One CapCert from any named anchor is enough.
+- **require-all**. A call must be backed by every anchor in the set: the hop carries the signing CapCert plus optional `backing_capcerts`, and the server presents its primary CapCert plus any `server_backing_capcerts`. One certificate alone is only a member of that set. The call is what has to cover it.
+
+The same issuer public key must not be trusted by two backends. The registry rejects that at registration and again on every verification (`anchor_key_conflict`).
+
+`CachedRegistryBackend` is an in-memory test double of a registry cache, addressed as `chain:<registry-id>`. It stores issuer keys, receiver-owned grants, and revocations. If the cache is older than a configured max age, or its timestamp is in the future, verification fails closed with `anchor_cache_stale`. The call path does not contact a chain. Section 7's measurements are from the v0.4.0 suite; v0.5.0 adds this interface and does not change the default TEN path.
+
 ### 4.3 Capability certificate (CapCert)
 
 A CapCert (`caar.capcert/v0`) is a JSON document signed by the issuer. It states that a *subject* holding a particular Ed25519 key may act in a specific role and use a specific set of tools and scopes during a time window. The subject's public key is inside the signed body, and it is the only key used to verify that subject's signatures.
@@ -178,7 +196,8 @@ A CapCert (`caar.capcert/v0`) is a JSON document signed by the issuer. It states
 Key properties:
 
 - **Role separation.** A required signed `role` field takes `"caller"` or `"server"` (`ROLE_CALLER`, `ROLE_SERVER`); certificates omitting `role` or carrying any other value are rejected as `malformed`. Verifiers unconditionally check `expected_role="caller"` on hop certificates and `expected_role="server"` on server certificates and `caar.tool-manifest/v0`, rejecting mismatches with `role_violation` so neither a server certificate can sign caller hops nor a caller certificate can sign server receipts or tool manifests.
-- **Strict top-level schema.** Unknown top-level fields on a CapCert are rejected with `malformed` (while preserving the explicit `issuer_public_key` mismatch check that yields `capcert_key_mismatch`).
+- **Strict top-level schema.** Unknown top-level fields on a CapCert are rejected with `malformed` (while preserving the explicit `issuer_public_key` mismatch check that yields `capcert_key_mismatch`). The optional `anchor` field is on the allowlist.
+- **Anchor.** `anchor` names the trust-anchor backend (Section 4.2.1). Missing means `ten`.
 - **Time bounds.** `not_before` and `not_after` are signed. The default lifetime is 24 hours. The same instant is also written as `expires_at` for backward compatibility; if both are present they must match.
 - **Epoch.** The certificate's `epoch` must equal the verifier's anchor epoch exactly. Raising the epoch invalidates every older certificate, and all verifiers must move together.
 - **Revocation.** `cert_id` identifies the certificate. A verifier can be given a set of revoked ids, loaded from a JSON file. A listed id is rejected with code `revoked` after the signature has been checked.
@@ -350,6 +369,7 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `allowed_tools`, `allowed_scopes` | Sorted, unique, exact strings |
 | `tool_digests` | Tool name to binding digest; required for every tool on a server certificate |
 | `signature` | Issuer's Ed25519 signature |
+| `anchor` | Optional. `ten` or `chain:<registry-id>`. Omitted means `ten` |
 
 ### 5.3 Hop (`caar.hop/v0`)
 
@@ -366,6 +386,7 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `downstream` | `{allowed_tools, allowed_scopes}` for child calls, or `null` |
 | `parent_hop` | Embedded earlier hop for delegation, or `null` |
 | `hop_signature` | Signature by the CapCert subject key |
+| `backing_capcerts` | Optional. Further caller CapCerts. Present when a `require-all` policy needs more than one anchor. Omitted when empty |
 
 ### 5.4 Receipt (`caar.receipt/v0`)
 
@@ -455,6 +476,9 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 | `manifest_not_yet_valid` | Manifest `issued_at` is more than 30 s ahead |
 | `unknown_tool` | Model-facing tool name is absent from all verified manifests |
 | `issuer_key` | The issuer key could not be loaded (for example, wrong passphrase) |
+| `anchor_not_accepted` | CapCert `anchor` is an unknown kind, or this verifier's policy does not accept it |
+| `anchor_key_conflict` | The same issuer public key is trusted by two backends |
+| `anchor_cache_stale` | A cached trust registry is older than its max age (fail closed) |
 
 `hop_not_yet_valid` exists in the code but is unused; the future-skew check uses `future`.
 
@@ -683,7 +707,15 @@ CAAR-MCP is intentionally narrow and complements rather than replaces existing i
 
 ## 11. Future work
 
-In rough priority order:
+### On-chain CapCerts
+
+v0.5.0 does not talk to a chain. The backend interface is the seam for a later on-chain anchor.
+
+Participants will self-issue CapCerts under an on-chain DID whose key can rotate, for example `did:ethr`. Receivers grant relationships on-chain. Those grants are receiver-owned, in the same role TEN's `allowedDocTypes` plays: the receiver decides which issuer may certify which subject, role, and scopes. A registry contract with timelocked governance stores DID keys, grants, and revocations.
+
+Verifiers sync that contract in the background and verify from a local cache. The cache has a max-staleness limit and fails closed past it. A call does not make a chain RPC; `CachedRegistryBackend` is the in-memory stand-in used to test that shape. The contract, the sync job, and DID resolution are future work. One issuer public key still must not be trusted by both the TEN backend and the chain backend.
+
+In rough priority order, the rest of the list is:
 
 1. **Signed MCP `tools/list` via `caar.tool-manifest/v0`,** carrying the same signed manifest format already implemented for plain function calling inside MCP `tools/list` `result._meta.caar`, so MCP hosts can drop poisoned descriptions or schemas *before the model sees them*. This closes the remaining MCP listing gap in Section 9.2.
 2. **Shared replay store** (for example Redis) behind the existing `NonceStore` interface, for multi-server deployments.
@@ -728,8 +760,8 @@ Only sources the author opened and checked are listed.
 
 ## Availability and security policy
 
-The `caar-mcp` source, tests, benchmarks, and examples are licensed under the **Apache-2.0** license. The current v0.4.0 prototype and earlier releases (historical v0.2.0 at commit `fce11fd9bb94367b2b690d5fca3dd76d3946022d`) are published at <https://github.com/edmondying-hash/caar-mcp>.
+The `caar-mcp` source, tests, benchmarks, and examples are licensed under the **Apache-2.0** license. The current v0.5.0 prototype and earlier releases (historical v0.2.0 at commit `fce11fd9bb94367b2b690d5fca3dd76d3946022d`) are published at <https://github.com/edmondying-hash/caar-mcp>.
 
-Security policy, supported versions (`0.4.x`), and private vulnerability reporting instructions are in `SECURITY.md` (<https://github.com/edmondying-hash/caar-mcp/security/advisories/new>).
+Security policy, supported versions (`0.5.x`), and private vulnerability reporting instructions are in `SECURITY.md` (<https://github.com/edmondying-hash/caar-mcp/security/advisories/new>).
 
 *© 2026 Edmond Ying.*

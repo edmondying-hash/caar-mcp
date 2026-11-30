@@ -3,7 +3,7 @@
  * manifests for MCP tool calls and plain LLM function calls.
  */
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 
 export {
   BINDING_VERSION,
@@ -36,7 +36,26 @@ export type {
 } from "./capcert.js";
 
 export {
+  ANCHOR_TEN,
+  AcceptAnyOf,
+  AcceptTenOnly,
+  CachedGrant,
+  CachedIssuer,
+  CachedRegistryBackend,
+  RequireAll,
+  TenTrustBackend,
+  TrustAnchorRegistry,
+  capcertAnchorId,
+  coerceRegistry,
+  parseAnchorId,
+} from "./anchor.js";
+export type { AnchorConfig, AnchorPolicy, TrustAnchorBackend, TrustQuery } from "./anchor.js";
+
+export {
   ArgsDigestMismatch,
+  AnchorCacheStale,
+  AnchorKeyConflict,
+  AnchorNotAccepted,
   AudienceMismatch,
   CaarError,
   CanonicalizationError,

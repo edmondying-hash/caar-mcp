@@ -8,9 +8,19 @@
 
 import { KeyObject, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import {
+  TenTrustBackend,
+  TrustAnchor,
+  capcertAnchorId,
+  coerceRegistry,
+  parseAnchorId,
+  requireDistinctAnchors,
+  requireOneSubject,
+} from "./anchor.js";
 import { digestHexOk } from "./binding.js";
 import { canonicalize } from "./canonical.js";
 import {
+  AnchorNotAccepted,
   CapCertEpochMismatch,
   CapCertExpired,
   CapCertKeyMismatch,
@@ -21,7 +31,6 @@ import {
 } from "./errors.js";
 import {
   isEd25519PrivateKey,
-  isEd25519PublicKey,
   loadPublicKey,
   publicKeyB64u,
   samePublicKey,
@@ -51,7 +60,7 @@ const CAPCERT_REQUIRED = new Set([
   "allowed_scopes",
   "tool_digests",
 ]);
-const CAPCERT_OPTIONAL = new Set(["not_after", "expires_at", "issuer_public_key"]);
+const CAPCERT_OPTIONAL = new Set(["not_after", "expires_at", "issuer_public_key", "anchor"]);
 const CAPCERT_ALLOWED = new Set([...CAPCERT_REQUIRED, ...CAPCERT_OPTIONAL]);
 
 export interface CapCert {
@@ -69,31 +78,12 @@ export interface CapCert {
   allowed_scopes: string[];
   tool_digests: Record<string, string>;
   issuer_public_key?: string;
+  /** Omitted on the wire means `ten`. */
+  anchor?: string;
   signature: string;
 }
 
-/** Out-of-band issuer identity. Not read from the certificate. */
-export class TrustAnchor {
-  readonly issuerId: string;
-  readonly publicKey: KeyObject;
-  readonly epoch: number;
-
-  constructor(issuerId: string, publicKey: KeyObject, epoch: number) {
-    if (typeof issuerId !== "string" || !issuerId) {
-      throw new Malformed("issuer_id must be a non-empty string");
-    }
-    if (!Number.isInteger(epoch) || epoch < 0) {
-      throw new Malformed("epoch must be a non-negative integer");
-    }
-    if (!isEd25519PublicKey(publicKey)) {
-      throw new Malformed("trust anchor public_key must be an Ed25519 public key");
-    }
-    this.issuerId = issuerId;
-    this.publicKey = publicKey;
-    this.epoch = epoch;
-    Object.freeze(this);
-  }
-}
+export { TrustAnchor };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -151,6 +141,7 @@ export interface IssueCapCertOptions {
   role: CapCertRole;
   toolDigests?: Record<string, string> | null;
   certId?: string | null;
+  anchor?: string | null;
 }
 
 /** Sign a CapCert with the issuer key. The subject key is inside the signed body. */
@@ -170,6 +161,7 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
     role,
     toolDigests = null,
     certId = null,
+    anchor = null,
   } = options;
 
   if (!isEd25519PrivateKey(issuerPrivateKey)) {
@@ -216,8 +208,11 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
     allowed_scopes: scopes,
     tool_digests: digests,
   };
-  const signature = signBytes(issuerPrivateKey, canonicalize(body));
-  return { ...body, signature };
+  // Omitted anchor is `ten` on verify. Issuance leaves it off unless the
+  // caller names one, so v0.4 certificates stay byte-identical.
+  const signedBody = anchor === null ? body : { ...body, anchor: parseAnchorId(anchor) };
+  const signature = signBytes(issuerPrivateKey, canonicalize(signedBody));
+  return { ...signedBody, signature };
 }
 
 /** Load revoked CapCert ids from a JSON list or `{"revoked": [...]}`. */
@@ -266,27 +261,35 @@ export interface VerifyCapCertOptions {
   now?: Date | null;
   revoked?: ReadonlySet<string> | null;
   expectedRole?: CapCertRole | null;
+  toolName?: string | null;
+  enforcePolicy?: boolean;
 }
 
 /**
  * Verify `cert` under `anchor`. Returns a deep copy of the document.
  *
- * The anchor public key is the only key that can make the signature succeed.
+ * `anchor` is a `TrustAnchor` or a `TrustAnchorRegistry`. A bare `TrustAnchor`
+ * is accept-ten-only. The verification key comes from that backend.
+ *
+ * `require-all` coverage is a property of a call, not of this single
+ * certificate. Hop and server call paths check that every required anchor
+ * was presented.
  */
 export function verifyCapcert(
   cert: unknown,
-  anchor: TrustAnchor,
+  anchor: unknown,
   options: VerifyCapCertOptions = {},
 ): CapCert {
   if (!isPlainObject(cert)) {
     throw new Malformed("CapCert must be an object");
   }
-  if (!(anchor instanceof TrustAnchor)) {
-    throw new Malformed("anchor must be a TrustAnchor");
-  }
-  const { now = null, revoked = null, expectedRole = null } = options;
+  const registry = coerceRegistry(anchor);
+  const { now = null, revoked = null, expectedRole = null, toolName = null, enforcePolicy = true } = options;
   if (expectedRole !== null && (typeof expectedRole !== "string" || !VALID_ROLES.has(expectedRole))) {
     throw new Malformed("expected_role must be 'caller' or 'server'");
+  }
+  if (toolName !== null && (typeof toolName !== "string" || !toolName)) {
+    throw new Malformed("tool_name must be a non-empty string");
   }
   const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
   const signature = cert.signature;
@@ -300,19 +303,39 @@ export function verifyCapcert(
     }
   }
   checkShape(body);
-  if (body.issuer_public_key !== undefined) {
-    if (!samePublicKey(String(body.issuer_public_key), publicKeyB64u(anchor.publicKey))) {
+  const anchorId = capcertAnchorId(body);
+  registry.assertExclusiveKeys();
+  if (enforcePolicy) {
+    registry.enforceMember(anchorId, toolName);
+  }
+  const backend = registry.require(anchorId);
+  if (backend instanceof TenTrustBackend) {
+    const echoed = body.issuer_public_key;
+    const anchorKey = publicKeyB64u(backend.anchor.publicKey);
+    if (echoed !== undefined && !samePublicKey(String(echoed), anchorKey)) {
       throw new CapCertKeyMismatch("issuer_public_key does not match the trust anchor");
     }
-  }
-  verifyBytes(anchor.publicKey, signature, canonicalize(body), "capcert");
-  if (body.issuer_id !== anchor.issuerId) {
-    throw new CapCertKeyMismatch("issuer_id does not match the trust anchor");
-  }
-  if (body.epoch !== anchor.epoch) {
-    throw new CapCertEpochMismatch(
-      `CapCert epoch ${String(body.epoch)} does not match anchor epoch ${anchor.epoch}`,
-    );
+    verifyBytes(backend.anchor.publicKey, signature, canonicalize(body), "capcert");
+    if (body.issuer_id !== backend.anchor.issuerId) {
+      throw new CapCertKeyMismatch("issuer_id does not match the trust anchor");
+    }
+    if (body.epoch !== backend.anchor.epoch) {
+      throw new CapCertEpochMismatch(
+        `CapCert epoch ${String(body.epoch)} does not match anchor epoch ${backend.anchor.epoch}`,
+      );
+    }
+  } else {
+    const echoed = body.issuer_public_key;
+    const verificationKey = backend.trust({
+      issuerPublicKey: typeof echoed === "string" ? echoed : null,
+      subjectId: String(body.subject_id),
+      subjectPublicKey: String(body.subject_public_key),
+      role: String(body.role),
+      scopes: body.allowed_scopes as string[],
+      now: nowDate,
+      cert: body,
+    });
+    verifyBytes(loadPublicKey(verificationKey), signature, canonicalize(body), "capcert");
   }
   if (revoked !== null && revoked.has(body.cert_id as string)) {
     throw new CapCertRevoked("CapCert is revoked");
@@ -365,6 +388,12 @@ function checkShape(body: Record<string, unknown>): void {
   if (typeof role !== "string" || !VALID_ROLES.has(role)) {
     throw new Malformed("CapCert role must be 'caller' or 'server'");
   }
+  if (Object.prototype.hasOwnProperty.call(body, "anchor")) {
+    if (typeof body.anchor !== "string" || !body.anchor) {
+      throw new Malformed("CapCert anchor must be a non-empty string");
+    }
+    parseAnchorId(body.anchor);
+  }
   const tools = body.allowed_tools;
   const scopes = body.allowed_scopes;
   const sortedTools = stringSet(tools, "allowed_tools");
@@ -402,6 +431,70 @@ function resolveNotAfter(
     return ensureUtc(expiresAt, "expires_at");
   }
   return new Date(notBefore.getTime() + lifetimeMs);
+}
+
+export function loadCapcertSet(
+  primary: CapCert,
+  backing: readonly CapCert[] | null,
+  anchor: unknown,
+  options: {
+    now?: Date | null;
+    revoked?: ReadonlySet<string> | null;
+    expectedRole: CapCertRole;
+    applyServerPolicyToPrimary: boolean;
+  },
+): CapCert[] {
+  const registry = coerceRegistry(anchor);
+  const { now = null, revoked = null, expectedRole, applyServerPolicyToPrimary } = options;
+  let verifiedPrimary: CapCert;
+  if (applyServerPolicyToPrimary) {
+    verifiedPrimary = verifyCapcert(primary, anchor, { now, revoked, expectedRole });
+  } else {
+    verifiedPrimary = verifyCapcert(primary, anchor, { now, revoked, expectedRole, enforcePolicy: false });
+    const anchorId = capcertAnchorId(verifiedPrimary as unknown as Record<string, unknown>);
+    if (!registry.acceptsAnywhere(anchorId)) {
+      throw new AnchorNotAccepted(`anchor '${anchorId}' is not accepted`);
+    }
+  }
+  const verified = [verifiedPrimary];
+  for (const cert of backing ?? []) {
+    verified.push(
+      verifyCapcert(cert, anchor, { now, revoked, expectedRole, enforcePolicy: false }),
+    );
+  }
+  requireOneSubject(verified as unknown as Record<string, unknown>[]);
+  const anchorIds = requireDistinctAnchors(verified as unknown as Record<string, unknown>[]);
+  if (registry.policy.kind === "require-all" && !registry.policy.coverageOk(anchorIds)) {
+    throw new AnchorNotAccepted("call is not backed by every required anchor");
+  }
+  return verified;
+}
+
+export function serverCapcertsForCall(
+  primary: CapCert,
+  backing: readonly CapCert[] | null,
+  anchor: unknown,
+  options: {
+    now?: Date | null;
+    revoked?: ReadonlySet<string> | null;
+    toolName: string;
+  },
+): CapCert[] {
+  const registry = coerceRegistry(anchor);
+  const policy = registry.policyFor(options.toolName);
+  const { now = null, revoked = null, toolName } = options;
+  if (policy.kind === "require-all") {
+    const verified = [primary, ...(backing ?? [])].map((cert) =>
+      verifyCapcert(cert, anchor, { now, revoked, expectedRole: ROLE_SERVER, toolName }),
+    );
+    requireOneSubject(verified as unknown as Record<string, unknown>[]);
+    const anchorIds = requireDistinctAnchors(verified as unknown as Record<string, unknown>[]);
+    if (!policy.coverageOk(anchorIds)) {
+      throw new AnchorNotAccepted("call is not backed by every required anchor");
+    }
+    return verified;
+  }
+  return [verifyCapcert(primary, anchor, { now, revoked, expectedRole: ROLE_SERVER, toolName })];
 }
 
 export function defaultWindow(now: Date, ttlMs: number = 60 * 60 * 1000): [Date, Date] {

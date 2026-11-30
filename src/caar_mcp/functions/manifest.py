@@ -99,7 +99,7 @@ def sign_tool_manifest(
     *,
     private_key: Ed25519PrivateKey,
     capcert: dict[str, Any],
-    anchor: TrustAnchor,
+    anchor: TrustAnchor | Any,
     registry: FunctionRegistry,
     service_id: str,
     now: datetime | None = None,
@@ -156,7 +156,7 @@ def sign_tool_manifest(
 def verify_tool_manifest(
     manifest: dict[str, Any],
     *,
-    anchor: TrustAnchor,
+    anchor: TrustAnchor | Any,
     now: datetime | None = None,
     revoked: set[str] | None = None,
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
@@ -170,8 +170,6 @@ def verify_tool_manifest(
     """
     if not isinstance(manifest, dict):
         raise Malformed("tool manifest must be an object")
-    if not isinstance(anchor, TrustAnchor):
-        raise Malformed("anchor must be a TrustAnchor")
     now = utc_now() if now is None else ensure_utc(now, what="now")
     signature = manifest.get("signature")
     if not isinstance(signature, str):
@@ -226,7 +224,7 @@ def verify_published_tool_list(
     defs: list[dict[str, Any]],
     manifests: list[dict[str, Any]],
     *,
-    anchor: TrustAnchor,
+    anchor: TrustAnchor | Any,
     format: str | None = None,
     now: datetime | None = None,
     revoked: set[str] | None = None,
