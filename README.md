@@ -200,14 +200,14 @@ A wire-compatible TypeScript implementation for Node.js 22+ (with `@modelcontext
 
 ## Hosted CapCert issuer
 
-The production issuer is [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app).
+The production issuer is [https://issuer.caar-mcp.dev](https://issuer.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app).
 
 Public reads, no credentials:
 
-* [https://caar-issuer-production.up.railway.app/health](https://caar-issuer-production.up.railway.app/health)
-* [https://caar-issuer-production.up.railway.app/version](https://caar-issuer-production.up.railway.app/version)
-* [https://caar-issuer-production.up.railway.app/v1/trust](https://caar-issuer-production.up.railway.app/v1/trust)
-* [https://caar-issuer-production.up.railway.app/v1/revocations](https://caar-issuer-production.up.railway.app/v1/revocations)
+* [https://issuer.caar-mcp.dev/health](https://issuer.caar-mcp.dev/health)
+* [https://issuer.caar-mcp.dev/version](https://issuer.caar-mcp.dev/version)
+* [https://issuer.caar-mcp.dev/v1/trust](https://issuer.caar-mcp.dev/v1/trust)
+* [https://issuer.caar-mcp.dev/v1/revocations](https://issuer.caar-mcp.dev/v1/revocations)
 
 `GET /v1/trust` is the trust anchor. The document published at the time of this note names:
 
@@ -221,13 +221,11 @@ Public reads, no credentials:
 
 `public_key` is the unpadded base64url Ed25519 key `PartyIssuerKey` accepts. Pin that key from the live `GET /v1/trust` response and check the document signature. This table is a snapshot, not the pin. Issuance is not one of these public routes.
 
-This hostname, and the demo hostname below, may move to a custom domain later.
-
 ## Try it: public demo issuer
 
-A separate demo issuer is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production issuer above. It only serves the toy tools.
+A separate demo issuer is at [https://demo.caar-mcp.dev](https://demo.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production issuer above. It only serves the toy tools.
 
-Fetch [https://caar-issuer-demo-production.up.railway.app/v1/trust](https://caar-issuer-demo-production.up.railway.app/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
+Fetch [https://demo.caar-mcp.dev/v1/trust](https://demo.caar-mcp.dev/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
 
 Certificates from this demo use:
 
@@ -253,7 +251,7 @@ Node.js 22.13 or newer:
 curl -L https://codeload.github.com/edmondying-hash/caar-mcp/tar.gz/main | tar xz
 cd caar-mcp-main/typescript && npm ci && npm run build
 cd ../issuer && npm ci
-export ISSUER_URL=https://caar-issuer-demo-production.up.railway.app
+export ISSUER_URL=https://demo.caar-mcp.dev
 export API_KEY=demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
 npx tsx examples/demo-call.ts
 ```

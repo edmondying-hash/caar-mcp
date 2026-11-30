@@ -8,24 +8,22 @@ This is the party's issuer, not a certificate authority for arbitrary names, and
 
 ## Hosted service
 
-The production deployment is [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app).
+The production deployment is [https://issuer.caar-mcp.dev](https://issuer.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app).
 
 Public reads:
 
-* [https://caar-issuer-production.up.railway.app/health](https://caar-issuer-production.up.railway.app/health)
-* [https://caar-issuer-production.up.railway.app/version](https://caar-issuer-production.up.railway.app/version)
-* [https://caar-issuer-production.up.railway.app/v1/trust](https://caar-issuer-production.up.railway.app/v1/trust)
-* [https://caar-issuer-production.up.railway.app/v1/revocations](https://caar-issuer-production.up.railway.app/v1/revocations)
+* [https://issuer.caar-mcp.dev/health](https://issuer.caar-mcp.dev/health)
+* [https://issuer.caar-mcp.dev/version](https://issuer.caar-mcp.dev/version)
+* [https://issuer.caar-mcp.dev/v1/trust](https://issuer.caar-mcp.dev/v1/trust)
+* [https://issuer.caar-mcp.dev/v1/revocations](https://issuer.caar-mcp.dev/v1/revocations)
 
 The trust document published there at the time of this note is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, algorithm `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk` (unpadded base64url). Verifiers pin from `GET /v1/trust` and check that document's signature. Do not treat this paragraph as the trust anchor. Rotation and revocation change the live document without a README edit.
 
-This hostname, and the demo hostname below, may move to a custom domain later.
-
 ## Try it: public demo issuer
 
-A separate demo issuer is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production deployment above. It only serves the toy tools.
+A separate demo issuer is at [https://demo.caar-mcp.dev](https://demo.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production deployment above. It only serves the toy tools.
 
-Fetch [https://caar-issuer-demo-production.up.railway.app/v1/trust](https://caar-issuer-demo-production.up.railway.app/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
+Fetch [https://demo.caar-mcp.dev/v1/trust](https://demo.caar-mcp.dev/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
 
 Certificates from this demo use party `caar-demo`, epoch `1`, subject `demo-caller`, tools `echo`, `time`, and `add`, scope `demo.echo`, a TTL of at most 600 seconds, and audience `caar-demo-server`.
 
@@ -41,7 +39,7 @@ Node.js 22.13 or newer:
 curl -L https://codeload.github.com/edmondying-hash/caar-mcp/tar.gz/main | tar xz
 cd caar-mcp-main/typescript && npm ci && npm run build
 cd ../issuer && npm ci
-export ISSUER_URL=https://caar-issuer-demo-production.up.railway.app
+export ISSUER_URL=https://demo.caar-mcp.dev
 export API_KEY=demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
 npx tsx examples/demo-call.ts
 ```
@@ -207,7 +205,7 @@ If the revocation list would exceed `CAAR_ISSUER_REVOCATION_CAP` (default 10_000
 
 ## What TEN configures
 
-TEN does not trust this process's URL by itself. Pin the party out of band, then verify each fetch. The hosted party is [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app). Fetch `/v1/trust` from that origin. The key printed under [Hosted service](#hosted-service) is a snapshot.
+TEN does not trust this process's URL by itself. Pin the party out of band, then verify each fetch. The hosted party is [https://issuer.caar-mcp.dev](https://issuer.caar-mcp.dev). Fetch `/v1/trust` from that origin. The key printed under [Hosted service](#hosted-service) is a snapshot.
 
 1. Deploy this service for the party, or use the hosted origin above. Note `CAAR_ISSUER_PARTY_ID` and `CAAR_ISSUER_EPOCH` from `/version` or `/v1/trust`, not from memory.
 2. `GET /v1/trust`. Confirm `party_id`, `epoch`, and `active_key_id` with the operator. Verify `signatures[]` under a key you already pin: the signature is over the RFC 8785 bytes of the document **without** the `signatures` field (`canonicalize` in this package). A signature check detects a changed revocation flag or a swapped key. It is not permission to install a new key automatically.

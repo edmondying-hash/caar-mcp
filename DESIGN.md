@@ -184,4 +184,4 @@ Issuance authentication is not a CapCert. The client sends `Authorization: Beare
 
 Relationships stay on TEN's `TenTrustBackend`. This service does not publish them. See `issuer/README.md` for the operator steps and the threat-model notes in `SECURITY.md`.
 
-The hosted issuer is `https://caar-issuer-production.up.railway.app`. Its public reads are `/health`, `/version`, `/v1/trust`, and `/v1/revocations`. A snapshot of the published anchor is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk`. Verifiers pin from the live `/v1/trust` document and check its signature. The snapshot in this file is not the pin.
+The hosted issuer is `https://issuer.caar-mcp.dev`. Its public reads are `/health`, `/version`, `/v1/trust`, and `/v1/revocations`. A snapshot of the published anchor is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk`. Verifiers pin from the live `/v1/trust` document and check its signature. The snapshot in this file is not the pin.
