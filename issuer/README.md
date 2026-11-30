@@ -6,6 +6,60 @@ The service signs with `issueCapcertAsync` (the async `Signer` path). It does no
 
 This is the party's issuer, not a certificate authority for arbitrary names, and not the rest of the CAAR runtime.
 
+## Hosted service
+
+The production deployment is [https://issuer.caar-mcp.dev](https://issuer.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-production.up.railway.app](https://caar-issuer-production.up.railway.app).
+
+Public reads:
+
+* [https://issuer.caar-mcp.dev/health](https://issuer.caar-mcp.dev/health)
+* [https://issuer.caar-mcp.dev/version](https://issuer.caar-mcp.dev/version)
+* [https://issuer.caar-mcp.dev/v1/trust](https://issuer.caar-mcp.dev/v1/trust)
+* [https://issuer.caar-mcp.dev/v1/revocations](https://issuer.caar-mcp.dev/v1/revocations)
+
+The trust document published there at the time of this note is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, algorithm `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk` (unpadded base64url). Verifiers pin from `GET /v1/trust` and check that document's signature. Do not treat this paragraph as the trust anchor. Rotation and revocation change the live document without a README edit.
+
+## Try it: public demo issuer
+
+A separate demo issuer is at [https://demo.caar-mcp.dev](https://demo.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production deployment above. It only serves the toy tools.
+
+Fetch [https://demo.caar-mcp.dev/v1/trust](https://demo.caar-mcp.dev/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
+
+Certificates from this demo use party `caar-demo`, epoch `1`, subject `demo-caller`, tools `echo`, `time`, and `add`, scope `demo.echo`, a TTL of at most 600 seconds, and audience `caar-demo-server`.
+
+The API key below is a **public demo-only key**. It can only issue 10-minute certificates for those toy tools. It never works against the production issuer, and it may be rotated at any time.
+
+```text
+demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
+```
+
+Node.js 22.13 or newer:
+
+```bash
+curl -L https://codeload.github.com/edmondying-hash/caar-mcp/tar.gz/main | tar xz
+cd caar-mcp-main/typescript && npm ci && npm run build
+cd ../issuer && npm ci
+export ISSUER_URL=https://demo.caar-mcp.dev
+export API_KEY=demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
+npx tsx examples/demo-call.ts
+```
+
+`demo-call.ts` should print:
+
+```text
+success 200 {"text":"hello"}
+replay 400 replay
+tamper 400 args_digest_mismatch
+```
+
+Then, in the same `issuer/` directory:
+
+```bash
+SUBJECT_ID=demo-caller SCOPES=demo.echo TOOLS=echo npx tsx examples/issue-capcert.ts
+```
+
+Questions and feedback: [GitHub issues](https://github.com/edmondying-hash/caar-mcp/issues).
+
 ## Run locally (production shape)
 
 Node.js >= 22.13. Postgres must already be running. Build the library first so `file:../typescript` packs `dist/`.
@@ -151,9 +205,9 @@ If the revocation list would exceed `CAAR_ISSUER_REVOCATION_CAP` (default 10_000
 
 ## What TEN configures
 
-TEN does not trust this process's URL by itself. Pin the party out of band, then verify each fetch.
+TEN does not trust this process's URL by itself. Pin the party out of band, then verify each fetch. The hosted party is [https://issuer.caar-mcp.dev](https://issuer.caar-mcp.dev). Fetch `/v1/trust` from that origin. The key printed under [Hosted service](#hosted-service) is a snapshot.
 
-1. Deploy this service for the party. Note `CAAR_ISSUER_PARTY_ID` and `CAAR_ISSUER_EPOCH`.
+1. Deploy this service for the party, or use the hosted origin above. Note `CAAR_ISSUER_PARTY_ID` and `CAAR_ISSUER_EPOCH` from `/version` or `/v1/trust`, not from memory.
 2. `GET /v1/trust`. Confirm `party_id`, `epoch`, and `active_key_id` with the operator. Verify `signatures[]` under a key you already pin: the signature is over the RFC 8785 bytes of the document **without** the `signatures` field (`canonicalize` in this package). A signature check detects a changed revocation flag or a swapped key. It is not permission to install a new key automatically.
 3. Register each pinned key:
 
