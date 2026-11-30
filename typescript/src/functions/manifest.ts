@@ -9,7 +9,7 @@
  * `consts_sha256`).
  */
 
-import { KeyObject } from "node:crypto";
+import { type KeyObject } from "node:crypto";
 import { BINDING_VERSION, digestHexOk, toolBindingMaterial } from "../binding.js";
 import { canonicalize, jsonDigest, sha256Hex } from "../canonical.js";
 import {
@@ -29,14 +29,22 @@ import {
 } from "../errors.js";
 import { DEFAULT_FUTURE_SKEW_MS } from "../hop.js";
 import {
-  isEd25519PrivateKey,
+  bindAlgorithm,
   loadPublicKey,
   publicKeyB64u,
   sameDigest,
   samePublicKey,
-  signBytes,
   verifyBytes,
 } from "../keys.js";
+import {
+  type Signer,
+  type SyncSigner,
+  asSigner,
+  asSyncSigner,
+  signEncodedAsync,
+  signEncodedSync,
+  signatureClaims,
+} from "../signer.js";
 import { ensureUtc, formatTime, parseTime, utcNow } from "../timeutil.js";
 import {
   FunctionRegistry,
@@ -50,7 +58,7 @@ import {
 export const MANIFEST_VERSION = "caar.tool-manifest/v0" as const;
 export const DEFAULT_MANIFEST_TTL_MS = 60 * 60 * 1000;
 
-const MANIFEST_FIELDS = new Set([
+const MANIFEST_REQUIRED = new Set([
   "v",
   "service_id",
   "issued_at",
@@ -58,6 +66,8 @@ const MANIFEST_FIELDS = new Set([
   "capcert",
   "tools",
 ]);
+const MANIFEST_OPTIONAL = new Set(["alg", "signer_key_id"]);
+const MANIFEST_ALLOWED = new Set([...MANIFEST_REQUIRED, ...MANIFEST_OPTIONAL]);
 const TOOL_FIELDS = new Set([
   "name",
   "description",
@@ -85,6 +95,8 @@ export interface ToolManifest {
   not_after: string;
   capcert: CapCert;
   tools: ToolManifestEntry[];
+  alg?: string;
+  signer_key_id?: string;
   signature: string;
 }
 
@@ -98,7 +110,20 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function sameKeySet(obj: Record<string, unknown>, expected: Set<string>): boolean {
   const keys = Object.keys(obj);
-  return keys.length === expected.size && keys.every((k) => expected.has(k));
+  return keys.length === expected.size && keys.every((key) => expected.has(key));
+}
+
+function manifestShapeOk(body: Record<string, unknown>): boolean {
+  const keys = Object.keys(body);
+  if (!keys.every((key) => MANIFEST_ALLOWED.has(key))) {
+    return false;
+  }
+  for (const required of MANIFEST_REQUIRED) {
+    if (!keys.includes(required)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** SHA-256 of the binding document, using published code hashes instead of a callable. */
@@ -142,7 +167,7 @@ export function bindingDigestFromCommitment(options: {
 }
 
 export interface SignToolManifestOptions {
-  privateKey: KeyObject;
+  privateKey: KeyObject | SyncSigner;
   capcert: CapCert;
   anchor: unknown;
   registry: FunctionRegistry;
@@ -151,10 +176,31 @@ export interface SignToolManifestOptions {
   ttlMs?: number;
   names?: string[] | null;
   revoked?: ReadonlySet<string> | null;
+  includeAlg?: boolean | null;
+  signerKeyId?: string | null;
 }
 
 /** Sign a manifest of the live functions with the service subject key. */
 export function signToolManifest(options: SignToolManifestOptions): ToolManifest {
+  const body = manifestBody(options);
+  return {
+    ...body,
+    signature: signEncodedSync(asSyncSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+/** Async `signToolManifest`. The signer may return a Promise from `sign`. */
+export async function signToolManifestAsync(
+  options: SignToolManifestOptions & { privateKey: KeyObject | Signer },
+): Promise<ToolManifest> {
+  const body = manifestBody(options);
+  return {
+    ...body,
+    signature: await signEncodedAsync(asSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+function manifestBody(options: SignToolManifestOptions): Omit<ToolManifest, "signature"> {
   const {
     privateKey,
     capcert,
@@ -165,11 +211,11 @@ export function signToolManifest(options: SignToolManifestOptions): ToolManifest
     ttlMs = DEFAULT_MANIFEST_TTL_MS,
     names = null,
     revoked = null,
+    includeAlg = null,
+    signerKeyId = null,
   } = options;
 
-  if (!isEd25519PrivateKey(privateKey)) {
-    throw new Malformed("manifest signing key must be an Ed25519 private key");
-  }
+  const signer = asSyncSigner(privateKey);
   if (!(registry instanceof FunctionRegistry)) {
     throw new Malformed("registry must be a FunctionRegistry");
   }
@@ -185,7 +231,7 @@ export function signToolManifest(options: SignToolManifestOptions): ToolManifest
     revoked,
     expectedRole: ROLE_SERVER,
   });
-  if (!samePublicKey(verified.subject_public_key, publicKeyB64u(privateKey))) {
+  if (!samePublicKey(verified.subject_public_key, publicKeyB64u(signer))) {
     throw new CapCertKeyMismatch("manifest signing key is not the CapCert subject");
   }
   if (serviceId !== verified.subject_id) {
@@ -207,9 +253,13 @@ export function signToolManifest(options: SignToolManifestOptions): ToolManifest
     not_after: formatTime(notAfter),
     capcert: structuredClone(verified),
     tools,
+    ...signatureClaims(signer, {
+      includeAlg,
+      keyId: signerKeyId,
+      keyIdField: "signer_key_id",
+    }),
   };
-  const signature = signBytes(privateKey, canonicalize(body));
-  return { ...body, signature };
+  return body;
 }
 
 export interface VerifyToolManifestOptions {
@@ -247,11 +297,20 @@ export function verifyToolManifest(
       body[key] = structuredClone(value);
     }
   }
-  if (!sameKeySet(body, MANIFEST_FIELDS)) {
+  if (!manifestShapeOk(body)) {
     throw new Malformed("tool manifest has unknown fields");
   }
   if (body.v !== MANIFEST_VERSION) {
     throw new Malformed("unsupported tool manifest version");
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "alg") && typeof body.alg !== "string") {
+    throw new Malformed("alg must be a string");
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "signer_key_id")) {
+    const keyId = body.signer_key_id;
+    if (typeof keyId !== "string" || !keyId) {
+      throw new Malformed("signer_key_id must be a non-empty string");
+    }
   }
   if (!isPlainObject(body.capcert)) {
     throw new Malformed("tool manifest capcert must be an object");
@@ -268,12 +327,9 @@ export function verifyToolManifest(
   if (serviceId !== verifiedCert.subject_id) {
     throw new CapCertKeyMismatch("manifest service_id does not match the CapCert subject");
   }
-  verifyBytes(
-    loadPublicKey(verifiedCert.subject_public_key),
-    signature,
-    canonicalize(body),
-    "manifest",
-  );
+  const subjectKey = loadPublicKey(verifiedCert.subject_public_key);
+  bindAlgorithm(body, subjectKey);
+  verifyBytes(subjectKey, signature, canonicalize(body), "manifest");
   const issuedAt = parseTime(body.issued_at, "issued_at");
   const notAfter = parseTime(body.not_after, "not_after");
   const certStart = parseTime(verifiedCert.not_before, "not_before");

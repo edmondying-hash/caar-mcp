@@ -1,6 +1,6 @@
 # CAAR-MCP (TypeScript)
 
-Wire-compatible TypeScript implementation of **CAAR-MCP v0.5.0** (CapCert, signed hops, receipts, MCP middleware, plain LLM function calling, `caar.tool-manifest/v0` signed manifests, and pluggable trust-anchor backends).
+Wire-compatible TypeScript implementation of **CAAR-MCP v0.5.0** (CapCert, signed hops, receipts, MCP middleware, plain LLM function calling, `caar.tool-manifest/v0` signed manifests, pluggable trust-anchor backends, Ed25519 and ES256 signers, and async nonce stores).
 
 Requires **Node.js >= 22.13** (uses built-in `node:crypto`, `node:sqlite`, `node:http`, and Fetch API; the only runtime dependency is `@modelcontextprotocol/sdk`).
 
@@ -24,15 +24,22 @@ npx tsx examples/benchmark.ts
 
 ## Generate an Encrypted Issuer Key
 
-Writes an AES-256-CBC encrypted PKCS#8 PEM with mode `0o600` (interoperable with Python's `python -m caar_mcp.keygen`) and its public SPKI PEM:
+Writes an AES-256-CBC encrypted PKCS#8 PEM with mode `0o600` (interoperable with Python's `python -m caar_mcp.keygen`) and its public SPKI PEM. `--alg ES256` writes a P-256 key. The default is EdDSA.
 
 ```bash
 CAAR_ISSUER_PASSPHRASE="your-passphrase" npm run keygen -- --out issuer.pem
+CAAR_ISSUER_PASSPHRASE="your-passphrase" npm run keygen -- --out issuer-p256.pem --alg ES256
 ```
 
 ## Wire Compatibility with Python
 
-Every wire document (`caar.capcert/v0`, `caar.hop/v0`, `caar.receipt/v0`, `caar.result/v0`, `caar.tool-binding/v0`, `caar.tool-manifest/v0`, `caar.functions/v0`, `caar.mcp/v0`), RFC 8785 (JCS) canonicalization, encrypted PKCS#8 PEM issuer keys, and all 31 `caar_code` error codes match the Python implementation byte-for-byte. A CapCert `anchor` field (`ten` or `chain:<registry-id>`; omitted means `ten`) is part of that wire format. The `ten` anchor is a registry of per-party issuer keys (`alg` defaults to `EdDSA`, optional `key_id`), not one global TEN issuer. Optional `issuer_party_id` names that party and must equal `issuer_id` when set. A single `TrustAnchor` is the one-party case. Cross-language interop is verified automatically in `tests/interop.test.ts`.
+Every wire document matches the Python implementation, including `anchor`, `issuer_party_id`, `alg`, `subject_alg`, `issuer_key_id`, and receipt `server_key_id`. Error codes match, including `alg_mismatch`, `unsupported_alg`, and `unknown_key_id`. Cross-language interop is in `tests/interop.test.ts`, `tests/interop_es256.test.ts`, and `tests/transport.test.ts`.
+
+### Algorithms
+
+`Signer` is `{ keyId: string; alg: "EdDSA" | "ES256"; sign(bytes: Uint8Array): Promise<Uint8Array> }`. An empty `keyId` is omitted from the document. Absent `alg` means EdDSA. A P-256 key requires explicit `ES256`. The public key is the 65-byte uncompressed point `0x04 || X || Y`. The signature is 64-byte JOSE `r || s` with low-S. `issuer_key_id` selects one registered key of the issuing party. `subject_alg` names the subject key. Receipts use `server_key_id`. Manifests use `signer_key_id`. Hops carry `alg` only.
+
+`AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` return Promises from `checkAndRecord`. `verifyHopAsync` uses them. The sync stores are unchanged. `X-CAAR-Hop` is the REST header form (`encodeHopHeader` / `verifyRequestHop`).
 
 ### Note on JavaScript Tool Binding
 

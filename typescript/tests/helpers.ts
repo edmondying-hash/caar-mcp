@@ -46,8 +46,8 @@ export function window(now: Date, ttlMs: number = 60 * 60 * 1000): [Date, Date] 
   return [new Date(now.getTime() - 60 * 1000), new Date(now.getTime() + ttlMs)];
 }
 
-export function resign<T extends Record<string, unknown>>(
-  document: T,
+export function resign(
+  document: object,
   privateKey: KeyObject,
   signatureField: string,
   changes: Record<string, unknown> = {},

@@ -18,11 +18,11 @@
 
 AI agents are being connected to real tools through the Model Context Protocol (MCP) and plain LLM function calling. Today, a host or gateway largely takes a tool server's word for three things: what a tool is, who is calling it, and what it returned. A server can change a tool's description or behavior after a user approved it. Nothing in the protocol proves which server answered. Nothing leaves a verifiable record of what was called. These are known problems with public demonstrations, and they get worse as agents gain access to money, data, and infrastructure.
 
-This paper describes **CAAR-MCP**, a small attestation layer that sits in MCP middleware without forking the protocol, and extends the same cryptographic primitives to plain LLM function calling (`caar_mcp.functions`). An issuer signs **capability certificates (CapCerts)** that bind a subject's Ed25519 key, role (`caller` or `server`), and allowed tools and scopes. Every tool call carries a **signed hop envelope** bound to a target server (`audience`) and verified against the key *inside the CapCert*, never against a key the caller supplies. The server runs a tool only if its live **name, description, JSON schema and Python code** (source text, bytecode, recursive code metadata, defaults, and closure bindings) still match a single SHA-256 digest the issuer signed. For plain function calling, `verify_tool_list` and signed **tool manifests** (`caar.tool-manifest/v0`) also close the pre-exposure listing gap before a model ever reads a tool description. The server answers with a signed **receipt** binding the request, the tool version and the result. On MCP, all of it travels in the `_meta.caar` field and is canonicalized with RFC 8785 JSON.
+This paper describes **CAAR-MCP**, a small attestation layer that sits in MCP middleware without forking the protocol, and extends the same cryptographic primitives to plain LLM function calling (`caar_mcp.functions`). An issuer signs **capability certificates (CapCerts)** that bind a subject's Ed25519 or P-256 key, role (`caller` or `server`), and allowed tools and scopes. Every tool call carries a **signed hop envelope** bound to a target server (`audience`) and verified against the key *inside the CapCert*, never against a key the caller supplies. The server runs a tool only if its live **name, description, JSON schema and Python code** (source text, bytecode, recursive code metadata, defaults, and closure bindings) still match a single SHA-256 digest the issuer signed. For plain function calling, `verify_tool_list` and signed **tool manifests** (`caar.tool-manifest/v0`) also close the pre-exposure listing gap before a model ever reads a tool description. The server answers with a signed **receipt** binding the request, the tool version and the result. On MCP, all of it travels in the `_meta.caar` field and is canonicalized with RFC 8785 JSON.
 
-We built a working prototype (v0.4.0) and tested it. The 100-test suite passes (all 45 v0.2.0 test cases retained and updated for required `role` and `audience`, plus 55 new v0.4.0 tests covering plain function calling, signed tool manifests, audience binding, role separation, strengthened Python code binding, manifest expiry/refresh, replica manifests, and operational hardening). A tampered tool description, a hidden extra schema field, or an in-memory swap of bytecode, `co_names`, default arguments, nested code constants, or closure cells are all refused before the tool runs. A replayed request is refused, including across server targets (`audience_mismatch`) and after a process restart. Twenty concurrent OS processes presenting the same nonce against a shared SQLite store produce exactly one accepted call, verified directly inside `pytest`. Expired, not-yet-valid, revoked, wrong-role, and forged-issuer certificates are all rejected. In a reproducible single-machine microbenchmark (Linux 6.12.113+ `x86_64`, 4 vCPU Intel Xeon, Python 3.12.3), a full sign + verify + receipt round trip takes 1.267 ms median (1.433 ms p99) with `MemoryNonceStore` and 1.862 ms median (2.947 ms p99) with `SqliteNonceStore`, while gateway manifest verification takes 0.435 ms median (0.722 ms p99).
+We built a working prototype (v0.5.0) and tested it. The Python suite is 120 tests and the wire-compatible TypeScript suite is 68. That keeps the v0.4.0 Python suite (45 v0.2.0 cases updated for required `role` and `audience`, plus 55 tests for function calling, manifests, audience, role, code binding, and hardening) and adds signer, ES256, algorithm binding, issuer-key rotation, and async nonce tests. A tampered tool description, a hidden extra schema field, or an in-memory swap of bytecode, `co_names`, default arguments, nested code constants, or closure cells are all refused before the tool runs. A replayed request is refused, including across server targets (`audience_mismatch`) and after a process restart. Twenty concurrent OS processes presenting the same nonce against a shared SQLite store produce exactly one accepted call, verified directly inside `pytest`. Expired, not-yet-valid, revoked, wrong-role, and forged-issuer certificates are all rejected. In a reproducible single-machine microbenchmark (Linux 6.12.113+ `x86_64`, 4 vCPU Intel Xeon, Python 3.12.3), a full sign + verify + receipt round trip takes 1.267 ms median (1.433 ms p99) with `MemoryNonceStore` and 1.862 ms median (2.947 ms p99) with `SqliteNonceStore`, while gateway manifest verification takes 0.435 ms median (0.722 ms p99).
 
-The prototype has real limits, and this paper states them: the root key lives in an encrypted file, not in hardware; replay state is local to one server; the tool digest cannot prove what code does at runtime; and MCP `tools/list` itself is still unsigned (though the `caar.tool-manifest/v0` pattern maps directly to `tools/list` `_meta.caar`). Our position is that a layer like this should exist *before* agent tool use is deployed at scale, because identity and integrity are far cheaper to build in early than to retrofit.
+The prototype has real limits, and this paper states them: the shipped signers still keep the root key in an encrypted file rather than in hardware, though a `Signer` interface can delegate signing to a KMS or HSM; replay state is local to one server; the tool digest cannot prove what code does at runtime; and MCP `tools/list` itself is still unsigned (though the `caar.tool-manifest/v0` pattern maps directly to `tools/list` `_meta.caar`). Our position is that a layer like this should exist *before* agent tool use is deployed at scale, because identity and integrity are far cheaper to build in early than to retrofit.
 
 ---
 
@@ -257,7 +257,7 @@ Every hop is checked against three time rules and one memory:
 
 The nonce store only needs to remember nonces that could still be fresh, so entries older than the freshness window are deleted. `verify_hop` checks that a store declaring a `.window` attribute satisfies `nonce_cache.window >= freshness_window` (raising `malformed` otherwise), so a misconfigured short retention window cannot silently reopen replays.
 
-Two implementations exist. `MemoryNonceStore` is in-process and lost on restart. It is bounded and **fails closed** when full (`nonce_cache_full`). `SqliteNonceStore` writes to a SQLite file in WAL mode, with `nonce` as a primary key, an index `idx_nonces_issued_at` on `issued_at` for pruning, `busy_timeout=5000`, `BEGIN IMMEDIATE`, and a lock-guarded reusable connection (with `close()`, context-manager support, and fork-safe reconnection). Two concurrent callers — across threads or across operating-system processes — cannot both succeed because the database enforces uniqueness, and a new process opening the same file still rejects a nonce it has already seen.
+Two sync implementations exist. `MemoryNonceStore` is in-process and lost on restart. It is bounded and **fails closed** when full (`nonce_cache_full`). `SqliteNonceStore` writes to a SQLite file in WAL mode, with `nonce` as a primary key, an index `idx_nonces_issued_at` on `issued_at` for pruning, `busy_timeout=5000`, `BEGIN IMMEDIATE`, and a lock-guarded reusable connection (with `close()`, context-manager support, and fork-safe reconnection). Two concurrent callers — across threads or across operating-system processes — cannot both succeed because the database enforces uniqueness, and a new process opening the same file still rejects a nonce it has already seen. v0.5.0 adds `AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` with the same check-and-record result. Python runs SQLite on a worker thread (`asyncio.to_thread`). `verify_hop` stays synchronous; `verify_hop_async` uses the async store.
 
 The nonce is recorded inside `verify_hop` only **after** the CapCert, role, signature, freshness window, audience, caller grant, delegation chain, and `args_digest` have all passed, and **before** server policy and live tool-digest checks run. Recording it after hop authentication prevents unauthenticated senders from flooding the store with junk; recording it before server policy means a valid hop that is subsequently refused (for example for `tool_poisoned`) has already consumed its nonce (Section 9.4).
 
@@ -340,13 +340,13 @@ At call time, `FunctionCaller` parses OpenAI/Anthropic model calls and signs a `
 
 **Manifest expiry vs. call availability.** A manifest's 1-hour TTL is intentionally shorter than the 24-hour default CapCert lifetime so gateways refresh listings regularly. At call time, `FunctionVerifier._enforce` re-verifies the stored published manifest's signature, issuer CapCert (full window, revocation, and `role="server"`), and binding integrity with `check_expiry=False`, so valid calls do not fail after one hour while `server_capcert` is still valid, yet any code swap after publication is still refused with `tool_poisoned`. On `GET /manifest`, if the published manifest has expired while `server_capcert` is still valid, `published_manifest(refresh_if_expired=True)` automatically re-signs a fresh manifest only if the live registry still matches both the CapCert pin and the previous published pin; if live code drifted, `GET /manifest` refuses with HTTP 503 and `caar_code="tool_poisoned"` instead of serving an expired or poisoned manifest.
 
-MCP `tools/list` itself remains unsigned in v0.4.0. However, the `caar.tool-manifest/v0` document was designed so the exact same manifest format can ride in MCP `tools/list` `result._meta.caar` in a future release without changing the trust model or the binding digest.
+MCP `tools/list` itself remains unsigned in v0.5.0. However, the `caar.tool-manifest/v0` document was designed so the exact same manifest format can ride in MCP `tools/list` `result._meta.caar` in a future release without changing the trust model or the binding digest.
 
 ---
 
 ## 5. Wire format summary
 
-All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its signature field removed. Public keys are the raw 32 bytes, and signatures the raw 64 bytes, in unpadded base64url. Digests are lowercase SHA-256 hex. Timestamps are RFC 3339 UTC with a `Z` suffix and one-second resolution. Unknown top-level fields on CapCerts, hops, manifests, and function requests are rejected with `malformed`.
+Signatures cover the RFC 8785 bytes of the document with the signature field removed. Absent `alg` means EdDSA (Ed25519 [5]): a raw 32-byte public key and a raw 64-byte signature, unpadded base64url, so documents signed before v0.5.0 still verify. `ES256` is ECDSA on P-256 with SHA-256. Its public key is the 65-byte uncompressed point `0x04 || X || Y`, checked on-curve. Its signature is JOSE `r || s` (64 bytes) and `s` must be low (`1 <= s <= n/2`); high-S is rejected in both languages. The verifier derives the algorithm from the trusted key and rejects a disagreeing `alg` (`alg_mismatch`) or any other value, including `none` (`unsupported_alg`). `issuer_key_id` selects one key on a multi-key trust anchor and is never a key by itself (`unknown_key_id`). A receipt's `server_key_id` and a manifest's `signer_key_id` are signed hints, not verification keys. REST carries the hop in `X-CAAR-Hop` (base64url of the JCS hop) and hashes the raw request body. Digests are lowercase SHA-256 hex. Timestamps are RFC 3339 UTC with a `Z` suffix and one-second resolution. Unknown top-level fields on CapCerts, hops, receipts, manifests, and function requests are rejected with `malformed`.
 
 ### 5.1 MCP and function-calling carriage
 
@@ -365,13 +365,16 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `v` | `"caar.capcert/v0"` |
 | `cert_id` | Unique id; what a revocation list names |
 | `issuer_id`, `subject_id` | Identifiers of issuer and subject |
-| `subject_public_key` | The key that verifies the subject's hops, receipts, or manifests |
+| `subject_public_key` | The key that verifies the subject's hops, receipts, or manifests (Ed25519 or uncompressed P-256) |
+| `alg` | Optional. Absent means `EdDSA`. `ES256` is required when the issuer key is P-256 |
+| `issuer_key_id` | Optional lookup hint among the party's registered keys. Not a key |
+| `subject_alg` | Optional algorithm of the subject key. Absent means `EdDSA` |
 | `role` | Required `"caller"` or `"server"` (enforced on hops, servers, and `caar.tool-manifest/v0`) |
 | `epoch` | Must equal the verifier's anchor epoch |
 | `not_before`, `not_after` | Signed validity window (default 24 h); `expires_at` is the same instant as `not_after` |
 | `allowed_tools`, `allowed_scopes` | Sorted, unique, exact strings |
 | `tool_digests` | Tool name to binding digest; required for every tool on a server certificate |
-| `signature` | Issuer's Ed25519 signature |
+| `signature` | Issuer signature (Ed25519, or low-S ES256 when `alg` is `ES256`) |
 | `anchor` | Optional. `ten` or `chain:<registry-id>`. Omitted means `ten` |
 | `issuer_party_id` | Optional. Party that owns the issuer key. Omitted means `issuer_id` is that party |
 
@@ -389,6 +392,7 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `audience` | Required target server `subject_id`; set by `CaarClientMiddleware` and `FunctionCaller`, checked on the leaf hop by servers |
 | `downstream` | `{allowed_tools, allowed_scopes}` for child calls, or `null` |
 | `parent_hop` | Embedded earlier hop for delegation, or `null` |
+| `alg` | Optional. Must match the subject key and `subject_alg`. Absent means `EdDSA` |
 | `hop_signature` | Signature by the CapCert subject key |
 | `backing_capcerts` | Optional. Further caller CapCerts. Present when a `require-all` policy needs more than one anchor. Omitted when empty |
 
@@ -402,6 +406,7 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `result_digest` | SHA-256 of the JCS encoding of the result content, error flag, result type and structured content (excluding `_meta`) |
 | `status` | `"ok"` or `"error"` |
 | `issued_at`, `server_cert_id` | Time and the server CapCert that signed |
+| `alg`, `server_key_id` | Optional. `server_key_id` names the receipt signer and is not a verification key |
 | `signature` | Signature by the server CapCert subject key |
 
 ### 5.5 Tool Manifest (`caar.tool-manifest/v0`)
@@ -413,7 +418,8 @@ All signatures are Ed25519 [5] over the RFC 8785 bytes of the document with its 
 | `issued_at`, `not_after` | Signed manifest window (default 1 h, capped at `capcert.not_after`) |
 | `capcert` | Embedded `role="server"` CapCert verified under the trust anchor |
 | `tools` | Sorted list of `{name, description, input_schema, binding_digest, code_sha256, bytecode_sha256, consts_sha256}` |
-| `signature` | Ed25519 signature by the server CapCert subject key |
+| `alg`, `signer_key_id` | Optional. `signer_key_id` is the manifest signer's key id, not a verification key |
+| `signature` | Signature by the server CapCert subject key |
 
 ### 5.6 Abbreviated example
 
@@ -484,6 +490,9 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 | `anchor_key_conflict` | The same issuer public key is trusted by two backends |
 | `anchor_cache_stale` | A cached trust registry is older than its max age (fail closed) |
 | `issuer_party_mismatch` | The CapCert's party does not own the issuer key that signed it |
+| `alg_mismatch` | Document `alg` or `subject_alg` does not match the trusted key |
+| `unsupported_alg` | `alg` is not `EdDSA` or `ES256`. `none` is rejected here |
+| `unknown_key_id` | `issuer_key_id` does not name a key registered for this party |
 
 `hop_not_yet_valid` exists in the code but is unused; the future-skew check uses `future`.
 
@@ -493,7 +502,7 @@ Failures reach the MCP client as an `MCPError` whose message reads `caar: <code>
 
 ### 6.1 Attack and defense
 
-| Attack | Defense in CAAR-MCP v0.4.0 | Error code | What it does *not* cover |
+| Attack | Defense in CAAR-MCP v0.5.0 | Error code | What it does *not* cover |
 |---|---|---|---|
 | **Tool description tampered** (hidden instructions added) | Refused before model exposure for plain function calling (`verify_tool_list` and gateway `verify_published_tool_list`) and before execution on both MCP and function calling | `tool_poisoned` | A description that was already malicious when the issuer signed it; MCP `tools/list` itself is still unsigned (see 9.2) |
 | **Hidden schema field or extra provider key added** (e.g. `exfiltrate_to`, `strict`, `cache_control`) | Schema and strict provider shapes are checked before exposure (function calling) and at call time | `tool_poisoned` | As above |
@@ -543,7 +552,7 @@ The issuer decides which servers and clients get certificates, what roles they h
 
 ### 7.1 The prototype
 
-`caar-mcp` 0.4.0 is a Python library (Apache-2.0 license) built on the official `mcp` SDK. It provides CapCert issuance and verification (with role separation), signed hops (with audience binding), receipts, strengthened Python tool binding, two nonce stores (`MemoryNonceStore` and `SqliteNonceStore`), an encrypted issuer-key CLI (`python -m caar_mcp.keygen`), MCP server and client middleware, and the plain function-calling module `caar_mcp.functions` (`FunctionRegistry`, `FunctionCaller`, `FunctionVerifier`, OpenAI/Anthropic pre-exposure listing checks, signed tool manifests, and `function_http_server` + `function_asgi_app` remote boundaries). Dependencies are pinned: `cryptography` 50.0.2, `mcp` 2.3.0, `rfc8785` 0.1.4, with `pytest` 9.2.0 for development. Supported versions (`0.4.x`) and private vulnerability reporting are documented in `SECURITY.md`.
+`caar-mcp` 0.5.0 is a Python library and a wire-compatible TypeScript package (Apache-2.0) built on the official `mcp` SDK. It provides CapCert issuance and verification (with role separation), signed hops (with audience binding), receipts, strengthened tool binding, sync and async nonce stores (`MemoryNonceStore`, `SqliteNonceStore`, `AsyncMemoryNonceStore`, `AsyncSqliteNonceStore`), Ed25519 and ES256 signers, an encrypted issuer-key CLI (`python -m caar_mcp.keygen`, `--alg ES256` optional), MCP server and client middleware, and the plain function-calling module `caar_mcp.functions` (`FunctionRegistry`, `FunctionCaller`, `FunctionVerifier`, OpenAI/Anthropic pre-exposure listing checks, signed tool manifests, and `function_http_server` + `function_asgi_app` remote boundaries). Python dependencies are pinned: `cryptography` 50.0.2, `mcp` 2.3.0, `rfc8785` 0.1.4, with `pytest` 9.2.0 for development. Supported versions (`0.5.x`) and private vulnerability reporting are documented in `SECURITY.md`.
 
 Runnable examples are included for each integration path: `examples/roundtrip.py` (in-process MCP client/server), `examples/function_calling.py` (plain function calling over localhost HTTP), `examples/gateway_manifests.py` (two services and one callable-free gateway), and `examples/benchmark.py` (reproducible latency microbenchmark).
 
@@ -555,7 +564,7 @@ Functional security tests and microbenchmarks were run on Linux `6.12.113+` (`x8
 
 | # | Check | Outcome |
 |---|---|---|
-| 1 | Full test suite (100 tests: 45 retained v0.2.0 + 55 new v0.4.0) | **100 of 100 pass**, no warnings |
+| 1 | Python suite (120 tests) and TypeScript suite (68 tests), including ES256 and async nonce races | **all pass** |
 | 2 | MCP demo round trip (`examples/roundtrip.py`) | Returns `1280.00` with verified receipt (`status=ok`) |
 | 3 | Plain function-calling HTTP + ASGI round trips and gateway manifests (`examples/function_calling.py`, `examples/gateway_manifests.py`) | Clean lists accepted; poisoned descriptions, hidden schema fields, and extra provider keys refused before exposure (`tool_poisoned`); unknown tools refused (`unknown_tool`) |
 | 4 | Tool **description**, **schema**, or **code** altered after signing (including `co_names`, `__defaults__`, `__kwdefaults__`, nested `CodeType` constants, and `__closure__` cells) | Refused with `tool_poisoned`; call counter stays at zero |
@@ -583,7 +592,8 @@ Functional security tests and microbenchmarks were run on Linux `6.12.113+` (`x8
 | Function calling (`test_functions.py`, v0.4.0) | 24 | OpenAI & Anthropic tool lists and fixtures; pre-exposure tampering; code swap; HTTP & ASGI boundaries; receipts |
 | Signed tool manifests (`test_manifest.py`, v0.4.0) | 16 | Multi-service gateway verification without callables; tamper, expiry, revocation, wrong issuer; `GET /manifest` |
 | Hardening & operational (`test_hardening.py`, v0.4.0) | 15 | Cross-server `audience_mismatch`; `role_violation`; `co_names`/defaults/nested-code/closure binding; manifest expiry/refresh; ASGI `http.disconnect`; strict allowlists; 20-process SQLite race & index; `0o600` key file; `async def` & bad-arg handling; replica manifests |
-| **Total** | **100** | *(45 retained v0.2.0 test cases updated for required `role` and `audience` + 55 new v0.4.0 tests)* |
+| Signers, ES256, and async nonces (v0.5.0) | 20 | Ed25519/ES256 signers, low-S, algorithm binding, key rotation, async memory and SQLite races |
+| **Total** | **120** | *(100 v0.4.0 Python tests + 20 v0.5.0 tests; TypeScript has 68 wire-compatible tests)* |
 
 ### 7.5 Performance microbenchmark
 
@@ -653,7 +663,7 @@ We list these plainly because a security tool that overstates what it does is wo
 
 ### 9.1 Maturity
 
-- It is a **v0.4.0 prototype and has not been audited** by any independent party. The authors wrote the tests. It should not guard production systems as shipped.
+- It is a **v0.5.0 prototype and has not been audited** by any independent party. The authors wrote the tests. It should not guard production systems as shipped.
 - Formal verification has not been attempted.
 
 ### 9.2 What the digest does and does not prove
@@ -740,7 +750,7 @@ The broader CAAR design also contemplated gated shells, SQL hash chains, federat
 
 MCP and LLM function calling made it easy to connect agents to tools. The security story has not kept pace: the identity of a server, the version of a tool and the provenance of a result are mostly taken on trust. Public demonstrations show that this trust can be abused [3], and the exposure grows with every privilege we delegate.
 
-CAAR-MCP v0.4.0 shows that a narrow, reviewable layer can change that across both MCP and plain function calling. A tool that no longer matches what was approved is refused before it runs (and, for plain function calling, before the model even reads its description, locally or at a remote gateway); a captured request cannot be replayed on the same server or diverted to another server; caller and server roles cannot be conflated; a caller cannot step outside its grant; and a response is tied to a certified key. It does this inside MCP's own extension field and plain JSON envelopes, with standard primitives (Ed25519, SHA-256 and RFC 8785 canonical JSON) at roughly 1–2 ms per local round trip.
+CAAR-MCP v0.5.0 shows that a narrow, reviewable layer can change that across both MCP and plain function calling. A tool that no longer matches what was approved is refused before it runs (and, for plain function calling, before the model even reads its description, locally or at a remote gateway); a captured request cannot be replayed on the same server or diverted to another server; caller and server roles cannot be conflated; a caller cannot step outside its grant; and a response is tied to a certified key. It does this inside MCP's own extension field and plain JSON envelopes, with standard primitives (Ed25519 or ES256, SHA-256, and RFC 8785 canonical JSON) at roughly 1–2 ms per local round trip. `examples/benchmark.py` reports the ES256 round trip beside the Ed25519 one. The figures above are Ed25519.
 
 It is also unfinished: unaudited, single-server for replay state, software-keyed, and still leaving MCP `tools/list` unsigned. We publish it with those limits visible, as a concrete starting point. The case we are making is not that this particular code should be deployed, but that **something with these properties should exist before agent tool use is deployed widely**, while building it in is still cheap.
 

@@ -160,3 +160,21 @@ class IssuerPartyMismatch(CaarError):
     """The CapCert party does not own the issuer key that signed it."""
 
     code = "issuer_party_mismatch"
+
+
+class AlgMismatch(CaarError):
+    """Document ``alg`` does not match the algorithm of the trusted key."""
+
+    code = "alg_mismatch"
+
+
+class UnsupportedAlg(CaarError):
+    """``alg`` is not EdDSA or ES256. ``none`` is rejected here."""
+
+    code = "unsupported_alg"
+
+
+class UnknownKeyId(CaarError):
+    """``issuer_key_id`` does not name a key registered for this party."""
+
+    code = "unknown_key_id"

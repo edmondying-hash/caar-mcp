@@ -21,10 +21,12 @@ export {
   ROLE_CALLER,
   ROLE_SERVER,
   TrustAnchor,
+  TrustAnchorKey,
   VALID_ROLES,
   certNotAfter,
   defaultWindow,
   issueCapcert,
+  issueCapcertAsync,
   loadRevocationList,
   verifyCapcert,
 } from "./capcert.js";
@@ -32,11 +34,11 @@ export type {
   CapCert,
   CapCertRole,
   IssueCapCertOptions,
+  TrustAnchorOptions,
   VerifyCapCertOptions,
 } from "./capcert.js";
 
 export {
-  ALG_EDDSA,
   ANCHOR_TEN,
   AcceptAnyOf,
   AcceptTenOnly,
@@ -55,6 +57,7 @@ export {
 export type { AnchorConfig, AnchorPolicy, TrustAnchorBackend, TrustQuery } from "./anchor.js";
 
 export {
+  AlgMismatch,
   ArgsDigestMismatch,
   AnchorCacheStale,
   AnchorKeyConflict,
@@ -85,6 +88,8 @@ export {
   ReplayError,
   RoleViolation,
   ScopeViolation,
+  UnknownKeyId,
+  UnsupportedAlg,
   ToolPoisoned,
   UnknownTool,
 } from "./errors.js";
@@ -95,13 +100,16 @@ export {
   MAX_HOP_DEPTH,
   argsDigest,
   signHop,
+  signHopAsync,
   verifyHop,
+  verifyHopAsync,
 } from "./hop.js";
 export type {
   DownstreamGrant,
   HopEnvelope,
   SignHopOptions,
   VerifiedHop,
+  VerifyHopAsyncOptions,
   VerifyHopOptions,
 } from "./hop.js";
 
@@ -110,6 +118,9 @@ export {
   b64uDecode,
   b64uEncode,
   defaultPublicKeyPath,
+  ALG_EDDSA,
+  ALG_ES256,
+  generateEs256PrivateKey,
   generatePrivateKey,
   loadIssuerPrivateKey,
   loadIssuerPublicKey,
@@ -123,6 +134,10 @@ export {
   writeIssuerKeypair,
   writeIssuerPublicKey,
 } from "./keys.js";
+export type { Algorithm } from "./keys.js";
+
+export { ES256Signer, Ed25519Signer, asSigner, asSyncSigner, signEncodedAsync, signEncodedSync } from "./signer.js";
+export type { Signer, SyncSigner } from "./signer.js";
 
 export {
   AttestedTools,
@@ -144,11 +159,15 @@ export type {
 
 export {
   DEFAULT_FRESHNESS_WINDOW_MS,
+  AsyncMemoryNonceStore,
+  AsyncSqliteNonceStore,
   MemoryNonceStore,
   NonceCache,
   SqliteNonceStore,
+  SyncNonceStoreAdapter,
 } from "./nonce.js";
 export type {
+  AsyncNonceStore,
   MemoryNonceStoreOptions,
   NonceStore,
   SqliteNonceStoreOptions,
@@ -160,6 +179,7 @@ export {
   resultDigestFromWire,
   resultMaterial,
   signReceipt,
+  signReceiptAsync,
   verifyReceipt,
 } from "./receipt.js";
 export type {
@@ -172,5 +192,14 @@ export type {
 } from "./receipt.js";
 
 export { ensureUtc, formatTime, parseTime, utcNow } from "./timeutil.js";
+
+export {
+  HOP_HEADER,
+  decodeHopHeader,
+  encodeHopHeader,
+  signRequestHop,
+  verifyRequestHop,
+  verifyRequestHopAsync,
+} from "./transport.js";
 
 export * from "./functions/index.js";

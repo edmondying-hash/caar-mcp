@@ -123,7 +123,9 @@ Request `caar.functions/v0`. The hop is `caar.hop/v0`, the same envelope MCP use
 }
 ```
 
-`hop_signature` is Ed25519 over the RFC 8785 bytes of the hop with that field removed. Verification uses the caller CapCert subject key. A `signer_public_key` on the hop is not the verification key.
+`hop_signature` covers the RFC 8785 bytes of the hop with that field removed. Verification uses the caller CapCert subject key. Absent `alg` means EdDSA. A P-256 subject requires `alg` and CapCert `subject_alg` of `ES256`. `issuer_key_id` selects one registered key of the issuing party. A `signer_public_key` on the hop is not the verification key.
+
+REST clients send the same hop in the `X-CAAR-Hop` header (base64url of those JCS bytes). `args_digest` is then SHA-256 of the raw request body. `verify_request_hop` checks the header, CapCert chain, nonce, audience, and that body hash without MCP `_meta`.
 
 `FunctionVerifier.dispatch` then:
 
@@ -175,7 +177,7 @@ Success response:
 
 ## Tool manifest
 
-`caar.tool-manifest/v0` is signed by the service CapCert subject key. The signature is Ed25519 over the RFC 8785 bytes of the document with `signature` removed, the same rule as a CapCert and a receipt. `FunctionVerifier.publish_manifest` builds it from the live registry. `GET /manifest` returns that document.
+`caar.tool-manifest/v0` is signed by the service CapCert subject key. The signature covers the RFC 8785 bytes of the document with `signature` removed, the same rule as a CapCert and a receipt. Optional `alg` and `signer_key_id` follow the hop rules. `FunctionVerifier.publish_manifest` builds it from the live registry. `GET /manifest` returns that document.
 
 ```json
 {

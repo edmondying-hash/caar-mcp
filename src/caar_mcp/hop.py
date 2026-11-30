@@ -1,9 +1,12 @@
 """Signed hop envelopes.
 
-``hop_signature`` is an Ed25519 signature over the JCS encoding of the envelope
-with that field removed. Verification uses the subject public key inside the
-issuer-signed CapCert. ``signer_public_key`` or ``public_key`` on the envelope,
-when present, must equal that subject key and are never the verification key.
+``hop_signature`` is a signature over the JCS encoding of the envelope with
+that field removed. Verification uses the subject public key inside the
+issuer-signed CapCert, and the algorithm of that key. ``signer_public_key`` or
+``public_key`` on the envelope, when present, must equal that subject key and
+are never the verification key. Absent ``alg`` means EdDSA. A non-Ed25519
+subject key requires an explicit ``alg``, which must match the CapCert
+``subject_alg``.
 """
 
 from __future__ import annotations
@@ -15,10 +18,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from caar_mcp.anchor import capcert_anchor_id, coerce_registry, require_distinct_anchors, require_one_subject
-from caar_mcp.canonical import canonicalize, json_digest
+from caar_mcp.canonical import canonicalize, json_digest, sha256_hex
 from caar_mcp.capcert import ROLE_CALLER, TrustAnchor, cert_not_after, verify_capcert
 from caar_mcp.errors import (
     AnchorNotAccepted,
@@ -34,9 +35,19 @@ from caar_mcp.errors import (
     ScopeViolation,
     ToolPoisoned,
 )
-from caar_mcp.keys import load_public_key, public_key_b64u, same_digest, same_public_key, sign_bytes, verify_bytes
+from caar_mcp.keys import (
+    bind_algorithm,
+    load_public_key,
+    public_key_b64u,
+    same_digest,
+    same_public_key,
+    sign_bytes,
+    sign_bytes_async,
+    verify_bytes,
+)
 from caar_mcp.binding import digest_hex_ok
-from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, NonceCache, NonceStore
+from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, AsyncNonceStore, MemoryNonceStore, NonceCache, NonceStore
+from caar_mcp.signer import as_signer, signature_claims
 
 DEFAULT_FUTURE_SKEW = timedelta(seconds=30)
 from caar_mcp.timeutil import ensure_utc, format_time, parse_time, utc_now
@@ -61,7 +72,7 @@ _HOP_REQUIRED = frozenset(
         "parent_hop",
     }
 )
-_HOP_OPTIONAL = frozenset({"signer_public_key", "public_key", "backing_capcerts"})
+_HOP_OPTIONAL = frozenset({"signer_public_key", "public_key", "backing_capcerts", "alg"})
 _HOP_ALLOWED = _HOP_REQUIRED | _HOP_OPTIONAL
 
 
@@ -81,6 +92,12 @@ class VerifiedHop:
     audience: str
 
 
+def request_body_digest(body: bytes) -> str:
+    if not isinstance(body, (bytes, bytearray)):
+        raise Malformed("request body must be bytes")
+    return sha256_hex(bytes(body))
+
+
 def args_digest(arguments: dict[str, Any] | None) -> str:
     if arguments is None:
         arguments = {}
@@ -91,7 +108,7 @@ def args_digest(arguments: dict[str, Any] | None) -> str:
 
 def sign_hop(
     *,
-    private_key: Ed25519PrivateKey,
+    private_key: object,
     capcert: dict[str, Any],
     anchor: TrustAnchor | Any,
     tool_name: str,
@@ -108,8 +125,108 @@ def sign_hop(
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
     backing_capcerts: list[dict[str, Any]] | None = None,
+    include_alg: bool | None = None,
+    request_body: bytes | None = None,
 ) -> dict[str, Any]:
-    """Sign a hop with the CapCert subject's private key."""
+    """Sign a hop with the CapCert subject's private key or ``Signer``."""
+    body = _hop_body(
+        private_key=private_key,
+        capcert=capcert,
+        anchor=anchor,
+        tool_name=tool_name,
+        scopes=scopes,
+        arguments=arguments,
+        tool_digest=tool_digest,
+        audience=audience,
+        now=now,
+        ttl=ttl,
+        downstream=downstream,
+        parent_hop=parent_hop,
+        hop_id=hop_id,
+        nonce=nonce,
+        max_future_skew=max_future_skew,
+        freshness_window=freshness_window,
+        backing_capcerts=backing_capcerts,
+        include_alg=include_alg,
+        request_body=request_body,
+    )
+    signed = dict(body)
+    signed["hop_signature"] = sign_bytes(as_signer(private_key), canonicalize(body))
+    return signed
+
+
+async def sign_hop_async(
+    *,
+    private_key: object,
+    capcert: dict[str, Any],
+    anchor: TrustAnchor,
+    tool_name: str,
+    scopes: list[str],
+    arguments: dict[str, Any] | None,
+    tool_digest: str,
+    audience: str,
+    now: datetime | None = None,
+    ttl: timedelta = timedelta(seconds=60),
+    downstream: dict[str, Any] | None = None,
+    parent_hop: dict[str, Any] | None = None,
+    hop_id: str | None = None,
+    nonce: str | None = None,
+    max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+    backing_capcerts: list[dict[str, Any]] | None = None,
+    include_alg: bool | None = None,
+    request_body: bytes | None = None,
+) -> dict[str, Any]:
+    """Async ``sign_hop``. ``sign`` may be a coroutine."""
+    body = _hop_body(
+        private_key=private_key,
+        capcert=capcert,
+        anchor=anchor,
+        tool_name=tool_name,
+        scopes=scopes,
+        arguments=arguments,
+        tool_digest=tool_digest,
+        audience=audience,
+        now=now,
+        ttl=ttl,
+        downstream=downstream,
+        parent_hop=parent_hop,
+        hop_id=hop_id,
+        nonce=nonce,
+        max_future_skew=max_future_skew,
+        freshness_window=freshness_window,
+        backing_capcerts=backing_capcerts,
+        include_alg=include_alg,
+        request_body=request_body,
+    )
+    signed = dict(body)
+    signed["hop_signature"] = await sign_bytes_async(as_signer(private_key), canonicalize(body))
+    return signed
+
+
+def _hop_body(
+    *,
+    private_key: object,
+    capcert: dict[str, Any],
+    anchor: TrustAnchor,
+    tool_name: str,
+    scopes: list[str],
+    arguments: dict[str, Any] | None,
+    tool_digest: str,
+    audience: str,
+    now: datetime | None,
+    ttl: timedelta,
+    downstream: dict[str, Any] | None,
+    parent_hop: dict[str, Any] | None,
+    hop_id: str | None,
+    nonce: str | None,
+    max_future_skew: timedelta,
+    freshness_window: timedelta,
+    backing_capcerts: list[dict[str, Any]] | None,
+    include_alg: bool | None,
+    request_body: bytes | None,
+) -> dict[str, Any]:
+    signer = as_signer(private_key)
     now = utc_now() if now is None else ensure_utc(now, what="now")
     verified = verify_capcert(
         capcert,
@@ -119,7 +236,7 @@ def sign_hop(
         tool_name=tool_name,
     )
     subject = verified["subject_public_key"]
-    if not same_public_key(subject, public_key_b64u(private_key)):
+    if not same_public_key(subject, public_key_b64u(signer)):
         raise CapCertKeyMismatch("hop signing key is not the CapCert subject")
     if not digest_hex_ok(tool_digest):
         raise Malformed("tool_digest must be lowercase sha256 hex")
@@ -160,7 +277,7 @@ def sign_hop(
         "audience": audience,
         "tool_name": tool_name,
         "scopes": scope_list,
-        "args_digest": args_digest(arguments),
+        "args_digest": request_body_digest(request_body) if request_body is not None else args_digest(arguments),
         "tool_digest": tool_digest,
         "downstream": _downstream(downstream) if downstream is not None else None,
         "parent_hop": copy.deepcopy(parent_hop) if parent_hop is not None else None,
@@ -181,9 +298,13 @@ def sign_hop(
             max_future_skew=max_future_skew,
             freshness_window=freshness_window,
         )
-    signed = dict(body)
-    signed["hop_signature"] = sign_bytes(private_key, canonicalize(body))
-    return signed
+    body.update(
+        signature_claims(
+            signer,
+            include_alg=include_alg,
+        )
+    )
+    return body
 
 
 def verify_hop(
@@ -226,7 +347,9 @@ def verify_hop(
     )
     subject = capcert["subject_public_key"]
     _reject_unbound_key(body, subject)
-    verify_bytes(load_public_key(subject), signature, canonicalize(body), kind="hop")
+    subject_key = load_public_key(subject)
+    bind_algorithm(body, subject_key)
+    verify_bytes(subject_key, signature, canonicalize(body), kind="hop")
     issued_at = parse_time(body["issued_at"], what="issued_at")
     expires_at = parse_time(body["expires_at"], what="expires_at")
     cert_expiry = cert_not_after(capcert)
@@ -291,6 +414,46 @@ def verify_hop(
     )
 
 
+async def verify_hop_async(
+    hop: dict[str, Any],
+    *,
+    anchor: TrustAnchor,
+    now: datetime | None = None,
+    nonce_store: AsyncNonceStore,
+    record_nonce: bool = True,
+    arguments: dict[str, Any] | None = None,
+    expected_audience: str | None = None,
+    max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+    revoked: set[str] | None = None,
+) -> VerifiedHop:
+    """Verify a hop, then record the nonce on ``nonce_store``.
+
+    Signature checks stay synchronous. The async store is used only for the
+    atomic check-and-record that the sync path performs on ``NonceStore``.
+    """
+    if record_nonce:
+        store_window = getattr(nonce_store, "window", None)
+        if isinstance(store_window, timedelta) and store_window < freshness_window:
+            raise Malformed("nonce store window must be at least the hop freshness_window")
+    verified = verify_hop(
+        hop,
+        anchor=anchor,
+        now=now,
+        nonce_cache=MemoryNonceStore(window=freshness_window),
+        record_nonce=False,
+        arguments=arguments,
+        expected_audience=expected_audience,
+        max_future_skew=max_future_skew,
+        freshness_window=freshness_window,
+        revoked=revoked,
+    )
+    if record_nonce:
+        if not await nonce_store.check_and_record(verified.nonce, verified.issued_at):
+            raise ReplayError("nonce was already used")
+    return verified
+
+
 def _reject_unbound_key(body: dict[str, Any], subject: str) -> None:
     """Envelope keys are claims, not verification keys.
 
@@ -318,6 +481,8 @@ def _check_hop_shape(body: dict[str, Any]) -> None:
         raise Malformed(f"hop is missing required fields: {', '.join(sorted(missing))}")
     if body.get("v") != HOP_VERSION:
         raise Malformed("unsupported hop version")
+    if "alg" in body and not isinstance(body["alg"], str):
+        raise Malformed("alg must be a string")
     for field in ("hop_id", "nonce", "audience", "tool_name"):
         if not isinstance(body.get(field), str) or not body[field]:
             raise Malformed(f"hop {field} must be a non-empty string")

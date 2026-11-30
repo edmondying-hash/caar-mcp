@@ -1,6 +1,6 @@
 # caar-mcp
 
-Prototype library (v0.5) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **signed hop envelopes**, and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function.
+Prototype library (v0.5) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **signed hop envelopes**, and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function. Signatures are Ed25519 by default. ES256 (P-256, low-S) is available through the same `Signer` interface. A verifier can use more than one trust-anchor backend.
 
 White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
 
@@ -47,7 +47,17 @@ from caar_mcp import TrustAnchor, load_issuer_public_key
 anchor = TrustAnchor("caar-root", load_issuer_public_key("issuer.pub.pem"), epoch=1)
 ```
 
-`generate_private_key()` still exists for tests and `examples/roundtrip.py`. It keeps the key in process memory and is not the startup path for a server.
+`generate_private_key()` still exists for tests and `examples/roundtrip.py`. It keeps the key in process memory and is not the startup path for a server. `python -m caar_mcp.keygen --alg ES256` writes a P-256 key instead. The default remains EdDSA.
+
+## Signers and algorithms
+
+`Ed25519Signer` and `ES256Signer` implement `Signer`: `algorithm`, `key_id`, `public_key()`, and `sign(payload) -> bytes`. Pass either a signer or a `cryptography` private key to `issue_capcert`, `sign_hop`, `sign_receipt`, and `sign_tool_manifest`. A signer whose `sign` returns an awaitable is used through `issue_capcert_async`, `sign_hop_async`, `sign_receipt_async`, `sign_tool_manifest_async`, and `verify_hop_async`.
+
+Absent `alg` means EdDSA, so previously signed objects still verify. An ES256 document always carries `alg: "ES256"`. The verifier uses the trusted key's algorithm and rejects a mismatch (`alg_mismatch`) or any other value, including `none` (`unsupported_alg`). ES256 public keys are the 65-byte uncompressed P-256 point. Signatures are 64-byte JOSE `r || s` with low-S. High-S is rejected.
+
+`TrustAnchor(..., key_id="current", keys=(TrustAnchorKey(next_public, "next"),))` holds more than one issuer key. `issuer_key_id` on a CapCert selects one of them. It is not trusted by itself. An unknown id is `unknown_key_id`. Hops, receipts, and manifests may carry `signer_key_id` as a signed hint. The subject public key inside the CapCert remains the verification key.
+
+`AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` implement `AsyncNonceStore.check_and_record`. The SQLite store runs the existing sync store with `asyncio.to_thread`. `verify_hop` and the sync stores are unchanged. `SyncNonceStoreAdapter` wraps a sync store for `verify_hop_async`.
 
 ## Wire it into a server and a client
 
@@ -100,9 +110,11 @@ async with Client(server) as client:
 
 On the wire the client sends `params._meta.caar.hop`. The server answers with `result._meta.caar.receipt` and the server CapCert. `Client.call_tool(..., meta=)` and `MCPServer(middleware=[...])` are the SDK's own hooks. `Server.middleware` is marked provisional in mcp 2.3; this package is pinned to that version because it reads the live tool from `MCPServer._tool_manager`.
 
-Catch `mcp.shared.exceptions.MCPError` inside the client context. `data["caar_code"]` is the stable reason (`tool_poisoned`, `audience_mismatch`, `role_violation`, `replay`, `stale`, `future`, `revoked`, `capcert_expired`, `capcert_not_yet_valid`, `capcert_key_mismatch`, `anchor_not_accepted`, `anchor_key_conflict`, `anchor_cache_stale`, `issuer_party_mismatch`, and the others in `caar_mcp.errors`).
+Catch `mcp.shared.exceptions.MCPError` inside the client context. `data["caar_code"]` is the stable reason (`tool_poisoned`, `audience_mismatch`, `role_violation`, `replay`, `stale`, `future`, `revoked`, `capcert_expired`, `capcert_not_yet_valid`, `capcert_key_mismatch`, `anchor_not_accepted`, `anchor_key_conflict`, `anchor_cache_stale`, `issuer_party_mismatch`, `alg_mismatch`, `unsupported_alg`, `unknown_key_id`, and the others in `caar_mcp.errors`).
 
-A CapCert may name its trust-anchor backend in `anchor` (`ten`, or `chain:<registry-id>`). Omitting the field means `ten`, and `issue_capcert` leaves it off unless you pass `anchor`, so existing certificates still verify. The `ten` backend is a registry of per-party issuer keys (each with `alg`, default `EdDSA`, and an optional `key_id`), not one global TEN key. `issuer_id` is the issuing party. Optional `issuer_party_id` must name that same party. A bare `TrustAnchor` is the one-party case and behaves as in v0.4. A `TrustAnchorRegistry` can accept any of a set of backends or require a call to present every one of them. One issuer public key cannot be trusted by two backends. `CachedRegistryBackend` is an in-memory cache used to test a second backend, including a max-age limit that fails closed. It is not a chain client. See [DESIGN.md](DESIGN.md).
+A CapCert may name its trust-anchor backend in `anchor` (`ten`, or `chain:<registry-id>`). Omitting the field means `ten`, and `issue_capcert` leaves it off unless you pass `anchor`, so existing certificates still verify. The `ten` backend is a registry of per-party issuer keys. Each key has `alg` (`EdDSA` or `ES256`) and an optional `key_id`. `issuer_key_id` selects one of that party's keys and is not a key itself. The registered key's `alg` is what verification uses. `issuer_id` is the issuing party. Optional `issuer_party_id` must name that same party. A bare `TrustAnchor` is the one-party case. A `TrustAnchorRegistry` can accept any of a set of backends or require a call to present every one of them. One issuer public key cannot be trusted by two backends. See [DESIGN.md](DESIGN.md).
+
+REST callers that are not MCP put the hop in the `X-CAAR-Hop` header: unpadded base64url of the RFC 8785 hop bytes. `args_digest` is SHA-256 of the raw request body. `encode_hop_header`, `decode_hop_header`, and `verify_request_hop` are the transport-agnostic API. `examples/rest_hop.py` is a one-request sketch.
 
 ## Function calling
 
@@ -158,11 +170,11 @@ A hop's signed `issued_at` must be no older than 300 seconds and no more than 30
 
 ## Production checklist
 
-* **Root key custody.** Load the issuer private key from the encrypted PEM (created atomically with `0o600` permissions by `caar_mcp.keygen`). Do not call `generate_private_key()` on server start. The passphrase is an environment variable; the process still sees the decrypted key in memory after load. An HSM, TPM, or KMS for that root key is still out of scope. The server receipt key is a separate subject key and has the same limit.
+* **Root key custody.** Load the issuer private key from the encrypted PEM (created atomically with `0o600` permissions by `caar_mcp.keygen`). Do not call `generate_private_key()` on server start. The passphrase is an environment variable; the process still sees the decrypted key in memory after load. A remote signer implements `Signer` and is called through the async signing API. The shipped signers are in-process. The server receipt key is a separate subject key and has the same limit.
 
 * **Roles and audience.** Every CapCert requires an explicit `role="server"` or `role="caller"` (`malformed` if absent/invalid, `role_violation` on mismatch). Every hop requires `audience` bound to the target server's `subject_id` so a captured hop cannot be replayed against another server (`audience_mismatch`).
 
-* **Replay store.** `SqliteNonceStore` records nonces in a local SQLite file (WAL, primary key on the nonce, indexed `issued_at`, reusable lock-guarded connection) and rejects a replay after a process restart on that file. `NonceCache` / `MemoryNonceStore` is still RAM only. `verify_hop` refuses a store whose `.window` is shorter than `freshness_window`. Neither store is shared across servers. A shared Redis (or anything like it) is out of scope. The file is only as durable as the disk it sits on, and two processes on one file rely on SQLite's lock, not on a cluster.
+* **Replay store.** `SqliteNonceStore` records nonces in a local SQLite file (WAL, primary key on the nonce, indexed `issued_at`, reusable lock-guarded connection) and rejects a replay after a process restart on that file. `NonceCache` / `MemoryNonceStore` is still RAM only. `AsyncSqliteNonceStore` and `AsyncMemoryNonceStore` keep that contract for `verify_hop_async`. `verify_hop` refuses a store whose `.window` is shorter than `freshness_window`. Neither store is shared across servers. A shared Redis (or anything like it) is out of scope. The file is only as durable as the disk it sits on, and two processes on one file rely on SQLite's lock, not on a cluster.
 
 * **Freshness.** Hops older than 300 seconds are `stale`. Hops more than 30 seconds in the future are `future`. Standalone `verify_receipt` defaults to 60 seconds future skew and 5 minutes age; `CaarClientMiddleware` and `FunctionCaller` pass their configured `max_future_skew` (default 30 seconds). The nonce store only has to keep nonces inside the hop freshness window. CapCert `not_after` is a separate, longer limit (default 24 hours) and uses `capcert_expired` / `capcert_not_yet_valid`. Revocation is a JSON set of cert ids, checked after the signature, code `revoked`.
 
@@ -180,7 +192,7 @@ Details and the deliberate cuts from the v3 draft are in `DESIGN.md`.
 
 ## TypeScript implementation
 
-A wire-compatible TypeScript implementation for Node.js 22+ (with `@modelcontextprotocol/sdk` middleware, plain function calling, signed `caar.tool-manifest/v0` gateway verification, SQLite WAL replay protection, encrypted PKCS#8 PEM keygen, and cross-language Python ↔ TypeScript interoperability tests) lives in [`typescript/`](typescript/README.md).
+A wire-compatible TypeScript implementation for Node.js 22+ (with `@modelcontextprotocol/sdk` middleware, plain function calling, signed `caar.tool-manifest/v0` gateway verification, SQLite WAL replay protection, Ed25519 and ES256 signers, async nonce stores, encrypted PKCS#8 PEM keygen, and cross-language Python ↔ TypeScript interoperability tests) lives in [`typescript/`](typescript/README.md).
 
 ## Security
 

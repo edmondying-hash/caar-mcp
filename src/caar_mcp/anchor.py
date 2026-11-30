@@ -30,15 +30,17 @@ from caar_mcp.errors import (
     CapCertRevoked,
     IssuerPartyMismatch,
     Malformed,
+    UnknownKeyId,
+    UnsupportedAlg,
     RoleViolation,
     ScopeViolation,
 )
-from caar_mcp.keys import load_public_key, public_key_b64u, same_public_key
+from caar_mcp.keys import ALG_ES256, algorithm_of_public_key, load_public_key, public_key_b64u, same_public_key
 from caar_mcp.timeutil import ensure_utc
 
 ANCHOR_TEN = "ten"
 CHAIN_PREFIX = "chain:"
-# Absent ``alg`` on a CapCert means this value. ES256 is a separate signer change.
+# Absent ``alg`` on a CapCert means EdDSA. ES256 must be written explicitly.
 ALG_EDDSA = "EdDSA"
 _CHAIN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
@@ -137,9 +139,9 @@ class PartyIssuerKey:
     """One issuer public key TEN has registered to a party.
 
     TEN is not the issuer. The party signs with this key. ``alg`` defaults to
-    EdDSA and ``key_id`` is optional so a later signer can select among
-    rotation keys without changing this record. Only EdDSA keys are verified
-    in this version.
+    EdDSA and ``key_id`` is optional so a verifier can select among rotation
+    keys. ``alg`` must match the public key (EdDSA or ES256) and is the
+    algorithm verification uses.
     """
 
     party_id: str
@@ -152,17 +154,18 @@ class PartyIssuerKey:
     def __post_init__(self) -> None:
         if not isinstance(self.party_id, str) or not self.party_id:
             raise Malformed("party_id must be a non-empty string")
-        if not isinstance(self.alg, str) or not self.alg:
-            raise Malformed("issuer key alg must be a non-empty string")
-        if self.alg != ALG_EDDSA:
-            raise Malformed("issuer key alg must be EdDSA")
+        if self.alg not in {ALG_EDDSA, ALG_ES256}:
+            raise UnsupportedAlg(f"unsupported alg {self.alg!r}")
         if self.key_id is not None and (not isinstance(self.key_id, str) or not self.key_id):
             raise Malformed("issuer key_id must be a non-empty string")
         if not isinstance(self.revoked, bool):
             raise Malformed("issuer key revoked must be a boolean")
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
-        object.__setattr__(self, "public_key", public_key_b64u(load_public_key(self.public_key)))
+        loaded = load_public_key(self.public_key)
+        if algorithm_of_public_key(loaded) != self.alg:
+            raise Malformed("issuer key alg does not match the public key")
+        object.__setattr__(self, "public_key", public_key_b64u(loaded))
 
 
 @dataclass(frozen=True)
@@ -313,9 +316,15 @@ class TenTrustBackend:
         if key_id is not None:
             matches = [item for item in owned if item.key_id == key_id]
             if not matches:
-                raise IssuerPartyMismatch("issuer key is not registered to this party")
+                if not owned:
+                    raise IssuerPartyMismatch("issuer key is not registered to this party")
+                raise UnknownKeyId(f"unknown issuer_key_id {key_id!r}")
             return matches[0]
         if len(owned) == 1:
+            return owned[0]
+        if self._legacy and owned:
+            # A TrustAnchor with rotation keys still verifies an omitted
+            # issuer_key_id under its primary key only.
             return owned[0]
         if not owned:
             raise IssuerPartyMismatch("issuer key is not registered to this party")
@@ -371,7 +380,7 @@ def _parties_from_anchor(anchor: Any) -> tuple[PartyIssuerKey, ...]:
         party_id=anchor.issuer_id,
         public_key=public_key_b64u(anchor.public_key),
         epoch=anchor.epoch,
-        alg=ALG_EDDSA,
+        alg=algorithm_of_public_key(anchor.public_key),
         key_id=getattr(anchor, "key_id", None),
     )
     extras: list[PartyIssuerKey] = []
@@ -381,7 +390,7 @@ def _parties_from_anchor(anchor: Any) -> tuple[PartyIssuerKey, ...]:
                 party_id=anchor.issuer_id,
                 public_key=public_key_b64u(item.public_key),
                 epoch=anchor.epoch,
-                alg=ALG_EDDSA,
+                alg=algorithm_of_public_key(item.public_key),
                 key_id=item.key_id,
             )
         )

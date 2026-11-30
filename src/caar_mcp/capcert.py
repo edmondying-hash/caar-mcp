@@ -1,8 +1,10 @@
-"""CapCert: an issuer-signed capability certificate bound to an Ed25519 subject key.
+"""CapCert: an issuer-signed capability certificate bound to a subject key.
 
 The signature is verified against the configured trust anchor. A public key
 carried inside the certificate is never the verification key. If the document
-contains ``issuer_public_key``, it must equal the anchor or verification fails.
+contains ``issuer_public_key``, it must equal the selected anchor key or
+verification fails. ``issuer_key_id`` only chooses which anchor key to try.
+``alg`` must match that key. Absent ``alg`` means EdDSA.
 """
 
 from __future__ import annotations
@@ -14,8 +16,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from caar_mcp.anchor import (
     TenTrustBackend,
@@ -35,14 +35,21 @@ from caar_mcp.errors import (
     CapCertRevoked,
     Malformed,
     RoleViolation,
+    UnknownKeyId,
 )
 from caar_mcp.keys import (
+    PublicKey,
+    bind_algorithm,
+    bind_subject_algorithm,
+    is_supported_public_key,
     load_public_key,
     public_key_b64u,
     same_public_key,
     sign_bytes,
+    sign_bytes_async,
     verify_bytes,
 )
+from caar_mcp.signer import as_signer, signature_claims
 from caar_mcp.binding import digest_hex_ok
 from caar_mcp.timeutil import ensure_utc, format_time, parse_time, utc_now
 
@@ -69,26 +76,83 @@ _CAPCERT_REQUIRED = frozenset(
     }
 )
 _CAPCERT_OPTIONAL = frozenset(
-    {"not_after", "expires_at", "issuer_public_key", "anchor", "issuer_party_id"}
+    {
+        "not_after",
+        "expires_at",
+        "issuer_public_key",
+        "anchor",
+        "issuer_party_id",
+        "alg",
+        "subject_alg",
+        "issuer_key_id",
+    }
 )
 _CAPCERT_ALLOWED = _CAPCERT_REQUIRED | _CAPCERT_OPTIONAL
 
 
 @dataclass(frozen=True)
+class TrustAnchorKey:
+    """One issuer public key addressed by ``issuer_key_id`` during rotation."""
+
+    public_key: PublicKey
+    key_id: str
+
+    def __post_init__(self) -> None:
+        if not is_supported_public_key(self.public_key):
+            raise Malformed("trust anchor key must be an Ed25519 or P-256 public key")
+        if not isinstance(self.key_id, str) or not self.key_id:
+            raise Malformed("trust anchor key_id must be a non-empty string")
+
+
+@dataclass(frozen=True)
 class TrustAnchor:
-    """Out-of-band issuer identity. Not read from the certificate."""
+    """Out-of-band issuer identity. Not read from the certificate.
+
+    ``public_key`` is the primary key, used when a CapCert omits
+    ``issuer_key_id``. ``keys`` holds additional rotation keys. A certificate
+    that sets ``issuer_key_id`` verifies under that key only. The id is not
+    itself a key, and verification does not search the other keys.
+    """
 
     issuer_id: str
-    public_key: Ed25519PublicKey
+    public_key: PublicKey
     epoch: int
+    key_id: str | None = None
+    keys: tuple[TrustAnchorKey, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.issuer_id, str) or not self.issuer_id:
             raise Malformed("issuer_id must be a non-empty string")
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
-        if not isinstance(self.public_key, Ed25519PublicKey):
-            raise Malformed("trust anchor public_key must be an Ed25519 public key")
+        if not is_supported_public_key(self.public_key):
+            raise Malformed("trust anchor public_key must be an Ed25519 or P-256 public key")
+        if self.key_id is not None and (not isinstance(self.key_id, str) or not self.key_id):
+            raise Malformed("trust anchor key_id must be a non-empty string")
+        if isinstance(self.keys, str) or not isinstance(self.keys, tuple):
+            raise Malformed("trust anchor keys must be a tuple of TrustAnchorKey")
+        seen: set[str] = set()
+        if self.key_id is not None:
+            seen.add(self.key_id)
+        for item in self.keys:
+            if not isinstance(item, TrustAnchorKey):
+                raise Malformed("trust anchor keys must be TrustAnchorKey values")
+            if item.key_id in seen:
+                raise Malformed("trust anchor key ids must be unique")
+            seen.add(item.key_id)
+
+    def public_key_for(self, key_id: str | None) -> PublicKey:
+        """Select the verification key. ``None`` is the primary key."""
+        if key_id is None:
+            return self.public_key
+        if not isinstance(key_id, str) or not key_id:
+            raise Malformed("issuer_key_id must be a non-empty string")
+        if self.key_id is not None and self.key_id == key_id:
+            return self.public_key
+        for item in self.keys:
+            if item.key_id == key_id:
+                return item.public_key
+        raise UnknownKeyId(f"unknown issuer_key_id {key_id!r}")
 
 
 def _string_set(values: object, *, what: str) -> list[str]:
@@ -101,7 +165,7 @@ def _string_set(values: object, *, what: str) -> list[str]:
 
 def issue_capcert(
     *,
-    issuer_private_key: Ed25519PrivateKey,
+    issuer_private_key: object,
     issuer_id: str,
     subject_id: str,
     subject_public_key: str,
@@ -117,10 +181,106 @@ def issue_capcert(
     cert_id: str | None = None,
     anchor: str | None = None,
     issuer_party_id: str | None = None,
+    include_alg: bool | None = None,
+    issuer_key_id: str | None = None,
 ) -> dict[str, Any]:
     """Sign a CapCert with the issuer key. The subject key is inside the signed body."""
-    if not isinstance(issuer_private_key, Ed25519PrivateKey):
-        raise Malformed("issuer_private_key must be an Ed25519 private key")
+    body = _capcert_body(
+        issuer_private_key=issuer_private_key,
+        issuer_id=issuer_id,
+        subject_id=subject_id,
+        subject_public_key=subject_public_key,
+        epoch=epoch,
+        not_before=not_before,
+        expires_at=expires_at,
+        not_after=not_after,
+        lifetime=lifetime,
+        allowed_tools=allowed_tools,
+        allowed_scopes=allowed_scopes,
+        role=role,
+        tool_digests=tool_digests,
+        cert_id=cert_id,
+        anchor=anchor,
+        issuer_party_id=issuer_party_id,
+        include_alg=include_alg,
+        issuer_key_id=issuer_key_id,
+    )
+    signer = as_signer(issuer_private_key)
+    signed = dict(body)
+    signed["signature"] = sign_bytes(signer, canonicalize(body))
+    return signed
+
+
+async def issue_capcert_async(
+    *,
+    issuer_private_key: object,
+    issuer_id: str,
+    subject_id: str,
+    subject_public_key: str,
+    epoch: int,
+    not_before: datetime,
+    expires_at: datetime | None = None,
+    not_after: datetime | None = None,
+    lifetime: timedelta = DEFAULT_CAPCERT_LIFETIME,
+    allowed_tools: list[str],
+    allowed_scopes: list[str],
+    role: str,
+    tool_digests: dict[str, str] | None = None,
+    cert_id: str | None = None,
+    anchor: str | None = None,
+    issuer_party_id: str | None = None,
+    include_alg: bool | None = None,
+    issuer_key_id: str | None = None,
+) -> dict[str, Any]:
+    """Async ``issue_capcert``. The signer may implement ``sign`` as a coroutine."""
+    body = _capcert_body(
+        issuer_private_key=issuer_private_key,
+        issuer_id=issuer_id,
+        subject_id=subject_id,
+        subject_public_key=subject_public_key,
+        epoch=epoch,
+        not_before=not_before,
+        expires_at=expires_at,
+        not_after=not_after,
+        lifetime=lifetime,
+        allowed_tools=allowed_tools,
+        allowed_scopes=allowed_scopes,
+        role=role,
+        tool_digests=tool_digests,
+        cert_id=cert_id,
+        anchor=anchor,
+        issuer_party_id=issuer_party_id,
+        include_alg=include_alg,
+        issuer_key_id=issuer_key_id,
+    )
+    signer = as_signer(issuer_private_key)
+    signed = dict(body)
+    signed["signature"] = await sign_bytes_async(signer, canonicalize(body))
+    return signed
+
+
+def _capcert_body(
+    *,
+    issuer_private_key: object,
+    issuer_id: str,
+    subject_id: str,
+    subject_public_key: str,
+    epoch: int,
+    not_before: datetime,
+    expires_at: datetime | None,
+    not_after: datetime | None,
+    lifetime: timedelta,
+    allowed_tools: list[str],
+    allowed_scopes: list[str],
+    role: str,
+    tool_digests: dict[str, str] | None,
+    cert_id: str | None,
+    anchor: str | None,
+    issuer_party_id: str | None,
+    include_alg: bool | None,
+    issuer_key_id: str | None,
+) -> dict[str, Any]:
+    signer = as_signer(issuer_private_key)
     if not isinstance(issuer_id, str) or not issuer_id:
         raise Malformed("issuer_id must be a non-empty string")
     if not isinstance(subject_id, str) or not subject_id:
@@ -130,7 +290,7 @@ def issue_capcert(
     if not isinstance(role, str) or role not in VALID_ROLES:
         raise Malformed("CapCert role must be 'caller' or 'server'")
     # Reject a key we cannot load. The bytes are what the signature covers.
-    load_public_key(subject_public_key)
+    subject_key = load_public_key(subject_public_key)
     not_before = ensure_utc(not_before, what="not_before")
     end = _resolve_not_after(not_before, expires_at, not_after, lifetime)
     if end <= not_before:
@@ -167,9 +327,22 @@ def issue_capcert(
         if issuer_party_id != issuer_id:
             raise Malformed("issuer_party_id does not match issuer_id")
         body["issuer_party_id"] = issuer_party_id
-    signed = dict(body)
-    signed["signature"] = sign_bytes(issuer_private_key, canonicalize(body))
-    return signed
+    body.update(
+        signature_claims(
+            signer,
+            include_alg=include_alg,
+            key_id=issuer_key_id,
+            key_id_field="issuer_key_id",
+        )
+    )
+    from caar_mcp.keys import algorithm_of_public_key, ALG_EDDSA
+
+    subject_alg = algorithm_of_public_key(subject_key)
+    if subject_alg != ALG_EDDSA:
+        body["subject_alg"] = subject_alg
+    elif include_alg:
+        body["subject_alg"] = ALG_EDDSA
+    return body
 
 
 def _normalize_digests(digests: object, tools: list[str]) -> dict[str, str]:
@@ -253,6 +426,7 @@ def verify_capcert(
         raise Malformed("CapCert signature is missing")
     body = {key: copy.deepcopy(value) for key, value in cert.items() if key != "signature"}
     _check_shape(body)
+    bind_subject_algorithm(body)
     anchor_id = capcert_anchor_id(body)
     # Re-read keys so a cache that gained an overlapping issuer fails closed.
     registry.assert_exclusive_keys()
@@ -266,7 +440,9 @@ def verify_capcert(
         anchor_key = public_key_b64u(backend.anchor.public_key)
         if echoed is not None and not same_public_key(str(echoed), anchor_key):
             raise CapCertKeyMismatch("issuer_public_key does not match the trust anchor")
-        verify_bytes(backend.anchor.public_key, signature, canonicalize(body), kind="capcert")
+        selected = backend.anchor.public_key
+        bind_algorithm(body, selected)
+        verify_bytes(selected, signature, canonicalize(body), kind="capcert")
         if body["issuer_id"] != backend.anchor.issuer_id:
             raise CapCertKeyMismatch("issuer_id does not match the trust anchor")
         if body["epoch"] != backend.anchor.epoch:
@@ -285,7 +461,9 @@ def verify_capcert(
             now=now,
             cert=body,
         )
-        verify_bytes(load_public_key(verification_key), signature, canonicalize(body), kind="capcert")
+        selected = load_public_key(verification_key)
+        bind_algorithm(body, selected)
+        verify_bytes(selected, signature, canonicalize(body), kind="capcert")
     if revoked is not None and body["cert_id"] in revoked:
         raise CapCertRevoked("CapCert is revoked")
     not_before = parse_time(body["not_before"], what="not_before")
@@ -314,6 +492,14 @@ def _check_shape(body: dict[str, Any]) -> None:
         raise Malformed(f"CapCert is missing required fields: {', '.join(sorted(missing))}")
     if body.get("v") != CAPCERT_VERSION:
         raise Malformed("unsupported CapCert version")
+    if "alg" in body and not isinstance(body["alg"], str):
+        raise Malformed("alg must be a string")
+    if "issuer_key_id" in body:
+        key_id = body["issuer_key_id"]
+        if not isinstance(key_id, str) or not key_id:
+            raise Malformed("issuer_key_id must be a non-empty string")
+    if "subject_alg" in body and not isinstance(body["subject_alg"], str):
+        raise Malformed("subject_alg must be a string")
     for field in ("cert_id", "issuer_id", "subject_id", "subject_public_key"):
         if not isinstance(body.get(field), str) or not body[field]:
             raise Malformed(f"CapCert {field} must be a non-empty string")

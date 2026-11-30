@@ -23,10 +23,19 @@ import {
   CapCertRevoked,
   IssuerPartyMismatch,
   Malformed,
+  UnknownKeyId,
+  UnsupportedAlg,
   RoleViolation,
   ScopeViolation,
 } from "./errors.js";
-import { isEd25519PublicKey, loadPublicKey, publicKeyB64u, samePublicKey } from "./keys.js";
+import {
+  ALG_ES256,
+  algorithmOfPublicKey,
+  isSupportedPublicKey,
+  loadPublicKey,
+  publicKeyB64u,
+  samePublicKey,
+} from "./keys.js";
 import { ensureUtc } from "./timeutil.js";
 
 export const ANCHOR_TEN = "ten";
@@ -73,25 +82,78 @@ export function requireDistinctAnchors(certs: ReadonlyArray<Record<string, unkno
   return new Set(ids);
 }
 
+/** One issuer public key addressed by `issuer_key_id` during rotation. */
+export class TrustAnchorKey {
+  readonly publicKey: KeyObject;
+  readonly keyId: string;
+
+  constructor(publicKey: KeyObject, keyId: string) {
+    if (!isSupportedPublicKey(publicKey)) {
+      throw new Malformed("trust anchor key must be an Ed25519 or P-256 public key");
+    }
+    if (typeof keyId !== "string" || !keyId) {
+      throw new Malformed("trust anchor key_id must be a non-empty string");
+    }
+    this.publicKey = publicKey;
+    this.keyId = keyId;
+    Object.freeze(this);
+  }
+}
+
+export interface TrustAnchorOptions {
+  keyId?: string | null;
+  keys?: readonly TrustAnchorKey[];
+}
+
 /** Out-of-band issuer identity. Not read from the certificate. */
 export class TrustAnchor {
   readonly issuerId: string;
   readonly publicKey: KeyObject;
   readonly epoch: number;
+  readonly keyId: string | null;
+  readonly keys: readonly TrustAnchorKey[];
 
-  constructor(issuerId: string, publicKey: KeyObject, epoch: number) {
+  constructor(
+    issuerId: string,
+    publicKey: KeyObject,
+    epoch: number,
+    options: TrustAnchorOptions = {},
+  ) {
     if (typeof issuerId !== "string" || !issuerId) {
       throw new Malformed("issuer_id must be a non-empty string");
     }
     if (!Number.isInteger(epoch) || epoch < 0) {
       throw new Malformed("epoch must be a non-negative integer");
     }
-    if (!isEd25519PublicKey(publicKey)) {
-      throw new Malformed("trust anchor public_key must be an Ed25519 public key");
+    if (!isSupportedPublicKey(publicKey)) {
+      throw new Malformed("trust anchor public_key must be an Ed25519 or P-256 public key");
+    }
+    const keyId = options.keyId ?? null;
+    if (keyId !== null && !keyId) {
+      throw new Malformed("trust anchor key_id must be a non-empty string");
+    }
+    const keys = options.keys ?? [];
+    if (!Array.isArray(keys)) {
+      throw new Malformed("trust anchor keys must be an array of TrustAnchorKey");
+    }
+    const seen = new Set<string>();
+    if (keyId !== null) {
+      seen.add(keyId);
+    }
+    for (const item of keys) {
+      if (!(item instanceof TrustAnchorKey)) {
+        throw new Malformed("trust anchor keys must be TrustAnchorKey values");
+      }
+      if (seen.has(item.keyId)) {
+        throw new Malformed("trust anchor key ids must be unique");
+      }
+      seen.add(item.keyId);
     }
     this.issuerId = issuerId;
     this.publicKey = publicKey;
     this.epoch = epoch;
+    this.keyId = keyId;
+    this.keys = Object.freeze([...keys]);
     Object.freeze(this);
   }
 }
@@ -156,11 +218,8 @@ export class PartyIssuerKey {
       throw new Malformed("party_id must be a non-empty string");
     }
     const alg = options.alg ?? ALG_EDDSA;
-    if (typeof alg !== "string" || !alg) {
-      throw new Malformed("issuer key alg must be a non-empty string");
-    }
-    if (alg !== ALG_EDDSA) {
-      throw new Malformed("issuer key alg must be EdDSA");
+    if (alg !== ALG_EDDSA && alg !== ALG_ES256) {
+      throw new UnsupportedAlg(`unsupported alg '${String(alg)}'`);
     }
     const keyId = options.keyId ?? null;
     if (keyId !== null && (typeof keyId !== "string" || !keyId)) {
@@ -169,8 +228,12 @@ export class PartyIssuerKey {
     if (!Number.isInteger(epoch) || epoch < 0) {
       throw new Malformed("epoch must be a non-negative integer");
     }
+    const loaded = loadPublicKey(publicKey);
+    if (algorithmOfPublicKey(loaded) !== alg) {
+      throw new Malformed("issuer key alg does not match the public key");
+    }
     this.partyId = partyId;
-    this.publicKey = publicKeyB64u(loadPublicKey(publicKey));
+    this.publicKey = publicKeyB64u(loaded);
     this.epoch = epoch;
     this.alg = alg;
     this.keyId = keyId;
@@ -322,11 +385,17 @@ export class TenTrustBackend implements TrustAnchorBackend {
     if (typeof keyId === "string") {
       const matches = owned.filter((item) => item.keyId === keyId);
       if (matches.length === 0) {
-        throw new IssuerPartyMismatch("issuer key is not registered to this party");
+        if (owned.length === 0) {
+          throw new IssuerPartyMismatch("issuer key is not registered to this party");
+        }
+        throw new UnknownKeyId(`unknown issuer_key_id '${keyId}'`);
       }
       return matches[0]!;
     }
     if (owned.length === 1) {
+      return owned[0]!;
+    }
+    if (this.legacy && owned.length > 0) {
       return owned[0]!;
     }
     if (owned.length === 0) {
@@ -371,18 +440,14 @@ export class TenTrustBackend implements TrustAnchorBackend {
 }
 
 function partiesFromAnchor(anchor: TrustAnchor): PartyIssuerKey[] {
-  const withRotation = anchor as TrustAnchor & {
-    keyId?: string | null;
-    keys?: ReadonlyArray<{ publicKey: KeyObject; keyId: string }>;
-  };
   const primary = new PartyIssuerKey(anchor.issuerId, publicKeyB64u(anchor.publicKey), anchor.epoch, {
-    alg: ALG_EDDSA,
-    keyId: withRotation.keyId ?? null,
+    alg: algorithmOfPublicKey(anchor.publicKey),
+    keyId: anchor.keyId,
   });
-  const extras = (withRotation.keys ?? []).map(
+  const extras = anchor.keys.map(
     (item) =>
       new PartyIssuerKey(anchor.issuerId, publicKeyB64u(item.publicKey), anchor.epoch, {
-        alg: ALG_EDDSA,
+        alg: algorithmOfPublicKey(item.publicKey),
         keyId: item.keyId,
       }),
   );

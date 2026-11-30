@@ -240,3 +240,84 @@ export class SqliteNonceStore implements NonceStore {
     return this._db;
   }
 }
+
+export interface AsyncNonceStore {
+  readonly windowMs?: number;
+  /** Insert `nonce` at `issuedAt`. `false` means it was already stored. */
+  checkAndRecord(nonce: string, issuedAt: Date): Promise<boolean>;
+}
+
+class AsyncMutex {
+  private _chain: Promise<void> = Promise.resolve();
+
+  run<T>(fn: () => T): Promise<T> {
+    const run = this._chain.then(fn, fn);
+    this._chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+}
+
+/** Async in-memory store. A mutex makes check-and-record atomic across tasks. */
+export class AsyncMemoryNonceStore implements AsyncNonceStore {
+  readonly maxEntries: number;
+  readonly windowMs: number;
+  private readonly _sync: MemoryNonceStore;
+  private readonly _mutex = new AsyncMutex();
+
+  constructor(options: MemoryNonceStoreOptions = {}) {
+    this._sync = new MemoryNonceStore(options);
+    this.maxEntries = this._sync.maxEntries;
+    this.windowMs = this._sync.windowMs;
+  }
+
+  get size(): number {
+    return this._sync.size;
+  }
+
+  checkAndRecord(nonce: string, issuedAt: Date): Promise<boolean> {
+    return this._mutex.run(() => this._sync.checkAndRecord(nonce, issuedAt));
+  }
+}
+
+/** Async file-backed store. SQLite calls are serialized on the event loop. */
+export class AsyncSqliteNonceStore implements AsyncNonceStore {
+  readonly path: string;
+  readonly windowMs: number;
+  private readonly _sync: SqliteNonceStore;
+  private readonly _mutex = new AsyncMutex();
+
+  constructor(dbPath: string, options: SqliteNonceStoreOptions = {}) {
+    this._sync = new SqliteNonceStore(dbPath, options);
+    this.path = this._sync.path;
+    this.windowMs = this._sync.windowMs;
+  }
+
+  checkAndRecord(nonce: string, issuedAt: Date): Promise<boolean> {
+    return this._mutex.run(() => this._sync.checkAndRecord(nonce, issuedAt));
+  }
+
+  close(): void {
+    this._sync.close();
+  }
+}
+
+/** Run a sync `NonceStore` from async code. */
+export class SyncNonceStoreAdapter implements AsyncNonceStore {
+  readonly windowMs?: number;
+  private readonly _store: NonceStore;
+  private readonly _mutex = new AsyncMutex();
+
+  constructor(store: NonceStore) {
+    this._store = store;
+    if (typeof store.windowMs === "number") {
+      this.windowMs = store.windowMs;
+    }
+  }
+
+  checkAndRecord(nonce: string, issuedAt: Date): Promise<boolean> {
+    return this._mutex.run(() => this._store.checkAndRecord(nonce, issuedAt));
+  }
+}

@@ -372,6 +372,11 @@ def test_ten_registry_binds_each_capcert_to_the_party_that_owns_the_key() -> Non
     )
     assert verify_capcert(cert, TrustAnchorRegistry([allowed]), NOW)["subject_id"] == "subject"
 
+    from caar_mcp import generate_es256_private_key
+
+    p256 = generate_es256_private_key()
+    es_key = PartyIssuerKey("pty_a", public_key_b64u(p256), epoch=1, alg="ES256", key_id="es-1")
+    assert es_key.alg == "ES256"
     with pytest.raises(Malformed):
         PartyIssuerKey("pty_a", public_key_b64u(party_a), epoch=1, alg="ES256")
     with pytest.raises(Malformed):
