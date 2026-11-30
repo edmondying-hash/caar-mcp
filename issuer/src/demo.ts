@@ -13,6 +13,7 @@ import {
   MemoryNonceStore,
   ScopeViolation,
   ToolPoisoned,
+  certNotAfter,
   issueCapcertAsync,
   signReceiptAsync,
   verifyCapcert,
@@ -29,6 +30,13 @@ import { parseClientPolicy, type ClientPolicy } from "./policy.js";
 export const DEMO_AUDIENCE = "caar-demo-server";
 export const DEMO_CLIENT_ID = "demo";
 export const DEMO_SUBJECT_ID = "demo-caller";
+/**
+ * Lifetime of the demo server's own CapCert. This is not
+ * `CAAR_ISSUER_MAX_TTL_SECONDS`. The process re-issues before this ends.
+ */
+export const DEMO_SERVER_CERT_TTL_MS = 60 * 60 * 1000;
+/** Re-issue when the server cert is this close to `not_after`, or already invalid. */
+export const DEMO_SERVER_CERT_RENEW_BEFORE_MS = 5 * 60 * 1000;
 
 export function echoTool(args: Record<string, unknown>): { text: string } {
   if (Object.keys(args).length !== 1 || !Object.prototype.hasOwnProperty.call(args, "text")) {
@@ -112,7 +120,8 @@ export interface DemoToolInfo {
 
 export interface DemoState {
   readonly audience: string;
-  readonly serverCert: CapCert;
+  /** Current server CapCert, re-issued when it is near expiry or already invalid. */
+  serverCapcert(): Promise<CapCert>;
   readonly tools: readonly DemoToolInfo[];
   readonly hopHeader: string;
   manifest(): Promise<ToolManifest>;
@@ -129,7 +138,8 @@ export async function createDemoState(options: {
   epoch: number;
   issuer: SyncSigner;
   anchor: TrustAnchorRegistry;
-  maxTtlSeconds: number;
+  /** Test clock. Production uses the wall clock. */
+  now?: () => Date;
 }): Promise<DemoState> {
   const registry = new FunctionRegistry();
   registry.register(echoTool, {
@@ -156,76 +166,122 @@ export async function createDemoState(options: {
     time: registry.digest("time"),
   };
   const serverSigner = new Ed25519Signer(null, "demo-server");
-  const ttlSeconds = Math.min(86_400, options.maxTtlSeconds);
-  const notBefore = new Date(Math.floor(Date.now() / 1000) * 1000);
-  const notAfter = new Date(notBefore.getTime() + ttlSeconds * 1000);
-  const serverCert = await issueCapcertAsync({
-    issuerPrivateKey: options.issuer,
-    issuerId: options.partyId,
-    issuerPartyId: options.partyId,
-    subjectId: DEMO_AUDIENCE,
-    subjectPublicKey: serverSigner.publicKeyB64u(),
-    epoch: options.epoch,
-    notBefore,
-    notAfter,
-    allowedTools: ["add", "echo", "time"],
-    allowedScopes: ["demo.add", "demo.echo", "demo.time"],
-    toolDigests: digests,
-    role: "server",
-    anchor: "ten",
-    includeAlg: true,
-    issuerKeyId: options.issuer.keyId,
-  });
+  const clock = options.now ?? ((): Date => new Date());
+
+  async function issueServerCert(at: Date): Promise<CapCert> {
+    const notBefore = new Date(Math.floor(at.getTime() / 1000) * 1000);
+    const notAfter = new Date(notBefore.getTime() + DEMO_SERVER_CERT_TTL_MS);
+    return issueCapcertAsync({
+      issuerPrivateKey: options.issuer,
+      issuerId: options.partyId,
+      issuerPartyId: options.partyId,
+      subjectId: DEMO_AUDIENCE,
+      subjectPublicKey: serverSigner.publicKeyB64u(),
+      epoch: options.epoch,
+      notBefore,
+      notAfter,
+      allowedTools: ["add", "echo", "time"],
+      allowedScopes: ["demo.add", "demo.echo", "demo.time"],
+      toolDigests: digests,
+      role: "server",
+      anchor: "ten",
+      includeAlg: true,
+      issuerKeyId: options.issuer.keyId,
+    });
+  }
+
+  let serverCert = await issueServerCert(clock());
+  let renewing: Promise<CapCert> | null = null;
+  let cached: { at: number; certId: string; manifest: ToolManifest } | null = null;
+
+  function dueForRenewal(cert: CapCert, at: Date): boolean {
+    try {
+      verifyCapcert(cert, options.anchor, { now: at, expectedRole: "server" });
+    } catch {
+      return true;
+    }
+    const end = certNotAfter(cert as unknown as Record<string, unknown>).getTime();
+    return at.getTime() + DEMO_SERVER_CERT_RENEW_BEFORE_MS >= end;
+  }
+
+  async function currentCert(): Promise<CapCert> {
+    if (renewing !== null) {
+      return renewing;
+    }
+    const at = clock();
+    if (!dueForRenewal(serverCert, at)) {
+      return serverCert;
+    }
+    const pending = (async (): Promise<CapCert> => {
+      try {
+        const cert = await issueServerCert(at);
+        serverCert = cert;
+        cached = null;
+        return cert;
+      } catch {
+        throw new HttpError(503, "unavailable", "demo server certificate could not be renewed");
+      }
+    })();
+    renewing = pending;
+    try {
+      return await pending;
+    } finally {
+      if (renewing === pending) {
+        renewing = null;
+      }
+    }
+  }
+
   const tools: DemoToolInfo[] = [
     { name: "echo", scope: "demo.echo", digest: digests.echo, input_schema: ECHO_SCHEMA },
     { name: "time", scope: "demo.time", digest: digests.time, input_schema: TIME_SCHEMA },
     { name: "add", scope: "demo.add", digest: digests.add, input_schema: ADD_SCHEMA },
   ];
   const nonces = new MemoryNonceStore({ maxEntries: 10_000 });
-  let cached: { at: number; manifest: ToolManifest } | null = null;
 
   return {
     audience: DEMO_AUDIENCE,
-    serverCert,
+    serverCapcert: currentCert,
     tools,
     hopHeader: HOP_HEADER,
     async manifest() {
-      const now = Date.now();
-      if (cached !== null && now - cached.at < 5 * 60 * 1000) {
+      const cert = await currentCert();
+      const at = clock();
+      if (cached !== null && cached.certId === cert.cert_id && at.getTime() - cached.at < 5 * 60 * 1000) {
         return cached.manifest;
       }
+      const remaining = certNotAfter(cert as unknown as Record<string, unknown>).getTime() - at.getTime();
       const manifest = await signToolManifestAsync({
         privateKey: serverSigner,
-        capcert: serverCert,
+        capcert: cert,
         anchor: options.anchor,
         registry,
         serviceId: DEMO_AUDIENCE,
-        ttlMs: 60 * 60 * 1000,
+        now: at,
+        ttlMs: Math.max(1_000, Math.min(DEMO_SERVER_CERT_TTL_MS, remaining - 1_000)),
       });
-      cached = { at: now, manifest };
+      cached = { at: at.getTime(), certId: cert.cert_id, manifest };
       return manifest;
     },
     async call(header, body) {
       if (body.length > 4_096) {
         throw new HttpError(413, "body_too_large", "request body is too large");
       }
-      try {
-        verifyCapcert(serverCert, options.anchor, { now: new Date(), expectedRole: "server" });
-      } catch {
-        throw new HttpError(503, "unavailable", "demo server certificate is not valid");
-      }
+      const cert = await currentCert();
+      const at = clock();
       const verified = verifyRequestHop(header, {
         body,
         anchor: options.anchor,
         nonceCache: nonces,
         expectedAudience: DEMO_AUDIENCE,
+        now: at,
       });
       const spec = registry.get(verified.toolName);
       const live = registry.digest(verified.toolName);
       if (verified.toolDigest !== live) {
         throw new ToolPoisoned("hop tool_digest does not match the live tool");
       }
-      const pinned = serverCert.tool_digests[verified.toolName];
+      const pinned = cert.tool_digests[verified.toolName];
       if (pinned !== live) {
         throw new ToolPoisoned("live tool does not match the server CapCert tool digest");
       }
@@ -254,12 +310,13 @@ export async function createDemoState(options: {
       };
       const receipt = await signReceiptAsync({
         privateKey: serverSigner,
-        serverSubjectPublicKey: serverCert.subject_public_key,
-        serverCertId: serverCert.cert_id,
+        serverSubjectPublicKey: cert.subject_public_key,
+        serverCertId: cert.cert_id,
         hop: verified,
         result: wire,
+        now: at,
       });
-      return { tool: verified.toolName, result, receipt, serverCapcert: serverCert };
+      return { tool: verified.toolName, result, receipt, serverCapcert: cert };
     },
   };
 }

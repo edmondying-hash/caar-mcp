@@ -65,6 +65,7 @@ export async function startFixture(options: {
   activeKeyId?: string;
   store?: Store;
   keys?: KeySet;
+  maxTtlSeconds?: number;
 } = {}): Promise<Fixture> {
   const { ed, p256, retired } = options.keys ?? makeKeys();
   const activeKeyId = options.activeKeyId ?? "ed-1";
@@ -102,7 +103,7 @@ export async function startFixture(options: {
     },
     demoTools: options.demoTools === true,
     trustProxy: false,
-    maxTtlSeconds: 86_400,
+    maxTtlSeconds: options.maxTtlSeconds ?? 86_400,
     notBeforeSkewSeconds: 60,
     revocationListCap: 100,
     storeKind: "memory",

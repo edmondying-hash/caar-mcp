@@ -85,6 +85,8 @@ node dist/index.js
 
 `CAAR_ISSUER_DEMO_CLIENT_KEY` seeds client id `demo` with subject `demo-caller`, tools `echo`/`time`/`add`, scopes `demo.echo`/`demo.time`/`demo.add`, any subject key (possession is still proved), and a max TTL of 10 minutes. Production refuses to start if this variable or `CAAR_ISSUER_DEMO_TOOLS` is set.
 
+The demo server's own CapCert lasts one hour and is re-issued before it expires, including after the process has been up longer than that. That lifetime does not follow `CAAR_ISSUER_MAX_TTL_SECONDS`. Caller certificates from `POST /v1/capcerts` still do. Production mode does not mount these routes.
+
 ```bash
 ISSUER_URL=http://127.0.0.1:8080 API_KEY="$CAAR_ISSUER_DEMO_CLIENT_KEY" \
   npx tsx examples/demo-call.ts
