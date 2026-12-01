@@ -2,7 +2,7 @@
 
 Prototype library (v0.5) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **signed hop envelopes**, and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function. Signatures are Ed25519 by default. ES256 (P-256, low-S) is available through the same `Signer` interface. A verifier can use more than one trust-anchor backend.
 
-White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md).
+White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md). SOP-governed AI ERP framework papers: [docs/erp/](docs/erp/).
 
 This is a v0.5 research prototype, not audited. Report a vulnerability privately; see [SECURITY.md](SECURITY.md).
 
