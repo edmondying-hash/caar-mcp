@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>SOP-Governed ERP — Architecture and First Milestone</title>
+<style>
+@page { size: Letter; margin: 0.64in 0.68in 0.62in 0.68in;
+  @top-left { content: "SOP-Governed Composable ERP · Architecture & Milestone 1"; font: 8.5pt "IBM Plex Sans"; color: #7a8696; }
+  @top-right { content: "Draft v0.2 for Edmond Ying · 30 Nov 2026"; font: 8.5pt "IBM Plex Sans"; color: #7a8696; }
+  @bottom-right { content: counter(page) " / " counter(pages); font: 8.5pt "IBM Plex Sans"; color: #7a8696; } }
+@page :first { @top-left { content: none; } @top-right { content: none; } }
+html { font-family: "IBM Plex Sans", sans-serif; font-size: 9.2pt; line-height: 1.34; color: #1b2430; }
+h1 { font-size: 24pt; line-height: 1.15; margin: 0 0 6pt; color: #0f4c81; font-weight: 700; }
+h2 { font-size: 14pt; color: #0f4c81; margin: 11pt 0 4pt; padding-bottom: 3pt; border-bottom: 1.5px solid #d6dee8; break-after: avoid; }
+h3 { font-size: 10.8pt; margin: 9pt 0 3pt; color: #1b2430; break-after: avoid; }
+p { margin: 0 0 6pt; } ul, ol { margin: 0 0 7pt; padding-left: 16pt; } li { margin-bottom: 2.5pt; }
+code, pre { font-family: "IBM Plex Mono", monospace; font-size: 7.9pt; }
+code { background: #f1f3f6; padding: 0 2pt; border-radius: 2pt; }
+pre { background: #f6f8fa; border: 1px solid #e1e6ec; border-left: 3px solid #0f4c81; padding: 6pt 8pt; line-height: 1.32; white-space: pre-wrap; break-inside: auto; orphans: 4; widows: 4; margin: 4pt 0 8pt; }
+table { border-collapse: collapse; width: 100%; margin: 4pt 0 9pt; font-size: 8.3pt; }
+tr { break-inside: avoid; }
+th, td { border: 1px solid #d6dee8; padding: 2.8pt 4.5pt; vertical-align: top; text-align: left; }
+th { background: #eef3f9; color: #0f4c81; font-weight: 600; }
+figure { margin: 6pt 0 10pt; break-inside: avoid; text-align: center; }
+figure img { width: 86%; }
+figcaption { font-size: 8.6pt; color: #5b6675; margin-top: 3pt; }
+.lead { font-size: 11.2pt; color: #33404f; }
+.meta { color: #5b6675; font-size: 9.4pt; margin-bottom: 14pt; }
+.box { border: 1px solid #c9d6e6; background: #f3f7fc; border-radius: 4pt; padding: 7pt 10pt; margin: 6pt 0 10pt; break-inside: avoid; }
+.box.warn { border-color: #e8c3bf; background: #fcf3f2; }
+.box h3 { margin-top: 0; }
+.tag { display: inline-block; font-size: 8pt; font-weight: 600; padding: 0 4pt; border-radius: 3pt; background: #e8f0f8; color: #0f4c81; }
+.small { font-size: 8.8pt; color: #5b6675; }
+.pb { break-before: page; }
+.toc { columns: 3; column-gap: 18pt; font-size: 8.8pt; margin: 8pt 0 12pt; }
+.toc div { margin-bottom: 2pt; }
+</style></head><body>
+
+<h1>SOP-Governed Composable ERP<br><span style="font-weight:400;font-size:17pt;color:#33404f">Architecture and First Milestone</span></h1>
+<div class="meta">Prepared for Edmond Ying (architect) · Draft v0.2 (revised: composable framework, clearing model, gated GUI boundary) · 30 November 2026 · Audience: architect first, later engineers and investors</div>
+
+<p class="lead">This document proposes an ERP that is a <b>composable framework</b>: a governance and clearing layer, not one more system of record for everything. An enterprise decides which app handles which function for which department (app A for accounting, app B for PDM, app C for CRM), whether that app is Odoo, QuickBooks, Salesforce or an in-house app built to fill a gap; all are treated identically. The ERP contributes three things: a <b>central clearing record</b> of every transaction in every linked app (objects in a graph, money in a SQL ledger beside it), <b>declared standard operating procedures (SOPs)</b> that decide whether a transaction may clear, and <b>one gate</b>, authenticated with CAAR-MCP, through which every connector, agent, module, query and trading partner passes. Every decision produces a signed receipt.</p>
+
+<div class="box"><h3>Decisions proposed in this document</h3>
+<ol>
+<li><b>Compose, clear, don't own.</b> Each function is assigned to an app of record in a declarative <b>App Registry</b>. Every linked app exposes a CAAR-MCP-wrapped API or MCP server, because the primary users are AI agents. Every transaction in every app clears into the central graph and ledger, and reporting comes from that consolidated record (§3, §8).</li>
+<li><b>Rule format: SOP-YAML with CEL expressions.</b> A small, versioned YAML envelope (scope, facts, effective dates, outcome, explanation, tests) around conditions written in the Common Expression Language. Cedar, OPA/Rego and a custom DSL were considered; reasons in §5.7.</li>
+<li><b>Store: PostgreSQL with Apache AGE as the clearing graph, beside a SQL clearing ledger from which the books are derived.</b> Graph, cleared transactions and postings commit in one ACID transaction (§9, §10).</li>
+<li><b>Verification is an SOP decision.</b> Propose-then-commit is a pattern the company's SOP switches on or off per source, channel, amount or customer, for human and AI sources alike. Scopes such as <code>orders.draft</code> and <code>orders.commit</code> are assigned per SOP (§11).</li>
+<li><b>Air gap with gates.</b> App GUIs sit outside the gate. Only an app's connector, holding a narrowly scoped CapCert, writes clearing records. Each function runs <code>GATED</code> (checked before) or <code>RECONCILED</code> (checked after); high-risk functions can be forced through the gate (§7).</li>
+<li><b>Start narrow:</b> the logon order-entry domain is tenant #1. Milestone 1 links one third-party app and one in-house gap app; allocation and AP follow (§15).</li>
+</ol></div>
+
+<div class="toc">
+<div>1 Why not another monolith</div><div>2 Principles</div><div>3 Composable architecture and App Registry</div>
+<div>4 Core model: clearing records and ontology</div><div>5 SOP engine and rule format</div><div>6 The policy gate</div>
+<div>7 Gated GUI boundary (“air gap with gates”)</div><div>8 Query governance and reporting</div><div>9 Graph database choice</div>
+<div>10 Clearing ledger, books and consistency</div><div>11 Ingestion and verification</div><div>12 Connectors and tools</div>
+<div>13 Inter-company EDI via TEN</div><div>14 Audit, security, multi-tenancy</div><div>15 Milestone 1 plan</div>
+<div>16 Risks and open questions</div><div>Appendix: research notes</div>
+</div>
+
+<h2>1. Why not another monolith</h2>
+<p>The paused Genero/Informix rewrite exposed the core problem: purchasing, sales orders, AP, allocation and reporting were expressed as hundreds of screens, and each screen carried its own fragment of business logic. A credit check lives in the order screen, a slightly different one in the EDI import, and a third in a batch job. Changing the policy means finding every copy. Mega-suites (SAP, NetSuite, Dynamics 365) solve this with configuration on top of very large codebases; the logic is still owned by the platform and expressed in the platform's terms.</p>
+<p>The alternative proposed here is to make the <i>rules</i> the product. Screens, agents, imports and integrations become thin callers. If a rule changes, it changes once, in a versioned SOP, and every path picks it up because every path goes through the same gate.</p>
+<p>The second lesson is not to reinvent wheels. Good accounting, CRM, PDM and order-management apps already exist, and every enterprise already runs some of them. The ERP therefore does not try to replace them. It links them, governs what they may do to shared records, and keeps the one consolidated, signed record of what actually happened across all of them. Where no suitable app exists, the enterprise builds a small in-house gap app that joins on exactly the same terms. An enterprise that prefers to build every app itself can; the framework does not care who wrote an app, only that it speaks CAAR-MCP and obeys the SOPs.</p>
+
+<figure><img src="diagrams/01-system-overview.svg" style="width:72%"><figcaption>Figure 1. Inside the gate. Callers never touch storage; the gate verifies, decides and signs; the clearing service is the only writer of clearing records.</figcaption></figure>
+
+<h2>2. Principles</h2>
+<table>
+<tr><th style="width:26%">Principle</th><th>What it means in practice</th></tr>
+<tr><td><b>No screens-as-logic</b></td><td>UI code may format, prompt and prefill. It may not decide. A UI that hides a button is a convenience; the gate is the control. Deleting every screen must not weaken any control.</td></tr>
+<tr><td><b>Rules as data</b></td><td>SOPs are documents: versioned, signed, effective-dated, testable, diffable, and themselves changed through the gate (scope <code>sop.publish</code>, four-eyes).</td></tr>
+<tr><td><b>One policy gate for every caller</b></td><td>UI actions, agent tool calls, module-to-module calls, ad hoc queries and partner messages all arrive as CAAR-MCP hops and are evaluated against the same SOP bundle. There is no internal “trusted” path.</td></tr>
+<tr><td><b>A signed receipt per decision</b></td><td>Allow, approve-required and deny all produce a receipt naming the caller, action, SOP bundle hash, facts hash, outcome and reasons, signed by the gate and chained per tenant.</td></tr>
+<tr><td><b>Verification is an SOP decision</b></td><td>Whether a draft or import must be verified before commit, and by whom, is set by the company's SOP for every source, human or AI. Propose-then-commit is a configurable pattern, not a rule about AI.</td></tr>
+<tr><td><b>Clear everything; derive the books</b></td><td>Every transaction in every linked app is recorded once in the central clearing record. Balances and quantities are derived from cleared transactions in the SQL ledger, never computed from the graph or from a projection when a decision depends on them.</td></tr>
+<tr><td><b>Compose, don't rebuild</b></td><td>Third-party and in-house apps are linked through the same connector contract and the same registry entry. Replacing Odoo or QuickBooks is a new connector and a registry change, not a refactor.</td></tr>
+<tr><td><b>GUIs are untrusted until gated</b></td><td>Humans may keep using each app's own GUI, but nothing done there reaches the clearing record without passing the gate through that app's connector.</td></tr>
+</table>
+
+<h2>3. Composable architecture and App Registry</h2>
+<h3>3.1 Apps of record around a clearing core</h3>
+<p>The enterprise maps each <b>function</b> (order entry, order management, accounting, PDM, CRM…) for each <b>department</b> to exactly one <b>app of record</b>. Apps sit around the gate; the clearing graph and ledger sit inside it. Agents, modules, dashboards and trading partners reach shared data only through the gate. App GUIs remain available to people, but they sit outside the gate and can change only their own app's local data.</p>
+<figure><img src="diagrams/07-composable.svg" style="width:80%"><figcaption>Figure 2. Composable architecture. Apps of record (third-party or in-house, treated identically) connect only through CAAR-MCP connectors. GUIs are outside the trust boundary.</figcaption></figure>
+<h3>3.2 What every linked app must provide</h3>
+<ul>
+<li><b>A connector</b> that is a CAAR-MCP-wrapped API or MCP server (agents are the primary users), implementing the connector contract in §12.</li>
+<li><b>A narrowly scoped CapCert</b> for that connector: it may write clearing records only for the record types the registry says the app owns, and read only what its functions need.</li>
+<li><b>A change feed</b>: webhooks, a change stream, or a <code>changes_since</code> poll, so that edits made in the app's own GUI re-enter through the connector (§7).</li>
+<li><b>A declared mode</b> per function: <code>GATED</code> or <code>RECONCILED</code>.</li>
+<li><b>In-house gap apps follow the same protocol.</b> They get no shortcut to the database, so they stay interoperable and auditable, and could later be swapped for a third-party app (or the reverse) without changing anything else.</li>
+</ul>
+<h3>3.3 App Registry (declarative)</h3>
+<p>The registry is SOP-governed data in the same SOP-YAML style. It is published through the gate (<code>registry.publish</code>, four-eyes), and the CapCert issuer's per-client policy for each connector is generated from it, so a connector physically cannot obtain scopes for record types it does not own.</p>
+<pre style="break-inside: auto">registry: logon
+version: 4
+effective: { from: 2027-01-01 }
+apps:
+  order-intake:
+    kind: in_house                   # in_house | third_party: treated identically
+    connector: { endpoint: mcp://intake.logon.internal, subject: conn.order-intake }
+  odoo-sales:
+    kind: third_party                # Odoo Sales
+    connector: { endpoint: mcp://odoo.logon.internal, subject: conn.odoo-sales }
+    change_feed: { primary: webhook, backstop: { poll: changes_since, every: 5m } }
+  quickbooks:
+    kind: third_party                # QuickBooks Online
+    connector: { endpoint: mcp://qbo.logon.internal, subject: conn.quickbooks }
+    change_feed: { primary: change_data_capture, backstop: { poll: changes_since, every: 15m } }
+functions:
+  - function: sales.order_capture    # multimodal intake: a gap no linked app covers
+    departments: [sales, customer_service]
+    app: order-intake
+    mode: GATED                      # checked before anything changes
+    owns: [SalesOrderDraft]
+    scopes: [orders.draft, orders.commit]      # who may use which: per SOP (§11)
+  - function: sales.order_management
+    departments: [sales]
+    app: odoo-sales
+    mode: RECONCILED                 # GUI edits captured, checked afterwards
+    owns: [SalesOrder, SalesOrderLine]
+    scopes: [clear:SalesOrder, clear:SalesOrderLine, read:Customer, read:Item, read:PriceList]
+    high_risk:
+      - { action: price.override, require: gate_initiated }       # GUI display-only
+  - function: accounting.ar_ap_gl
+    departments: [finance]
+    app: quickbooks
+    mode: RECONCILED
+    owns: [Invoice, Payment, Bill, Vendor]
+    scopes: [clear:Invoice, clear:Payment, clear:Bill, clear:Vendor, read:SalesOrder]
+    high_risk:
+      - { action: payment.release, require: { second_approver: outside_app } }
+      - { action: vendor.bank_details.change, require: gate_initiated }
+records:
+  Customer:
+    owner: odoo-sales
+    attribute_owners: { credit_limit: erp, tax_id: quickbooks }   # erp = gate actions only
+    precedence: [erp, odoo-sales, quickbooks]   # attributes with no owner
+    match_keys: [customer_no, tax_id]           # cross-app identity resolution
+    on_conflict: exception                      # exception | owner_wins | latest_wins
+  SalesOrder:
+    owner: odoo-sales
+    created_via: order-intake                   # intake commits; odoo-sales then owns
+    on_conflict: owner_wins</pre>
+<p>Rules of the registry: one owner per record type (and optionally per attribute); a non-owner app's differing value never overwrites the owner's, it triggers the declared conflict rule; <code>erp</code>-owned attributes such as credit limits change only through gate actions; and every function names its mode. Changing an app of record is a new registry version, effective-dated like any SOP.</p>
+
+<h2>4. Core model: clearing records, ontology, versioning</h2>
+<h3>4.1 Business objects in the clearing graph</h3>
+<p>The graph is the map of the business: who the customers are, what they ordered, which items, which warehouses, which suppliers and purchase orders feed which allocations. Relationships are first-class because most ERP questions are relationship questions: “which open orders are affected if this PO slips?”, “which customers share this ship-to?”, “which SOP version governed this invoice?”.</p>
+<figure><img src="diagrams/02-object-graph.svg" style="width:72%"><figcaption>Figure 3. Illustrative ontology fragment for the logon tenant. Green: graph objects. Brown: ledger-held balance referenced by id. Blue dashed: governance edge to the SOP version recorded on the receipt.</figcaption></figure>
+
+<h3>4.2 The cleared record</h3>
+<p>Every object or transaction that clears carries the same envelope, whichever app it came from. The <b>stable cross-app ID</b> is minted by the ERP the first time a record clears; app-local IDs hang off it as <code>KNOWN_AS</code> edges, so “customer 4711 in Odoo” and “customer C-88 in QuickBooks” resolve to one node. Identity resolution uses the registry's <code>match_keys</code>; an ambiguous match goes to the exceptions queue rather than guessing.</p>
+<pre>erp_id: so_01JD8Q6Y3M4T7Z5RXK2N9V0B1C   # stable cross-app ID (ULID), never reused
+type: SalesOrder
+owning_app: odoo-sales
+known_as:
+  - { app: odoo-sales,   local_id: "S00412" }
+  - { app: order-intake, local_id: "INT-2291" }
+source_event: { app: odoo-sales, event_id: "wh-7f3a…", observed_at: 2027-01-14T15:02:11Z }
+version: 3                                     # increments on every cleared change
+precedence_applied: owner_wins
+receipt: rcpt_01JD8Q70…                        # signed gate decision that cleared this version</pre>
+
+<h3>4.3 Ontology as declared schema</h3>
+<p>Object types are declared in YAML files in the same repository as the SOPs, not inferred from data. Each type declares properties (type, unit, nullability), relationships (target type, cardinality), <b>ownership</b> (graph-owned attribute vs ledger-owned balance, so nobody stores a balance in the graph), and <b>classification</b> (e.g. <code>pii</code>, <code>financial</code>, <code>pricing</code>) used by read rules in §8.</p>
+<pre>type: Customer
+version: 1.2.0
+key: customer_no
+properties:
+  name:          { type: string, required: true, class: [pii] }
+  credit_limit:  { type: money, currency_from: currency, class: [financial], temporal: true }
+  tier:          { type: enum, values: [strategic, standard, cod] }
+  status:        { type: enum, values: [active, hold, closed] }
+relationships:
+  HAS_SHIP_TO:   { to: ShipTo, card: "1..*" }
+  BILLED_IN:     { to: ARAccount, card: "1", owner: ledger }   # balance lives in SQL
+</pre>
+<h3>4.4 Versioning</h3>
+<ul>
+<li><b>Schema versions</b> use semver. Additive changes are minor; renames and type changes are major and ship with a migration plus SOP compatibility checks (the SOP test suite runs against the new schema before publish).</li>
+<li><b>Temporal attributes</b> (credit limits, prices, terms) are stored as effective-dated versions (<code>valid_from</code>/<code>valid_to</code>) so a rule can be evaluated “as of” the business date of a transaction and re-evaluated later with the same answer.</li>
+<li><b>Object versions</b>: every committed change increments an object version number; decisions record the versions of the facts they read (§10).</li>
+</ul>
+
+<h2>5. SOP engine and rule format</h2>
+<h3>5.1 Shape of an SOP</h3>
+<p>An SOP is a YAML document with a fixed envelope. The envelope carries everything that should not be buried in an expression: which action it governs, which facts it may read, when it is effective, what happens on failure and how to explain it. Conditions themselves are CEL expressions. Facts come from a <b>fact catalog</b> of named, parameterised reads registered by engineers (graph or ledger); an SOP cannot run arbitrary queries, which keeps evaluation bounded and lets the gate snapshot exactly what was read.</p>
+<p><b>Money and quantities are integers in minor units</b> (cents, or quantity × 1000). CEL has <code>int</code>, <code>uint</code> and <code>double</code> but no decimal type, and floating point has no place in a credit check. The fact catalog converts at the boundary.</p>
+
+<h3>5.2 Example: order credit limit</h3>
+<pre>sop: sales.order.credit_limit
+version: 3
+effective: { from: 2027-01-01 }            # business date, inclusive; open-ended
+tenant: logon
+applies_to: { action: orders.commit, object: SalesOrder }
+facts:
+  customer:    graph.customer(id: input.order.customer_id)          # as-of business date
+  open_ar:     ledger.ar_open_balance_minor(customer: input.order.customer_id)
+  open_orders: ledger.uninvoiced_order_total_minor(customer: input.order.customer_id)
+when: input.order.payment_terms != "PREPAID"
+require: >
+  facts.customer.status == "active" &&
+  facts.open_ar + facts.open_orders + input.order.total_minor <= facts.customer.credit_limit_minor
+on_fail:
+  outcome: require_approval                 # deny | require_approval | warn
+  approver_scope: credit.override
+  explain: "Credit limit {facts.customer.credit_limit_minor|money} would be exceeded:
+            AR {facts.open_ar|money} + open orders {facts.open_orders|money}
+            + this order {input.order.total_minor|money}"
+tests:
+  - name: within limit
+    input: { order: { customer_id: C1, payment_terms: NET30, total_minor: 50000 } }
+    facts: { customer: { status: active, credit_limit_minor: 1000000 }, open_ar: 400000, open_orders: 0 }
+    expect: allow
+  - name: over limit needs approval
+    input: { order: { customer_id: C1, payment_terms: NET30, total_minor: 700000 } }
+    facts: { customer: { status: active, credit_limit_minor: 1000000 }, open_ar: 400000, open_orders: 0 }
+    expect: { outcome: require_approval, explain_contains: "would be exceeded" }</pre>
+
+<h3>5.3 Example: AP three-way match</h3>
+<p><code>for_each</code> evaluates the requirement per line so the explanation names the failing line rather than “the invoice failed”.</p>
+<pre>sop: ap.invoice.three_way_match
+version: 1
+effective: { from: 2027-03-01 }
+applies_to: { action: ap.invoice.approve_for_payment, object: APInvoice }
+params: { price_tolerance_bp: 100, qty_tolerance: 0 }      # 1.00 %, exact qty
+facts:
+  po:       graph.purchase_order(id: input.invoice.po_id)            # lines keyed by po_line id
+  received: ledger.received_qty_by_po_line(po: input.invoice.po_id)  # map po_line -> qty x1000
+  billed:   ledger.billed_qty_by_po_line(po: input.invoice.po_id, exclude: input.invoice.id)
+for_each: { item: l, in: input.invoice.lines }
+require: >
+  l.po_line in facts.po.lines &&
+  l.qty <= facts.received[l.po_line] - facts.billed[l.po_line] + params.qty_tolerance &&
+  l.unit_price_minor * 10000 <= facts.po.lines[l.po_line].unit_price_minor * (10000 + params.price_tolerance_bp)
+on_fail:
+  outcome: deny
+  explain: "Line {l.line_no}: invoiced {l.qty|qty} @ {l.unit_price_minor|money}; PO {facts.po.lines[l.po_line].unit_price_minor|money},
+            received {facts.received[l.po_line]|qty}, already billed {facts.billed[l.po_line]|qty}"</pre>
+
+<h3>5.4 Example: allocation priority (a ranking SOP)</h3>
+<p>Not every SOP is allow/deny. Allocation needs an <i>order</i>. A <code>kind: rank</code> SOP declares eligibility and sort keys; a small deterministic allocator (engine code, not rule code) fills demand in that order. A companion guard SOP on <code>allocation.commit</code> enforces the invariant that nothing is over-allocated.</p>
+<pre>sop: inventory.allocation.priority
+kind: rank
+version: 2
+effective: { from: 2027-02-01 }
+applies_to: { action: allocation.run, object: AllocationBatch }
+facts:
+  demand: graph.open_order_lines(warehouse: input.warehouse_id, item_in: input.items)
+candidates: facts.demand
+eligible: >
+  c.customer.status == "active" && !c.customer.credit_hold && c.ship_by >= input.run_date
+order_by:
+  - { key: "c.customer.tier == 'strategic' ? 0 : (c.customer.tier == 'standard' ? 1 : 2)", dir: asc }
+  - { key: c.promised_date, dir: asc }
+  - { key: c.entered_at,    dir: asc }      # final tiebreak must be total and stable
+explain_ineligible: "Line {c.order_no}/{c.line_no} skipped: {c.customer.credit_hold ? 'credit hold' : 'inactive or past ship-by'}"</pre>
+
+<h3>5.5 Evaluation semantics</h3>
+<ul>
+<li><b>Selection.</b> For a request, the engine selects every published SOP whose <code>tenant</code>, <code>action</code> and <code>object</code> match and whose effective window contains the transaction's <b>business date</b>. The evaluation time is recorded separately; both appear on the receipt.</li>
+<li><b>Default deny.</b> An action with no SOP bundle registered is denied. CapCert scope is necessary but never sufficient.</li>
+<li><b>Combination.</b> Outcomes combine by severity: <code>deny</code> &gt; <code>require_approval</code> &gt; <code>warn</code> &gt; <code>allow</code>. All failing SOPs are reported, not just the first, so the user fixes everything in one pass.</li>
+<li><b>Errors fail closed.</b> A missing fact, type error or exceeded cost budget is a <code>deny</code> with reason <code>sop_error</code>. This deliberately differs from Cedar's skip-on-error behaviour, which is reasonable for access control but wrong for a credit check.</li>
+<li><b>Determinism.</b> Facts are read once, in a single snapshot, before evaluation. CEL is side-effect free and its evaluation cost can be bounded, so the same bundle + facts + input always gives the same result. That makes replay and simulation possible.</li>
+<li><b>Approval is a second transaction.</b> <code>require_approval</code> parks the draft; an approver with the named scope submits <code>…approve</code>, which is itself gated and receipted.</li>
+</ul>
+<h3>5.6 Versioning, explainability, testing and simulation</h3>
+<ul>
+<li><b>Bundles are immutable and content-addressed</b> (RFC 8785 JCS canonical form, SHA-256). Publishing a bundle is the <code>sop.publish</code> action: author and approver must differ, the test suite must pass, and the bundle hash is signed. Receipts cite the bundle hash, so “which rule allowed this?” always has an exact answer.</li>
+<li><b>Explainability</b> comes from the envelope, not from tracing an expression: the denial lists SOP id, version, the failing <code>require</code> clause (and line, for <code>for_each</code>), rendered <code>explain</code> text, and the fact values used. Agents receive the same structured reason and can fix the draft.</li>
+<li><b>Unit tests</b> live inside the SOP (§5.2). CI runs them on every change, plus type-checking of every CEL expression against the ontology.</li>
+<li><b>Simulation / shadow mode.</b> Because receipts reference fact snapshots, a candidate bundle can be replayed against recent decisions and the diff reviewed (“this change would have parked 14 orders that were allowed”) before it is published. A bundle can also run in shadow alongside the live one, logging disagreements without affecting outcomes.</li>
+</ul>
+
+<h3>5.7 Why CEL inside a YAML envelope</h3>
+<table>
+<tr><th style="width:15%">Option</th><th>Strengths</th><th>Weaknesses for ERP SOPs</th></tr>
+<tr><td><b>OPA / Rego</b></td><td>CNCF graduated; Apache-2.0; very expressive Datalog-style language; partial evaluation can turn policies into residual filters (useful for row-level reads); mature tooling.</td><td>Steep learning curve for business-rule authors; easy to write policies that are hard to read. Governance note: in Aug 2025 OPA's creators and several Styra staff joined Apple; the project says governance and licence are unchanged and releases continue, but the opa repository's core maintainers are now concentrated at one employer.</td></tr>
+<tr><td><b>Cedar</b></td><td>Purpose-built authorization language; readable permit/forbid; formally verified spec, analyzable (e.g. prove a refactor preserves permissions); accepted into CNCF Sandbox (Oct 2025).</td><td>Designed for “may principal P do action A on resource R”, not for business arithmetic: <code>decimal</code> supports comparison but no <code>+ - *</code>, and there is no aggregation. Skip-on-error semantics. A credit check or three-way match would push the real logic back into code.</td></tr>
+<tr><td><b>CEL</b></td><td>Small, non-Turing-complete expression language with runtime cost limits; macros (<code>all</code>, <code>exists</code>, <code>map</code>, <code>filter</code>) cover line-level checks; used for admission policies in Kubernetes. Official implementations in Go, Java, C++ and Python (now under <code>github.com/cel-expr</code>).</td><td>Only expressions: no modules, versioning, effective dating, outcomes or explanations; no decimal type. These must come from an envelope, which is exactly what SOP-YAML adds. JS implementations are third-party.</td></tr>
+<tr><td><b>Custom DSL</b></td><td>Could read like an SOP manual; total control.</td><td>Parser, type checker, evaluator, tooling and security review all become our problem; the most expensive way to get a worse version of CEL.</td></tr>
+</table>
+<p><b>Recommendation:</b> SOP-YAML envelope + CEL expressions, with the engine built on <code>cel-go</code> (the most mature implementation) or <code>cel-python</code> if the gate is kept in Python next to the caar-mcp reference library. The envelope gives the ERP-specific semantics (effective dating, outcomes, explanation, per-line iteration, ranking, tests); CEL gives a safe, bounded, well-specified expression core that we don't have to invent. Cedar remains a reasonable later addition for pure access-control questions if those outgrow CapCert scopes plus read rules; it is not needed for milestone 1.</p>
+
+<h2>6. The policy gate</h2>
+<p>The gate is a CAAR-MCP server whose single tool family is “perform an ERP action”. Every request carries a signed hop in <code>_meta.caar</code> (MCP) or the caar-mcp function-calling envelope, containing an <b>action envelope</b>: <code>{action, object_refs, payload, business_date, purpose, on_behalf_of?}</code>.</p>
+<ol>
+<li><b>Verify</b> with caar-mcp: CapCert chain to the tenant's trust anchor (issuer key from <code>GET /v1/trust</code>), revocation (<code>GET /v1/revocations</code>), hop signature against the CapCert subject key, nonce (replay), audience = this gate, TTL, args digest. Failures surface caar-mcp's own codes (<code>hop_signature_invalid</code>, <code>replay</code>, <code>audience_mismatch</code>, <code>scope_violation</code>, <code>hop_expired</code>, <code>capcert_expired</code>, <code>revoked</code>, …).</li>
+<li><b>Scope check</b>: the action must be in the CapCert's scopes and the tool in its allowed tools.</li>
+<li><b>Load facts</b> declared by the selected SOPs, in one snapshot, recording object versions.</li>
+<li><b>Evaluate SOPs</b> (§5.5).</li>
+<li><b>Act and sign</b>: on allow, hand to the clearing service (writes) or the query executor (reads); sign a receipt with the gate's CapCert subject key; return it to the caller.</li>
+</ol>
+<figure><img src="diagrams/03-one-gate.svg" style="width:70%"><figcaption>Figure 4. Five kinds of caller, one gate. The only difference between them is which CapCert they hold, and therefore which scopes they can even ask for.</figcaption></figure>
+<div><h3>6.1 Scope design</h3>
+<table>
+<tr><th style="width:24%">Scope</th><th style="width:28%">Typical holder</th><th>Notes</th></tr>
+<tr><td><code>orders.draft</code></td><td>Any source the SOP routes to verification: AI agents, email/EDI ingestors, and human entry clerks when the SOP says so</td><td>Creates/edits drafts only. Draft SOPs (completeness, known customer, known items) run here.</td></tr>
+<tr><td><code>orders.commit</code></td><td>Assigned per SOP: a verifier, an auto-confirm service, or the submitting human or agent when the SOP waives verification</td><td>Full SOP set runs. The default tenant template never assigns it to an LLM-driven agent; changing that requires a signed SOP.</td></tr>
+<tr><td><code>clear:&lt;Type&gt;</code></td><td>App connectors</td><td>Write clearing records only for the types the App Registry says that app owns.</td></tr>
+<tr><td><code>credit.override</code></td><td>Credit manager</td><td>Approves <code>require_approval</code> outcomes from the credit SOP.</td></tr>
+<tr><td><code>inventory.reserve</code>, <code>allocation.run</code></td><td>Allocation module service cert</td><td>Module-to-module calls carry <code>on_behalf_of</code> so SOPs see the originating user/agent.</td></tr>
+<tr><td><code>ap.invoice.approve_for_payment</code></td><td>AP clerk; never the invoice ingestor</td><td>Segregation of duties is expressed as “no CapCert holds both”, checkable at issuance.</td></tr>
+<tr><td><code>query.read:&lt;domain&gt;</code></td><td>Analysts, agents, reporting jobs</td><td>Read scopes per domain; row/field rules in §8.</td></tr>
+<tr><td><code>sop.publish</code></td><td>Rule authors + approvers</td><td>Rule changes go through the same gate.</td></tr>
+</table></div>
+<h3>6.2 How each caller type becomes an authorized request</h3>
+<ul>
+<li><b>UI action.</b> After login, the client generates a key pair and obtains a short-TTL user/device CapCert (issuer <code>POST /v1/capcerts</code> with client API key + proof-of-possession). Clicking “Confirm” signs a hop for <code>orders.commit</code>. The UI has no other path to data.</li>
+<li><b>Agent tool call.</b> Each agent has its own subject and a CapCert restricted to the scopes its SOPs assign and to pinned tool digests, so a poisoned or altered tool description is rejected by caar-mcp before execution. In the default template agents hold draft and read scopes only.</li>
+<li><b>App connector.</b> A linked app's connector signs hops with its own CapCert to clear the records it owns (<code>clear:SalesOrder</code>) or to receive gated changes it must apply. It is the only path from an app into the clearing record.</li>
+<li><b>Module-to-module.</b> Modules are separate services with their own CapCerts. When allocation needs a reservation, it calls the gate's <code>inventory.reserve</code>, not the inventory tables. caar-mcp's downstream checks (<code>downstream_violation</code>) restrict which onward calls a hop permits; the action envelope carries the <code>on_behalf_of</code> chain so a module cannot launder a user's missing permission.</li>
+<li><b>Ad hoc query.</b> Expressed as a governed query (next section), sent as <code>query.run</code>; read rules apply exactly like write rules.</li>
+</ul>
+
+<h2>7. Gated GUI boundary (“air gap with gates”)</h2>
+<p>Third-party app GUIs are the weak, exploitable link: a person editing a price in Odoo or a vendor's bank account in QuickBooks never touches the gate. The design therefore puts every GUI <b>outside</b> the trust boundary and treats what comes out of it as untrusted input.</p>
+<ul>
+<li><b>Only the connector writes clearing records.</b> A GUI can change only its own app's local data. The connector, holding a narrowly scoped CapCert, is the only thing that may write to the clearing graph and ledger, and only for record types the app owns.</li>
+<li><b>GUI changes re-enter only through the connector</b>, via webhook, change feed or polling. They are validated against the SOPs <i>after the fact</i> and then either clear or land in the exceptions queue. The ERP never trusts GUI data until it has passed the gate.</li>
+<li><b>Polling is the backstop.</b> Even with webhooks, the connector periodically compares the app's records with the clearing record (<code>changes_since</code> plus a periodic full reconciliation), so a dropped or suppressed event becomes a detected difference, not a silent gap.</li>
+</ul>
+<figure><img src="diagrams/08-gui-reconcile.svg" style="width:80%"><figcaption>Figure 5. GUI reconciliation. RECONCILED: the change happens in the app first and is checked when it re-enters. GATED: checked first, applied by the connector, and cleared when the app's echo event matches the decision.</figcaption></figure>
+<h3>7.1 Modes</h3>
+<table>
+<tr><th style="width:16%">Mode</th><th>How a change happens</th><th style="width:33%">Use for</th></tr>
+<tr><td><code>GATED</code></td><td>The action starts at the gate (agent, ERP UI or in-house app). SOPs run before anything changes; the connector applies the allowed change to the app; the app's echo event is matched to the decision and the record clears once, with the receipt. A failed apply or mismatched echo becomes an exception.</td><td>In-house gap apps; any function where a wrong change is expensive to undo; all high-risk actions.</td></tr>
+<tr><td><code>RECONCILED</code></td><td>People work in the app's GUI as usual. The connector captures each change and submits it; SOPs run after the fact; the change clears or becomes an exception. Until it clears, dashboards show it as uncleared.</td><td>Third-party apps whose GUI the business relies on, where after-the-fact correction is acceptable.</td></tr>
+</table>
+<h3>7.2 High-risk functions</h3>
+<p>For payments, vendor master changes (especially bank details), price overrides and similar actions, the SOP can require either <code>gate_initiated</code> (the action must start through the gate; the app GUI only displays data, enforced by app permissions where the app supports it and by treating any GUI-originated change of that kind as an automatic exception) or <code>second_approver: outside_app</code> (a second approver who acts through the gate, so compromising one app account is not enough). Both are declared per function in the registry (§3.3) and evaluated like any other SOP.</p>
+<h3>7.3 Exceptions queue</h3>
+<p>Each exception carries the app event, the failing SOP and its explanation, and the current clearing state. Resolution is itself a gated action: approve and clear (with the approver's scope), push a correction back into the app through the connector, or escalate. Unresolved exceptions are visible in reporting as a separate, uncleared line.</p>
+<h3>7.4 Threat model additions</h3>
+<table>
+<tr><th style="width:30%">Threat</th><th>Control</th></tr>
+<tr><td>GUI user edits a record to violate an SOP (price below floor, credit terms, quantities)</td><td>RECONCILED capture, after-the-fact SOP check, exception instead of clearing; high-risk actions GATED or second approver.</td></tr>
+<tr><td>Compromised app account or app admin (e.g. vendor bank-detail change, payment release)</td><td><code>gate_initiated</code> or outside-app second approver; GUI-originated changes of those types are automatic exceptions.</td></tr>
+<tr><td>Suppressed, dropped or forged change events</td><td>Events arrive only as signed connector hops (replay and audience checks apply); polling and periodic full reconciliation detect missing ones.</td></tr>
+<tr><td>Compromised connector</td><td>Narrow per-type scopes, short TTL, revocation; it cannot write record types it does not own or call other apps' tools; every write has a receipt.</td></tr>
+<tr><td>Two apps disagree about a shared record</td><td>Registry ownership and precedence; <code>on_conflict: exception</code> by default for financially relevant attributes.</td></tr>
+<tr><td>Back-dated or after-close edits in an app</td><td>Period-close SOPs on the clearing ledger; edits to closed periods clear only as adjustments in the open period, or become exceptions.</td></tr>
+</table>
+
+<h2>8. Query governance and reporting</h2>
+<p>Ad hoc queries are where ERPs usually leak. Here a query is not raw SQL or Cypher sent to a database; it is a <b>query spec</b> over ontology types (filters, projections, traversals, aggregates) that the gate compiles. Read SOPs supply three things:</p>
+<ul>
+<li><b>Row predicates</b> written in a restricted CEL subset (field comparisons, <code>in</code>, <code>&amp;&amp;</code>, <code>||</code>) that the gate can compile into parameterised SQL/Cypher <code>WHERE</code> clauses. Rules outside the subset are rejected at publish time.</li>
+<li><b>Field rules</b> keyed on the ontology classification: allow, mask, or deny per class (<code>pii</code>, <code>pricing</code>, <code>financial</code>).</li>
+<li><b>Limits</b>: max rows, max traversal depth, aggregate-only for some classes, and purpose binding (the <code>purpose</code> on the envelope must be one the rule allows).</li>
+</ul>
+<pre>sop: read.sales.orders.salesrep
+kind: read
+version: 1
+effective: { from: 2027-01-01 }
+applies_to: { action: query.read:sales, object: SalesOrder }
+when: "'sales_rep' in principal.roles"
+row_filter: "row.customer.rep_id == principal.subject_id"
+fields: { pricing: allow, financial: mask, pii: allow }
+limits: { max_rows: 5000, max_depth: 3 }</pre>
+<p>The receipt for a read records the compiled query hash, the applied row filters and masks, and the row count, which gives auditors a record of who saw what, under which rule. As a second layer, Postgres row-level security keyed on tenant (and AGE's RLS support, added in 1.7.0) enforces tenant isolation even if the compiler has a bug.</p>
+
+<h3>8.1 Reporting and dashboards</h3>
+<p>Reports and dashboards are pulled from the consolidated clearing graph and ledger across all linked apps, never stitched together from each app's own reports. That gives one definition of “open orders” or “AR ageing” regardless of which app recorded the transaction, and every figure can be traced to cleared records and their receipts. Two things are shown explicitly: <b>freshness per app</b> (a RECONCILED app's last cleared event) and <b>uncleared exceptions</b>, so a dashboard never silently presents data that has not passed the SOPs. Dashboard queries are ordinary governed reads, so the row and field rules above apply.</p>
+
+<h2>9. Graph database choice</h2>
+<p>Requirements: small and efficient; property-graph model with a Cypher-family query language; ACID; permissive licence that allows shipping the ERP on-premise or as a hosted service; credible maintenance; tenant isolation. Status below was checked in November 2026.</p>
+<table>
+<tr><th style="width:15%">Candidate</th><th style="width:21%">Licence &amp; status</th><th>Strengths</th><th>Concerns for this ERP</th></tr>
+<tr><td><b>Apache AGE</b> (Postgres extension)</td><td>Apache-2.0, Apache Software Foundation. 1.7.0 released for PG17 (Feb 2026) and PG18; 1.8.0 release candidates for PG15/PG18 and a PG19 beta.</td><td>openCypher inside Postgres: graph and ledger in <b>one transaction</b>, one backup, one security model; RLS support and permission-check fixes in 1.7.0; multiple named graphs (graph per tenant).</td><td>Not a native graph engine; deep multi-hop analytics are slower than dedicated engines. Release builds are per-PG-major and lag new Postgres versions. Managed-Postgres availability varies by provider; verify before choosing a host.</td></tr>
+<tr><td><b>Kùzu</b></td><td>MIT. <b>Repository archived 10 Oct 2025</b>; key team members joined Apple.</td><td>Embedded, columnar, very fast joins, Cypher, vector + full-text search.</td><td>Archived upstream: no fixes. Not a base for a new product.</td></tr>
+<tr><td><b>LadybugDB</b> (Kùzu fork)</td><td>MIT; active (0.18.0 mid-2026). Other forks: RyuGraph, Bighorn.</td><td>Keeps Kùzu's embedded design and performance; actively fixing bugs.</td><td>Young project and community; embedded (single process) model means we would build our own serving, replication and access control. Good candidate for a rebuildable <i>analytics projection</i>, not the system of record.</td></tr>
+<tr><td><b>Memgraph</b></td><td>Community edition under Memgraph BSL 1.1 (not open source); converts to Apache-2.0 at a stated change date.</td><td>In-memory, fast, Cypher, good streaming story.</td><td>Additional Use Grant excludes embedding/distributing to third parties and database-as-a-service; a hosted multi-tenant ERP needs a commercial licence. In-memory sizing for the whole graph.</td></tr>
+<tr><td><b>Neo4j</b></td><td>Community Edition GPLv3; Enterprise commercial. Calendar versioning (e.g. 2026.10.x).</td><td>Most mature ecosystem, tooling and hiring pool.</td><td>JVM footprint; clustering, fine-grained security and hot backups are Enterprise features; GPL plus a separate store means a second transaction boundary.</td></tr>
+<tr><td><b>FalkorDB</b></td><td>SSPLv1 or (from 6.2.0, Nov 2026) AGPLv3, at the user's option.</td><td>Sparse-matrix engine on Redis/Valkey; low latency; GraphRAG focus.</td><td>Copyleft network clauses need legal review for a hosted ERP; in-memory; separate store.</td></tr>
+</table>
+<p><b>Recommendation: Apache AGE on PostgreSQL for milestone 1.</b> It is the only candidate that removes the hardest consistency problem (graph vs ledger) rather than managing it, it is permissively licensed under foundation governance, and it reuses Postgres skills, backup and RLS. ERP graphs are deep in meaning but usually shallow in traversal (order → line → item → warehouse → PO), which is where AGE is adequate. All graph access goes through a <code>GraphRepository</code> interface in the fact catalog, so if impact analysis or analytics outgrow AGE, a LadybugDB (or Neo4j) <b>projection</b> fed from the outbox can serve those reads without becoming a second source of truth. The milestone includes a benchmark on realistic logon data to test this assumption early.</p>
+
+<h2>10. Clearing ledger, books and consistency</h2>
+<p>The earlier recommendation stands: money lives in SQL tables in the same Postgres database as the AGE graph. The clearing model refines what those tables are. There are three layers, written in one transaction per clearing event:</p>
+<table>
+<tr><th style="width:20%">Layer</th><th>What it holds</th><th style="width:30%">Nature</th></tr>
+<tr><td><b>Clearing graph</b> (AGE)</td><td>Objects and relationships of each cleared transaction, with <code>erp_id</code>, owning app and <code>KNOWN_AS</code> cross-references.</td><td>Current state plus version history; no balances.</td></tr>
+<tr><td><b>Clearing ledger</b> (SQL)</td><td>One append-only row per cleared transaction with a money or quantity effect: <code>erp_id</code>, owning app, source event, amounts in minor units, business date, receipt id.</td><td>Immutable record of what cleared; corrections are new rows.</td></tr>
+<tr><td><b>Books</b> (SQL)</td><td>Journal lines, AR/AP sub-ledgers and inventory quantities, <b>derived</b> from clearing-ledger rows by posting rules (SOPs of <code>kind: posting</code>).</td><td>Deterministic and rebuildable by replaying the clearing ledger.</td></tr>
+</table>
+<p><b>Reconciling with an accounting app of record.</b> If the enterprise links an accounting app (QuickBooks in the example registry), that app keeps its statutory books and the ERP's books are the consolidated, derived view. A reconciliation SOP compares them per period (trial balance and sub-ledger totals); any difference is an exception with the cleared transactions on each side. If no accounting app is linked, the ERP's derived books are the books. Either way, SOPs read balances from the derived books, never from the graph and never from an app directly. Any figure cached in the graph for display is marked <code>derived</code> in the ontology and the fact catalog refuses to serve it to an SOP.</p>
+<figure><img src="diagrams/05-consistency.svg" style="width:72%"><figcaption>Figure 6. One clearing event writes the cleared-transaction row, derived postings, graph changes, an outbox event and the receipt link atomically. Projections are downstream and disposable.</figcaption></figure>
+<ul>
+<li><b>Decide-then-commit race.</b> Two orders for the same customer can both pass a credit check evaluated in parallel. The decision records the versions of the facts it used; the commit transaction re-checks them (optimistic concurrency) and fails with <code>stale_facts</code> if any changed, causing re-evaluation. For hot keys (one customer's credit, one item's stock), a per-key advisory lock or <code>SERIALIZABLE</code> isolation is used instead. Which to use is per action, declared in the action catalog.</li>
+<li><b>Idempotency.</b> Every write action carries an idempotency key (the hop nonce is not reused for this; it expires). Retries return the original receipt.</li>
+<li><b>If the graph is ever split out</b> (Neo4j, LadybugDB as primary), the same model applies with a transactional outbox: ledger + outbox commit together, a relay applies graph changes idempotently by object version, and SOP facts that depend on graph data must either read from the ledger side or tolerate a declared staleness bound. This is the main reason not to split in milestone 1.</li>
+</ul>
+
+<h2>11. Ingestion and verification</h2>
+<p>Order entry should accept whatever the customer sends: a phone call or voice memo, a photo of a handwritten order, an email with or without attachments, a spreadsheet, a text file, or an EDI message via TEN. All of them converge on the same structured draft.</p>
+<p class="small">In milestone 1 this pipeline is the in-house <b>Order Intake</b> gap app (§15), linked like any other app and running in <code>GATED</code> mode.</p>
+<figure><img src="diagrams/04-ingestion.svg" style="width:70%"><figcaption>Figure 7. Ingestion. The LLM (purple) is one stage among several and produces only a proposal; grounding, SOPs and SOP-chosen verification decide.</figcaption></figure>
+<ol>
+<li><b>Capture.</b> Store the original artifact immutably; its SHA-256 goes on every downstream receipt.</li>
+<li><b>Normalize.</b> Speech-to-text with word timestamps; OCR/vision with bounding boxes; MIME parsing; spreadsheet and CSV parsing. Deterministic parsers are preferred where the format allows (a known customer spreadsheet template needs no LLM at all).</li>
+<li><b>Extract (LLM).</b> The model fills a strict JSON schema for <code>OrderDraft</code>, and every field must carry an <b>evidence span</b>: character range, bounding box, or audio time range in the normalized source, plus a confidence.</li>
+<li><b>Ground.</b> Deterministic code, not the model, resolves references: customer and ship-to by account number, email domain, name match; items by SKU, customer part number cross-reference, or description match against the catalog. The model may <i>suggest</i> candidates; IDs only come from resolver results.</li>
+<li><b>Draft</b> through the gate with <code>orders.draft</code>; draft-level SOPs run (completeness, valid customer/items, quantity units).</li>
+<li><b>Verify, if the SOP requires it.</b> The company's SOP decides whether this draft needs verification and by whom, from source, channel, customer, amount and extraction confidence. The same SOP applies to a clerk typing an order and to an agent extracting one. Verification may be a person reviewing the draft beside highlighted evidence, a second person, or an auto-confirm rule when all checks are green.</li>
+<li><b>Commit</b> with <code>orders.commit</code>, held by whoever the SOP assigns; full SOPs run; <b>receipt</b> returned and linked to the source artifact.</li>
+</ol>
+<div class="box warn"><h3>How hallucinated fields are caught</h3>
+<ul>
+<li><b>No span, no field.</b> A value without evidence is dropped and flagged. Spans are re-verified by code: the quoted text must actually occur at that location, and numbers are re-parsed from the span, not taken from the model's output.</li>
+<li><b>Grounding.</b> Customer, item and ship-to must resolve to existing graph objects. An invented SKU simply fails resolution.</li>
+<li><b>Authoritative values come from the system.</b> Prices, terms and tax come from price lists and customer records. A price written on the order is captured as <code>customer_stated_price</code> and an SOP compares it; it never becomes the price by itself.</li>
+<li><b>Arithmetic cross-checks.</b> Line totals vs stated total; quantity × unit vs extended amount; units of measure against item master.</li>
+<li><b>Confidence routing.</b> Low-confidence or ambiguous fields go to the exceptions queue; optionally, two independent extractions are compared and disagreements are routed to a human.</li>
+<li><b>Scope separation where the SOP requires it.</b> When the SOP routes extracted drafts to verification (the default template does), the extractor's CapCert holds <code>orders.draft</code> only, so even a convincing hallucination stops at <code>DRAFT</code>.</li>
+</ul></div>
+
+<h3>11.1 Verification routing is declared, not hard-coded</h3>
+<pre>sop: sales.order.verification_routing
+kind: route
+version: 1
+applies_to: { action: orders.commit, object: SalesOrderDraft }
+routes:                                          # first match wins; values are illustrative
+  - when: "input.source.kind in ['voice', 'image'] || input.extraction.min_confidence < 90"
+    require: { verified_by_scope: orders.verify, distinct_from: draft.created_by }
+  - when: "input.source.kind == 'human_entry' && input.order.total_minor > params.manual_review_minor"
+    require: { verified_by_scope: orders.verify, distinct_from: draft.created_by }
+  - when: "input.customer.auto_confirm && input.checks.all_green"
+    require: none                                # submitter may commit directly
+default: { require: { verified_by_scope: orders.verify } }</pre>
+
+<h2>12. Connectors and tools</h2>
+<p>Two kinds of thing sit outside the core: <b>apps of record</b> (third-party or in-house, listed in the registry) and <b>utility tools</b> (databases, mail, file storage). Both use one connector contract, so connectors do not grow into a second monolith. Every connector is a CAAR-MCP attested MCP server or wrapped API (description, JSON schema and code digest pinned in its CapCert) and contains <b>mapping, not logic</b>:</p>
+<table>
+<tr><th style="width:18%">Operation</th><th>Contract</th></tr>
+<tr><td><code>describe</code></td><td>Signed tool manifest: operations, JSON schemas, the ontology types it maps to, data classifications.</td></tr>
+<tr><td><code>read</code></td><td>Accepts a compiled query spec (already row/field-filtered by the gate); returns canonical objects.</td></tr>
+<tr><td><code>propose</code></td><td>Turns external input into a draft object (e.g. an email into an <code>OrderDraft</code> candidate). Never commits.</td></tr>
+<tr><td><code>apply</code></td><td>Executes an already-allowed change with an idempotency key; returns the external reference.</td></tr>
+<tr><td><code>changes</code></td><td>Change feed: pushes signed change events (webhook or stream) and answers <code>changes_since(cursor)</code> polls, so GUI edits re-enter through the gate (§7).</td></tr>
+<tr><td><code>health</code></td><td>Liveness and version, for operations.</td></tr>
+</table>
+<table>
+<tr><th style="width:18%">Tool</th><th>Role in milestone 1 and beyond</th></tr>
+<tr><td>SQL databases</td><td>Ledger access is internal to the clearing service; external SQL sources (customer databases, data warehouse) are read/apply adapters.</td></tr>
+<tr><td>MongoDB</td><td>Document sources (e.g. web-shop orders, catalogs) mapped to ontology types; also a candidate store for large raw artifacts if object storage is not used.</td></tr>
+<tr><td>Gmail</td><td><code>propose</code> from an order inbox (orders by email); <code>apply</code> to send confirmations, which is itself a gated action with a receipt.</td></tr>
+<tr><td>Google Drive</td><td>Spreadsheet and document intake; archive of signed receipts and confirmations for business users.</td></tr>
+<tr><td>Odoo</td><td>Example third-party app of record for sales order management in milestone 1 (<code>RECONCILED</code>); staff keep its GUI, behind the boundary in §7. Never trusted to make SOP decisions.</td></tr>
+<tr><td>QuickBooks, Salesforce, PDM…</td><td>Further apps of record linked the same way (accounting, CRM, PDM). Whether a function uses one of them or an in-house app is a registry line.</td></tr>
+<tr><td>In-house gap apps</td><td>Built where no app fits an SOP or business need (e.g. multimodal Order Intake). Same connector contract, same CapCert rules, no direct database access.</td></tr>
+<tr><td>Informix (legacy)</td><td>Read-only adapter to the existing logon database for master-data import and <b>parallel run</b> comparisons during migration.</td></tr>
+</table>
+
+<h2>13. Inter-company EDI via TEN</h2>
+<p>TEN carries signed CAAR-MCP hops between companies and already verifies them, reporting verdicts such as <code>hop_signature_invalid</code>, <code>replay</code>, <code>audience_mismatch</code>, <code>scope_violation</code> and <code>hop_expired</code>. The ERP treats TEN as both a caller and a tool:</p>
+<ul>
+<li><b>Inbound.</b> A partner's purchase order arrives over TEN with a hop already verified by TEN. The gate verifies again (defence in depth; it trusts its own anchors, not TEN's verdict) and feeds the payload into ingestion as an <code>OrderDraft</code> under the partner's CapCert, which holds <code>orders.draft</code> for that partner only. TEN rejections are logged as receipts with the TEN verdict so the trading partner can be told precisely why.</li>
+<li><b>Outbound.</b> Sending a PO to a supplier or an order acknowledgement to a customer is the gated action <code>edi.send</code>. SOPs can require, for example, that a PO above a threshold is approved before it leaves. The signed receipt of the internal decision can travel with the message, so the partner sees evidence of authorization rather than just a document.</li>
+<li><b>Payload format</b> (canonical JSON objects vs X12/EDIFACT mapped at the edge) is an open question; the gate is indifferent as long as the adapter maps to ontology types.</li>
+</ul>
+<p class="small">This document deliberately does not describe TEN internals beyond hop verification and the verdicts above.</p>
+
+<h2>14. Audit, security and multi-tenancy</h2>
+<h3>14.1 Receipts and audit</h3>
+<p>Each receipt contains: tenant, caller subject and CapCert id, <code>on_behalf_of</code> chain, action, object refs and versions, business date and evaluation time, SOP bundle hash, facts snapshot hash, source artifact hash (for ingestion), outcome, reasons, resulting ledger/graph change ids, and the previous receipt hash. It is JCS-canonicalised and signed (EdDSA by default, ES256 supported by caar-mcp). Receipts form a per-tenant hash chain, periodically anchored (e.g. chain head signed and stored off-system). caar-mcp v0.5 explicitly does not include a SQL hash chain, so this is new work in milestone 1. Auditors can verify a receipt offline with the published keys.</p>
+<h3>14.2 Security posture</h3>
+<ul>
+<li>Deny by default at three layers: issuer (per-client policy, generated from the App Registry for connectors), gate (no SOP, no action), database (RLS).</li>
+<li>App GUIs are outside the trust boundary; their changes clear only through connectors and SOPs (threat model in §7.4).</li>
+<li>Short CapCert TTLs; revocation list checked on every hop; keys in an HSM/KMS for the gate and tenant issuers.</li>
+<li>Pinned tool digests stop silent changes to tool descriptions, schemas or code from reaching models.</li>
+<li>Segregation of duties expressed as scope combinations that the issuer refuses to grant together.</li>
+<li>LLM providers see only the artifact being extracted, never ledger data; extraction runs without tool access.</li>
+<li>caar-mcp describes itself as a v0.5 research prototype, not audited; an external review before handling production money is a milestone deliverable, not an afterthought.</li>
+</ul>
+<h3>14.3 Multi-tenancy</h3>
+<ul>
+<li><b>Identity:</b> tenant is part of the CapCert subject namespace and the gate audience; a hop for tenant A is an <code>audience_mismatch</code> at tenant B's gate.</li>
+<li><b>Data:</b> one AGE graph per tenant; ledger tables partitioned by tenant with RLS. Large or regulated tenants can get a dedicated database with no code change.</li>
+<li><b>Rules:</b> SOP bundles are per tenant, optionally inheriting from shared template bundles (e.g. a standard three-way match) that a tenant can pin or override with its own signed version.</li>
+<li><b>Ontology:</b> shared core types; tenant extensions in a namespaced overlay.</li>
+</ul>
+
+<h2>15. Milestone 1 plan</h2>
+<p><b>Goal:</b> prove the composable model end to end in the logon order-entry domain with <b>two linked apps</b>: one third-party app of record for sales order management (candidate: Odoo Sales, <code>RECONCILED</code>, staff keep using its GUI) and one in-house gap app, <b>Order Intake</b>, for multimodal capture (<code>GATED</code>). Orders from any input type clear into the graph and ledger through the gate with receipts; edits made in the third-party GUI re-enter through its connector and either clear or become exceptions. Allocation and AP are the next milestones and are outlined only.</p>
+<figure><img src="diagrams/06-milestones.svg" style="width:84%"><figcaption>Figure 8. Phases in dependency order. No dates or effort estimates are implied.</figcaption></figure>
+<h3>Phase 0: Foundations</h3>
+<ul>
+<li>Ontology v0 (Customer, ShipTo, Item, PriceList, Warehouse, SalesOrder, SalesOrderLine, SalesOrderDraft) and the cleared-record envelope with cross-app IDs and <code>KNOWN_AS</code> edges.</li>
+<li>App Registry v0 (§3.3) and issuer policy generated from it.</li>
+<li>Gate skeleton on caar-mcp: verify, scope check, fact catalog, SOP evaluation, clearing service, signed receipts, per-tenant receipt chain.</li>
+<li>SOP engine: YAML envelope + CEL, type-check against ontology, inline test runner, bundle hashing and <code>sop.publish</code>.</li>
+<li>Clearing ledger and derived books v0 (AR open items and order commitments needed by the credit SOP).</li>
+<li>Master data import from Informix via a read-only adapter; graph benchmark on logon-shaped data to validate the AGE choice.</li>
+</ul>
+<h3>Phase 1: Third-party app linked (RECONCILED)</h3>
+<ul>
+<li>Odoo Sales connector as a CAAR-MCP MCP server implementing the six-operation contract; webhook change feed with polling backstop.</li>
+<li>Identity resolution and cross-app IDs for customers, items and orders.</li>
+<li>After-the-fact SOP validation of GUI edits (price floor, credit limit, customer status); exceptions queue v0 with gated resolution.</li>
+<li>Consolidated open-orders dashboard from the clearing graph and ledger, with per-app freshness and uncleared exceptions.</li>
+</ul>
+<h3>Phase 2: In-house gap app (GATED)</h3>
+<ul>
+<li>Order Intake app: text, spreadsheet and email first, then voice and handwritten images, with evidence spans and grounding.</li>
+<li>Verification routing SOP (§11.1) applied identically to human-entered and AI-extracted orders.</li>
+<li>Gate-initiated commit, then the Odoo connector applies the order to Odoo (a GATED write into a RECONCILED app); the record clears when Odoo's echo event matches the gate decision.</li>
+<li>Agent path: an AI agent holding only the scopes its SOP assigns, demonstrating that it cannot exceed them.</li>
+</ul>
+<h3>Phase 3: Hardening</h3>
+<ul>
+<li>Parallel run: replay a sample of historical logon orders from Informix and compare customers, items, quantities and totals.</li>
+<li>Red-team tests: GUI-bypass attempts in Odoo, suppressed webhooks, forged hops, replay, scope escalation, prompt injection in emails, cross-tenant queries.</li>
+<li>Shadow-mode SOP simulation tooling; external security review of the gate, connectors and caar-mcp integration.</li>
+</ul>
+<h3>Exit criteria (acceptance tests)</h3>
+<table>
+<tr><th style="width:50%">Test</th><th>Pass condition</th></tr>
+<tr><td>Same order sent to Order Intake as each of the five input types</td><td>Five drafts that are field-for-field identical after grounding.</td></tr>
+<tr><td>Verification routing configured two ways</td><td>A small human-entered order commits directly while a voice order requires a distinct verifier; changing the SOP (not code) flips the behaviour.</td></tr>
+<tr><td>Staff edit an order price below floor in the Odoo GUI</td><td>Change arrives via the connector, fails the SOP, lands in exceptions, does not clear; dashboard shows it as uncleared.</td></tr>
+<tr><td>Odoo webhook suppressed for an edit</td><td>Polling backstop detects and processes the change.</td></tr>
+<tr><td>Odoo connector tries to write an <code>Invoice</code></td><td>Rejected with <code>scope_violation</code> (type not owned); receipt recorded.</td></tr>
+<tr><td>Same customer created in Odoo and in Order Intake</td><td>One <code>erp_id</code> with two <code>KNOWN_AS</code> edges, or an exception if match keys are ambiguous.</td></tr>
+<tr><td>Agent with <code>orders.draft</code> attempts commit; replayed hop; hop for another tenant</td><td><code>scope_violation</code>; <code>replay</code>; <code>audience_mismatch</code>.</td></tr>
+<tr><td>Over-limit order</td><td><code>require_approval</code> naming SOP id, version and amounts; approval by a <code>credit.override</code> holder clears it.</td></tr>
+<tr><td>Email with an invented SKU and a lower handwritten price</td><td>SKU fails grounding; price variance flagged; routed to verification.</td></tr>
+<tr><td>Credit SOP v4 in shadow; offline verification</td><td>Report lists every past decision that would change; any receipt verifies with published keys and tampering breaks the chain.</td></tr>
+<tr><td>Parallel run</td><td>Mismatch rate against Informix below a threshold Edmond sets before the run.</td></tr>
+</table>
+<h3>Next milestones (outline)</h3>
+<p>Each next function is first a registry decision: link an existing app or build an in-house gap app. <b>Allocation:</b> open-order-line demand in the graph, <code>kind: rank</code> SOPs (§5.4), deterministic allocator, <code>inventory.reserve</code>/<code>allocation.commit</code> with over-allocation guard, impact analysis (“which orders are affected if PO X slips”). <b>AP:</b> invoice ingestion via the same pipeline, three-way match (§5.3), payment release under segregation of duties, supplier EDI via TEN.</p>
+
+<h2>16. Risks and open questions</h2>
+<table>
+<tr><th style="width:30%">Risk</th><th>Mitigation</th></tr>
+<tr><td>Gate latency on high-volume paths (bulk imports, allocation runs)</td><td>Batch actions evaluated as one decision with per-item results; cached immutable bundles; caar-mcp includes a sign/verify benchmark to measure early.</td></tr>
+<tr><td>SOP sprawl recreates the 500-screen problem as 500 rules</td><td>Ownership per domain, naming conventions, shared template bundles, coverage reports (“which actions have which SOPs”), and lint for overlapping rules.</td></tr>
+<tr><td>CEL is too limited for some procedures</td><td>Push complexity into the fact catalog (engineer-owned, reviewed queries) and into <code>kind</code> handlers (rank, read); keep CEL for the decision itself.</td></tr>
+<tr><td>AGE performance or release lag</td><td>Benchmark in Phase 0; repository interface; projection to LadybugDB/Neo4j for heavy traversal.</td></tr>
+<tr><td>Dependence on a prototype security library</td><td>Pin versions, contribute fixes upstream (own project), external review before production.</td></tr>
+<tr><td>Extraction errors on handwriting and speech</td><td>Evidence spans, grounding, confidence routing; humans confirm until measured accuracy justifies auto-confirm SOPs per customer.</td></tr>
+<tr><td>Business users cannot author YAML + CEL</td><td>Authoring is a product surface later (forms that generate SOP-YAML, natural-language drafts reviewed by humans); in milestone 1 engineers author with business sign-off.</td></tr>
+<tr><td>Third-party GUIs bypass the gate</td><td>GUIs outside the trust boundary; RECONCILED capture with after-the-fact SOPs and exceptions; high-risk functions <code>gate_initiated</code> or outside-app second approver (§7).</td></tr>
+<tr><td>Missed or forged change events; connector compromise; apps without usable webhooks</td><td>Signed connector hops, polling backstop and periodic full reconciliation; narrow per-type scopes, short TTLs, revocation. An app that cannot be connected safely cannot be the app of record for a high-risk function.</td></tr>
+<tr><td>Apps disagree on shared records; identity mismatches</td><td>Registry ownership, precedence and match keys; exceptions rather than guesses.</td></tr>
+
+</table>
+<h3>Open questions for Edmond</h3>
+<ol>
+<li>Gate implementation language: Python next to caar-mcp's reference library, or Go with <code>cel-go</code> and a Go verifier port?</li>
+<li>One CapCert issuer per tenant, or the hosted issuer with per-tenant policies?</li>
+<li>Which logon SOPs exist today only as code in Genero screens, and who signs off their declared versions?</li>
+<li>EDI payloads over TEN: canonical JSON objects, or X12/EDIFACT mapped at the edge?</li>
+<li>Auto-confirm policy: which customers and channels, and what evidence threshold?</li>
+<li>Receipt retention and anchoring: where is the chain head published, and for how long are artifacts kept?</li>
+<li>Deployment target for the first tenant: self-hosted Postgres with AGE, or a managed provider that supports the extension?</li>
+<li>Which third-party app should be the first app of record for logon order management (Odoo is used here as the example), and is an accounting app of record linked in milestone 1 or later?</li>
+<li>Which functions must be <code>GATED</code> from day one, and which <code>RECONCILED</code> functions may tolerate how much clearing lag?</li>
+</ol>
+
+<h2>Appendix: research notes (checked November 2026)</h2>
+<ul class="small" style="font-size:8.2pt">
+<li><b>Kùzu</b>: GitHub repository archived 10 Oct 2025 (MIT); University of Waterloo reports Apple acquired Kùzu Inc. and hired members of the team. Forks: LadybugDB (active, 0.18.0 in July 2026), RyuGraph (Predictable Labs), Bighorn (Kineviz).</li>
+<li><b>Apache AGE</b>: 1.7.0 for PG17 (Feb 2026) and PG18 (Jan 2026), release notes include “Add RLS support and fix permission checks”; 1.8.0 release candidates for PG15/PG18 and a PG19 beta.</li>
+<li><b>Memgraph</b>: Community Edition under Memgraph BSL 1.1 with an Additional Use Grant restricted to internal business purposes, excluding embedding/distribution to third parties and DBaaS. Its licence file gives the change date as “2030-21-10”, not a valid date; worth clarifying if relevant.</li>
+<li><b>Neo4j</b>: Community Edition GPLv3; calendar versioning since January 2025 (2026.10.x current at time of writing).</li>
+<li><b>FalkorDB</b>: from 6.2.0 (Nov 2026) dual-licensed SSPLv1 or AGPLv3; earlier releases SSPLv1 only.</li>
+<li><b>OPA</b>: CNCF graduated, Apache-2.0. OPA's creators and Styra staff joined Apple (announced 20 Aug 2025); project states governance and licence unchanged. The opa repository's core maintainers are listed with Apple affiliation. The donated EOPA distribution was later archived (June 2026).</li>
+<li><b>Cedar</b>: accepted into CNCF Sandbox on 8 Oct 2025; formally verified spec (Lean); default-deny, forbid-overrides-permit, skip-on-error; <code>decimal</code> has no arithmetic.</li>
+<li><b>CEL</b>: official repositories moved to <code>github.com/cel-expr</code> (June 2026), covering spec, Go, Java, C++, C and Python; JavaScript implementations are third-party. Kubernetes uses CEL with runtime cost budgets.</li>
+<li><b>caar-mcp</b> README (v0.5): research prototype, not audited; Ed25519 default, ES256 supported; attestation in MCP <code>_meta.caar</code>; error codes include <code>scope_violation</code>, <code>downstream_violation</code>, <code>audience_mismatch</code>, <code>replay</code>, <code>hop_expired</code>. <code>GET https://issuer.caar-mcp.dev/v1/trust</code> responded with an EdDSA key <code>ed-2026-11</code> on 30 Nov 2026.</li>
+</ul>
+</body></html>
