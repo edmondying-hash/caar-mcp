@@ -8,7 +8,7 @@
  * in production.
  */
 
-import { createPrivateKey, type KeyObject } from "node:crypto";
+import { KeyObject, createPrivateKey } from "node:crypto";
 import fs from "node:fs";
 import {
   ALG_EDDSA,
@@ -20,6 +20,25 @@ import {
   type SyncSigner,
 } from "caar-mcp";
 import { ConfigError } from "./http-error.js";
+
+/**
+ * The issuer signs with EdDSA or ES256 only. caar-mcp's key types also cover
+ * the optional post-quantum algorithms; this narrows them back for the issuer.
+ * Adding a PQ issuer key is a separate, reviewed rollout step.
+ */
+export function asClassicalKey(key: unknown, what = "issuer key"): KeyObject {
+  if (!(key instanceof KeyObject)) {
+    throw new ConfigError(`${what} must be an Ed25519 or P-256 key`);
+  }
+  return key;
+}
+
+export function asClassicalAlg(alg: string): "EdDSA" | "ES256" {
+  if (alg !== ALG_EDDSA && alg !== ALG_ES256) {
+    throw new ConfigError(`issuer alg '${alg}' is not enabled on this issuer`);
+  }
+  return alg;
+}
 
 const KEY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_KEYS_JSON = 256 * 1024;
@@ -176,7 +195,7 @@ function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedI
       }
       let publicKey: KeyObject;
       try {
-        publicKey = loadPublicKey(item.public_key);
+        publicKey = asClassicalKey(loadPublicKey(item.public_key));
       } catch {
         throw new ConfigError(`revoked issuer key '${keyId}' public key was rejected`);
       }
@@ -202,7 +221,7 @@ function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedI
     const signer = decryptSigningKey(item as unknown as SigningKeySpec, env);
     signers.set(keyId, signer);
     published.push(
-      publicMaterial(signer.publicKey(), { keyId, alg, epoch, revoked: false }),
+      publicMaterial(asClassicalKey(signer.publicKey()), { keyId, alg, epoch, revoked: false }),
     );
   }
   if (!signers.has(activeKeyId)) {
@@ -256,7 +275,7 @@ export function loadIssuerKeys(
       throw new ConfigError("production mode requires CAAR_ISSUER_KEYS or CAAR_ISSUER_KEYS_FILE");
     }
     const signer = new Ed25519Signer(null, "ephemeral");
-    const published = publicMaterial(signer.publicKey(), {
+    const published = publicMaterial(asClassicalKey(signer.publicKey()), {
       keyId: "ephemeral",
       alg: ALG_EDDSA,
       epoch: options.epoch,

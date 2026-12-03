@@ -136,7 +136,33 @@ export {
 } from "./keys.js";
 export type { Algorithm } from "./keys.js";
 
-export { ES256Signer, Ed25519Signer, asSigner, asSyncSigner, signEncodedAsync, signEncodedSync } from "./signer.js";
+export {
+  ES256Signer,
+  Ed25519Signer,
+  PqSigner,
+  asSigner,
+  asSyncSigner,
+  generatePqSigner,
+  signEncodedAsync,
+  signEncodedSync,
+} from "./signer.js";
+export {
+  ALG_MLDSA65,
+  ALG_MLDSA65_ED25519,
+  ALG_SLHDSA_SHA2_128F,
+  ALG_SLHDSA_SHA2_128S,
+  CompositePrivateKey,
+  CompositePublicKey,
+  PQ_ALGS,
+  PUBLIC_KEY_SIZES,
+  SIGNATURE_SIZES,
+  compositeMessageRepresentative,
+  generatePqPrivateKey,
+  pqSupported,
+} from "./pq.js";
+export type { PqAlgorithm } from "./pq.js";
+export type { PrivateKeyLike, PublicKeyLike } from "./keys.js";
+export { loadSubjectPublicKey } from "./keys.js";
 export type { Signer, SyncSigner } from "./signer.js";
 
 export {

@@ -13,7 +13,6 @@
  * in a set. A tool may override the server policy.
  */
 
-import { KeyObject } from "node:crypto";
 import {
   AnchorCacheStale,
   AnchorKeyConflict,
@@ -29,7 +28,8 @@ import {
   ScopeViolation,
 } from "./errors.js";
 import {
-  ALG_ES256,
+  SUPPORTED_ALGS,
+  type PublicKeyLike,
   algorithmOfPublicKey,
   isSupportedPublicKey,
   loadPublicKey,
@@ -84,10 +84,10 @@ export function requireDistinctAnchors(certs: ReadonlyArray<Record<string, unkno
 
 /** One issuer public key addressed by `issuer_key_id` during rotation. */
 export class TrustAnchorKey {
-  readonly publicKey: KeyObject;
+  readonly publicKey: PublicKeyLike;
   readonly keyId: string;
 
-  constructor(publicKey: KeyObject, keyId: string) {
+  constructor(publicKey: PublicKeyLike, keyId: string) {
     if (!isSupportedPublicKey(publicKey)) {
       throw new Malformed("trust anchor key must be an Ed25519 or P-256 public key");
     }
@@ -108,14 +108,14 @@ export interface TrustAnchorOptions {
 /** Out-of-band issuer identity. Not read from the certificate. */
 export class TrustAnchor {
   readonly issuerId: string;
-  readonly publicKey: KeyObject;
+  readonly publicKey: PublicKeyLike;
   readonly epoch: number;
   readonly keyId: string | null;
   readonly keys: readonly TrustAnchorKey[];
 
   constructor(
     issuerId: string,
-    publicKey: KeyObject,
+    publicKey: PublicKeyLike,
     epoch: number,
     options: TrustAnchorOptions = {},
   ) {
@@ -171,7 +171,8 @@ export interface TrustQuery {
 export interface TrustAnchorBackend {
   readonly anchorId: string;
   issuerKeys(): ReadonlySet<string>;
-  trust(query: TrustQuery): string;
+  /** A base64url key, or a typed key (required for SLH-DSA issuers). */
+  trust(query: TrustQuery): string | PublicKeyLike;
 }
 
 function queryMatchesCert(query: TrustQuery): void {
@@ -218,7 +219,7 @@ export class PartyIssuerKey {
       throw new Malformed("party_id must be a non-empty string");
     }
     const alg = options.alg ?? ALG_EDDSA;
-    if (alg !== ALG_EDDSA && alg !== ALG_ES256) {
+    if (!SUPPORTED_ALGS.has(alg)) {
       throw new UnsupportedAlg(`unsupported alg '${String(alg)}'`);
     }
     const keyId = options.keyId ?? null;
@@ -228,7 +229,15 @@ export class PartyIssuerKey {
     if (!Number.isInteger(epoch) || epoch < 0) {
       throw new Malformed("epoch must be a non-negative integer");
     }
-    const loaded = loadPublicKey(publicKey);
+    let loaded: PublicKeyLike;
+    try {
+      loaded = loadPublicKey(publicKey, alg);
+    } catch (err) {
+      if (err instanceof Malformed) {
+        throw new Malformed("issuer key alg does not match the public key");
+      }
+      throw err;
+    }
     if (algorithmOfPublicKey(loaded) !== alg) {
       throw new Malformed("issuer key alg does not match the public key");
     }
@@ -342,7 +351,7 @@ export class TenTrustBackend implements TrustAnchorBackend {
     return new Set(this.parties.filter((party) => !party.revoked).map((party) => party.publicKey));
   }
 
-  trust(query: TrustQuery): string {
+  trust(query: TrustQuery): string | PublicKeyLike {
     queryMatchesCert(query);
     const partyId = partyIdOf(query.cert);
     const selected = this.selectKey(partyId, query.cert);
@@ -355,7 +364,8 @@ export class TenTrustBackend implements TrustAnchorBackend {
       );
     }
     this.narrow(selected, query);
-    return selected.publicKey;
+    // Typed by the registered alg, so a 32-byte SLH-DSA key is not read as Ed25519.
+    return loadPublicKey(selected.publicKey, selected.alg);
   }
 
   private selectKey(partyId: string, cert: Record<string, unknown>): PartyIssuerKey {

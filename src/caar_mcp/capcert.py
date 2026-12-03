@@ -43,6 +43,7 @@ from caar_mcp.keys import (
     bind_subject_algorithm,
     is_supported_public_key,
     load_public_key,
+    load_subject_public_key,
     public_key_b64u,
     same_public_key,
     sign_bytes,
@@ -99,7 +100,7 @@ class TrustAnchorKey:
 
     def __post_init__(self) -> None:
         if not is_supported_public_key(self.public_key):
-            raise Malformed("trust anchor key must be an Ed25519 or P-256 public key")
+            raise Malformed("trust anchor key must be a supported public key (Ed25519, P-256, or a PQ alg)")
         if not isinstance(self.key_id, str) or not self.key_id:
             raise Malformed("trust anchor key_id must be a non-empty string")
 
@@ -126,7 +127,7 @@ class TrustAnchor:
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
         if not is_supported_public_key(self.public_key):
-            raise Malformed("trust anchor public_key must be an Ed25519 or P-256 public key")
+            raise Malformed("trust anchor public_key must be a supported public key (Ed25519, P-256, or a PQ alg)")
         if self.key_id is not None and (not isinstance(self.key_id, str) or not self.key_id):
             raise Malformed("trust anchor key_id must be a non-empty string")
         if isinstance(self.keys, str) or not isinstance(self.keys, tuple):
@@ -183,6 +184,7 @@ def issue_capcert(
     issuer_party_id: str | None = None,
     include_alg: bool | None = None,
     issuer_key_id: str | None = None,
+    subject_alg: str | None = None,
 ) -> dict[str, Any]:
     """Sign a CapCert with the issuer key. The subject key is inside the signed body."""
     body = _capcert_body(
@@ -204,6 +206,7 @@ def issue_capcert(
         issuer_party_id=issuer_party_id,
         include_alg=include_alg,
         issuer_key_id=issuer_key_id,
+        subject_alg=subject_alg,
     )
     signer = as_signer(issuer_private_key)
     signed = dict(body)
@@ -231,6 +234,7 @@ async def issue_capcert_async(
     issuer_party_id: str | None = None,
     include_alg: bool | None = None,
     issuer_key_id: str | None = None,
+    subject_alg: str | None = None,
 ) -> dict[str, Any]:
     """Async ``issue_capcert``. The signer may implement ``sign`` as a coroutine."""
     body = _capcert_body(
@@ -252,6 +256,7 @@ async def issue_capcert_async(
         issuer_party_id=issuer_party_id,
         include_alg=include_alg,
         issuer_key_id=issuer_key_id,
+        subject_alg=subject_alg,
     )
     signer = as_signer(issuer_private_key)
     signed = dict(body)
@@ -279,6 +284,7 @@ def _capcert_body(
     issuer_party_id: str | None,
     include_alg: bool | None,
     issuer_key_id: str | None,
+    subject_alg: str | None = None,
 ) -> dict[str, Any]:
     signer = as_signer(issuer_private_key)
     if not isinstance(issuer_id, str) or not issuer_id:
@@ -290,7 +296,9 @@ def _capcert_body(
     if not isinstance(role, str) or role not in VALID_ROLES:
         raise Malformed("CapCert role must be 'caller' or 'server'")
     # Reject a key we cannot load. The bytes are what the signature covers.
-    subject_key = load_public_key(subject_public_key)
+    # ``subject_alg`` is only needed for SLH-DSA (32 bytes, same as Ed25519);
+    # otherwise the length types the key. A given subject_alg must match it.
+    subject_key = load_public_key(subject_public_key, alg=subject_alg)
     not_before = ensure_utc(not_before, what="not_before")
     end = _resolve_not_after(not_before, expires_at, not_after, lifetime)
     if end <= not_before:
@@ -337,9 +345,11 @@ def _capcert_body(
     )
     from caar_mcp.keys import algorithm_of_public_key, ALG_EDDSA
 
-    subject_alg = algorithm_of_public_key(subject_key)
-    if subject_alg != ALG_EDDSA:
-        body["subject_alg"] = subject_alg
+    resolved_subject_alg = algorithm_of_public_key(subject_key)
+    if subject_alg is not None and subject_alg != resolved_subject_alg:
+        raise Malformed("subject_alg does not match the subject public key")
+    if resolved_subject_alg != ALG_EDDSA:
+        body["subject_alg"] = resolved_subject_alg
     elif include_alg:
         body["subject_alg"] = ALG_EDDSA
     return body
@@ -461,7 +471,12 @@ def verify_capcert(
             now=now,
             cert=body,
         )
-        selected = load_public_key(verification_key)
+        # A backend may return a typed key (needed for SLH-DSA issuers, whose
+        # 32-byte keys cannot be typed by length) or a base64url string.
+        if is_supported_public_key(verification_key):
+            selected = verification_key
+        else:
+            selected = load_public_key(verification_key)
         bind_algorithm(body, selected)
         verify_bytes(selected, signature, canonicalize(body), kind="capcert")
     if revoked is not None and body["cert_id"] in revoked:
@@ -503,7 +518,7 @@ def _check_shape(body: dict[str, Any]) -> None:
     for field in ("cert_id", "issuer_id", "subject_id", "subject_public_key"):
         if not isinstance(body.get(field), str) or not body[field]:
             raise Malformed(f"CapCert {field} must be a non-empty string")
-    load_public_key(body["subject_public_key"])
+    load_subject_public_key(body)
     epoch = body.get("epoch")
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
         raise Malformed("CapCert epoch must be a non-negative integer")

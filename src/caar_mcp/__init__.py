@@ -49,7 +49,17 @@ from caar_mcp.nonce import (
     SyncNonceStoreAdapter,
 )
 from caar_mcp.receipt import sign_receipt, sign_receipt_async, verify_receipt
-from caar_mcp.signer import ES256Signer, Ed25519Signer
+from caar_mcp.pq import (
+    ALG_MLDSA65,
+    ALG_MLDSA65_ED25519,
+    ALG_SLHDSA_SHA2_128F,
+    ALG_SLHDSA_SHA2_128S,
+    MLDSA65Ed25519PrivateKey,
+    MLDSA65Ed25519PublicKey,
+    SLHDSAPrivateKey,
+    SLHDSAPublicKey,
+)
+from caar_mcp.signer import ES256Signer, Ed25519Signer, MLDSA65Ed25519Signer, MLDSA65Signer, SLHDSASigner
 from caar_mcp.transport import (
     HOP_HEADER,
     decode_hop_header,
@@ -75,6 +85,17 @@ from caar_mcp.functions import (
 __all__ = [
     "ALG_EDDSA",
     "ALG_ES256",
+    "ALG_MLDSA65",
+    "ALG_MLDSA65_ED25519",
+    "ALG_SLHDSA_SHA2_128F",
+    "ALG_SLHDSA_SHA2_128S",
+    "MLDSA65Ed25519PrivateKey",
+    "MLDSA65Ed25519PublicKey",
+    "MLDSA65Ed25519Signer",
+    "MLDSA65Signer",
+    "SLHDSAPrivateKey",
+    "SLHDSAPublicKey",
+    "SLHDSASigner",
     "AcceptAnyOf",
     "AcceptTenOnly",
     "AlgMismatch",

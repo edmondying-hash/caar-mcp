@@ -35,7 +35,7 @@ from caar_mcp.errors import (
     RoleViolation,
     ScopeViolation,
 )
-from caar_mcp.keys import ALG_ES256, algorithm_of_public_key, load_public_key, public_key_b64u, same_public_key
+from caar_mcp.keys import ALG_ES256, SUPPORTED_ALGS, algorithm_of_public_key, load_public_key, public_key_b64u, same_public_key
 from caar_mcp.timeutil import ensure_utc
 
 ANCHOR_TEN = "ten"
@@ -154,7 +154,7 @@ class PartyIssuerKey:
     def __post_init__(self) -> None:
         if not isinstance(self.party_id, str) or not self.party_id:
             raise Malformed("party_id must be a non-empty string")
-        if self.alg not in {ALG_EDDSA, ALG_ES256}:
+        if self.alg not in SUPPORTED_ALGS:
             raise UnsupportedAlg(f"unsupported alg {self.alg!r}")
         if self.key_id is not None and (not isinstance(self.key_id, str) or not self.key_id):
             raise Malformed("issuer key_id must be a non-empty string")
@@ -162,7 +162,10 @@ class PartyIssuerKey:
             raise Malformed("issuer key revoked must be a boolean")
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
-        loaded = load_public_key(self.public_key)
+        try:
+            loaded = load_public_key(self.public_key, alg=self.alg)
+        except Malformed as exc:
+            raise Malformed("issuer key alg does not match the public key") from exc
         if algorithm_of_public_key(loaded) != self.alg:
             raise Malformed("issuer key alg does not match the public key")
         object.__setattr__(self, "public_key", public_key_b64u(loaded))
@@ -274,7 +277,7 @@ class TenTrustBackend:
         scopes: Sequence[str],
         now: datetime,
         cert: Mapping[str, Any],
-    ) -> str:
+    ) -> Any:
         del now
         _query_matches_cert(
             cert,
@@ -293,7 +296,8 @@ class TenTrustBackend:
                 f"CapCert epoch {cert.get('epoch')} does not match anchor epoch {selected.epoch}"
             )
         self._narrow(selected, cert, subject_id, subject_public_key, role, scopes)
-        return selected.public_key
+        # Typed by the registered alg, so a 32-byte SLH-DSA key is not read as Ed25519.
+        return load_public_key(selected.public_key, alg=selected.alg)
 
     def _select_key(self, party_id: str, cert: Mapping[str, Any]) -> PartyIssuerKey:
         echoed = cert.get("issuer_public_key")

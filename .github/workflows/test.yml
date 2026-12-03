@@ -20,14 +20,21 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Test
         run: pytest
+      - name: Test optional SLH-DSA backend
+        run: pip install -e ".[slh-dsa]" && pytest tests/test_pq.py
 
   typescript:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22: PQ tests skip (no ML-DSA in node:crypto). 24: PQ tests run (OpenSSL 3.5).
+        node-version: ["22", "24"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node-version }}
           cache: "npm"
           cache-dependency-path: typescript/package-lock.json
       - uses: actions/setup-python@v5

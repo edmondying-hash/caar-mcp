@@ -16,7 +16,7 @@ import {
   type SyncSigner,
 } from "caar-mcp";
 import { ConfigError } from "./http-error.js";
-import type { PublishedKey } from "./keys.js";
+import { asClassicalAlg, type PublishedKey } from "./keys.js";
 
 export const TRUST_VERSION = "caar.ten-trust/v0" as const;
 
@@ -95,7 +95,7 @@ export async function buildTrustDocument(options: {
     const raw = await signer.sign(bytes);
     signatures.push({
       key_id: signer.keyId,
-      alg: signer.alg,
+      alg: asClassicalAlg(signer.alg),
       signature: b64uEncode(raw),
     });
   }

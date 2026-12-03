@@ -30,7 +30,7 @@ import {
 import { DEFAULT_FUTURE_SKEW_MS } from "../hop.js";
 import {
   bindAlgorithm,
-  loadPublicKey,
+  loadSubjectPublicKey,
   publicKeyB64u,
   sameDigest,
   samePublicKey,
@@ -327,7 +327,7 @@ export function verifyToolManifest(
   if (serviceId !== verifiedCert.subject_id) {
     throw new CapCertKeyMismatch("manifest service_id does not match the CapCert subject");
   }
-  const subjectKey = loadPublicKey(verifiedCert.subject_public_key);
+  const subjectKey = loadSubjectPublicKey(verifiedCert as unknown as Record<string, unknown>);
   bindAlgorithm(body, subjectKey);
   verifyBytes(subjectKey, signature, canonicalize(body), "manifest");
   const issuedAt = parseTime(body.issued_at, "issued_at");

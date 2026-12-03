@@ -8,7 +8,7 @@
  * `alg` must match that key. Absent `alg` means EdDSA.
  */
 
-import { KeyObject, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import {
   TenTrustBackend,
@@ -39,6 +39,8 @@ import {
   bindAlgorithm,
   bindSubjectAlgorithm,
   loadPublicKey,
+  loadSubjectPublicKey,
+  type PrivateKeyLike,
   publicKeyB64u,
   samePublicKey,
   verifyBytes,
@@ -158,10 +160,12 @@ function normalizeDigests(digests: unknown, tools: string[]): Record<string, str
 }
 
 export interface IssueCapCertOptions {
-  issuerPrivateKey: KeyObject | SyncSigner;
+  issuerPrivateKey: PrivateKeyLike | SyncSigner;
   issuerId: string;
   subjectId: string;
   subjectPublicKey: string;
+  /** Required for an SLH-DSA subject key; otherwise inferred and checked. */
+  subjectAlg?: string | null;
   epoch: number;
   notBefore: Date;
   expiresAt?: Date | null;
@@ -186,7 +190,7 @@ export function issueCapcert(options: IssueCapCertOptions): CapCert {
 }
 
 /** Async `issueCapcert`. The signer may return a Promise from `sign`. */
-export async function issueCapcertAsync(options: IssueCapCertOptions & { issuerPrivateKey: KeyObject | Signer }): Promise<CapCert> {
+export async function issueCapcertAsync(options: IssueCapCertOptions & { issuerPrivateKey: PrivateKeyLike | Signer }): Promise<CapCert> {
   const body = capcertBody(options);
   const signature = await signEncodedAsync(asSigner(options.issuerPrivateKey), canonicalize(body));
   return { ...body, signature };
@@ -212,6 +216,7 @@ function capcertBody(options: IssueCapCertOptions): Omit<CapCert, "signature"> {
     issuerPartyId = null,
     includeAlg = null,
     issuerKeyId = null,
+    subjectAlg: subjectAlgOption = null,
   } = options;
 
   const signer = asSyncSigner(issuerPrivateKey);
@@ -227,7 +232,8 @@ function capcertBody(options: IssueCapCertOptions): Omit<CapCert, "signature"> {
   if (typeof role !== "string" || !VALID_ROLES.has(role)) {
     throw new Malformed("CapCert role must be 'caller' or 'server'");
   }
-  loadPublicKey(subjectPublicKey);
+  // `subjectAlg` is only needed for SLH-DSA (32 bytes, same as Ed25519).
+  loadPublicKey(subjectPublicKey, subjectAlgOption);
   const start = ensureUtc(notBefore, "not_before");
   const end = resolveNotAfter(start, expiresAt, notAfter, lifetimeMs);
   if (end.getTime() <= start.getTime()) {
@@ -276,7 +282,10 @@ function capcertBody(options: IssueCapCertOptions): Omit<CapCert, "signature"> {
     }
     signedBody = { ...signedBody, issuer_party_id: issuerPartyId };
   }
-  const subjectAlg = algorithmOfPublicKey(loadPublicKey(subjectPublicKey));
+  const subjectAlg = algorithmOfPublicKey(loadPublicKey(subjectPublicKey, subjectAlgOption));
+  if (subjectAlgOption !== null && subjectAlgOption !== undefined && subjectAlgOption !== subjectAlg) {
+    throw new Malformed("subject_alg does not match the subject public key");
+  }
   if (subjectAlg !== ALG_EDDSA) {
     signedBody = { ...signedBody, subject_alg: subjectAlg };
   } else if (includeAlg) {
@@ -412,7 +421,7 @@ export function verifyCapcert(
       now: nowDate,
       cert: body,
     });
-    const selected = loadPublicKey(verificationKey);
+    const selected = typeof verificationKey === "string" ? loadPublicKey(verificationKey) : verificationKey;
     bindAlgorithm(body, selected);
     verifyBytes(selected, signature, canonicalize(body), "capcert");
   }
@@ -467,7 +476,7 @@ function checkShape(body: Record<string, unknown>): void {
       throw new Malformed(`CapCert ${field} must be a non-empty string`);
     }
   }
-  loadPublicKey(body.subject_public_key);
+  loadSubjectPublicKey(body);
   const epoch = body.epoch;
   if (typeof epoch !== "number" || !Number.isInteger(epoch) || epoch < 0) {
     throw new Malformed("CapCert epoch must be a non-negative integer");

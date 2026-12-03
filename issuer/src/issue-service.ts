@@ -12,6 +12,7 @@ import {
   verifyCapcert,
   type CapCert,
 } from "caar-mcp";
+import { KeyObject } from "node:crypto";
 import { HttpError } from "./http-error.js";
 import { authorizeIssue, type ParsedIssueRequest } from "./policy.js";
 import type { Runtime } from "./runtime.js";
@@ -24,6 +25,9 @@ export interface IssueOutcome {
 
 function subjectAlgorithm(publicKey: string): "EdDSA" | "ES256" {
   const key = loadPublicKey(publicKey);
+  if (!(key instanceof KeyObject)) {
+    throw new HttpError(400, "malformed", "subject key algorithm is not supported");
+  }
   if (key.asymmetricKeyType === "ed25519") {
     return "EdDSA";
   }

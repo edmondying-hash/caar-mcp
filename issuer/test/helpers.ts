@@ -10,7 +10,7 @@ import {
 } from "caar-mcp";
 import type { ServiceConfig } from "../src/config.js";
 import { hashApiKey } from "../src/api-key.js";
-import type { PublishedKey } from "../src/keys.js";
+import { asClassicalAlg, asClassicalKey, type PublishedKey } from "../src/keys.js";
 import { createLogger, type Logger } from "../src/log.js";
 import { buildRuntime, type Runtime } from "../src/runtime.js";
 import { createServer } from "../src/server.js";
@@ -22,13 +22,13 @@ export const PEPPER = "test-pepper";
 export const ADMIN_KEY = "admin-test-key-0123456789-abcdef";
 
 export function publishKey(signer: SyncSigner, revoked = false): PublishedKey {
-  const pem = signer.publicKey().export({ type: "spki", format: "pem" });
+  const pem = asClassicalKey(signer.publicKey()).export({ type: "spki", format: "pem" });
   if (typeof pem !== "string") {
     throw new Error("public key export failed");
   }
   return {
     keyId: signer.keyId,
-    alg: signer.alg,
+    alg: asClassicalAlg(signer.alg),
     publicKey: signer.publicKeyB64u(),
     publicKeyPem: pem,
     epoch: EPOCH,
