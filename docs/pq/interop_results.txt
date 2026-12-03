@@ -1,0 +1,8 @@
+ML-DSA-65            Go-signed CapCert body verifies in caar_mcp (Python)
+ML-DSA-65-Ed25519    Go-signed CapCert body verifies in caar_mcp (Python)
+ML-DSA-65            Python-signed -> OpenSSL 3.5.9 verify: OK; tamper rejected: True
+ML-DSA-65            OpenSSL-signed -> caar_mcp verify: OK (sig 3309 bytes, pk 1952 bytes, SPKI prefix matches)
+SLH-DSA-SHA2-128s    Python-signed -> OpenSSL 3.5.9 verify: OK; tamper rejected: True
+SLH-DSA-SHA2-128s    OpenSSL-signed -> caar_mcp verify: OK (sig 7856 bytes, pk 32 bytes, SPKI prefix matches)
+SLH-DSA-SHA2-128f    Python-signed -> OpenSSL 3.5.9 verify: OK; tamper rejected: True
+SLH-DSA-SHA2-128f    OpenSSL-signed -> caar_mcp verify: OK (sig 17088 bytes, pk 32 bytes, SPKI prefix matches)

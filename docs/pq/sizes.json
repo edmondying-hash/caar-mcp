@@ -1,0 +1,390 @@
+{
+ "rows": [
+  {
+   "issuer_alg": "EdDSA",
+   "subject_alg": "EdDSA",
+   "chain_depth": 1,
+   "capcert_json_bytes": 587,
+   "hop_json_bytes": 1146,
+   "x_caar_hop_header_bytes": 1528,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "EdDSA",
+   "subject_alg": "EdDSA",
+   "chain_depth": 2,
+   "capcert_json_bytes": 587,
+   "hop_json_bytes": 2353,
+   "x_caar_hop_header_bytes": 3138,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "EdDSA",
+   "subject_alg": "EdDSA",
+   "chain_depth": 4,
+   "capcert_json_bytes": 587,
+   "hop_json_bytes": 4767,
+   "x_caar_hop_header_bytes": 6356,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ES256",
+   "subject_alg": "EdDSA",
+   "chain_depth": 1,
+   "capcert_json_bytes": 601,
+   "hop_json_bytes": 1160,
+   "x_caar_hop_header_bytes": 1547,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ES256",
+   "subject_alg": "EdDSA",
+   "chain_depth": 2,
+   "capcert_json_bytes": 601,
+   "hop_json_bytes": 2381,
+   "x_caar_hop_header_bytes": 3175,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ES256",
+   "subject_alg": "EdDSA",
+   "chain_depth": 4,
+   "capcert_json_bytes": 601,
+   "hop_json_bytes": 4823,
+   "x_caar_hop_header_bytes": 6431,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ML-DSA-65",
+   "subject_alg": "EdDSA",
+   "chain_depth": 1,
+   "capcert_json_bytes": 4931,
+   "hop_json_bytes": 5490,
+   "x_caar_hop_header_bytes": 7320,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ML-DSA-65",
+   "subject_alg": "EdDSA",
+   "chain_depth": 2,
+   "capcert_json_bytes": 4931,
+   "hop_json_bytes": 11041,
+   "x_caar_hop_header_bytes": 14722,
+   "fits_nginx_8k": false,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ML-DSA-65",
+   "subject_alg": "EdDSA",
+   "chain_depth": 4,
+   "capcert_json_bytes": 4931,
+   "hop_json_bytes": 22143,
+   "x_caar_hop_header_bytes": 29524,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "ML-DSA-65-Ed25519",
+   "subject_alg": "EdDSA",
+   "chain_depth": 1,
+   "capcert_json_bytes": 5025,
+   "hop_json_bytes": 5584,
+   "x_caar_hop_header_bytes": 7446,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ML-DSA-65-Ed25519",
+   "subject_alg": "EdDSA",
+   "chain_depth": 2,
+   "capcert_json_bytes": 5025,
+   "hop_json_bytes": 11229,
+   "x_caar_hop_header_bytes": 14972,
+   "fits_nginx_8k": false,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ML-DSA-65-Ed25519",
+   "subject_alg": "EdDSA",
+   "chain_depth": 4,
+   "capcert_json_bytes": 5025,
+   "hop_json_bytes": 22519,
+   "x_caar_hop_header_bytes": 30026,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "EdDSA",
+   "chain_depth": 1,
+   "capcert_json_bytes": 11002,
+   "hop_json_bytes": 11561,
+   "x_caar_hop_header_bytes": 15415,
+   "fits_nginx_8k": false,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "EdDSA",
+   "chain_depth": 2,
+   "capcert_json_bytes": 11002,
+   "hop_json_bytes": 23183,
+   "x_caar_hop_header_bytes": 30911,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "EdDSA",
+   "chain_depth": 4,
+   "capcert_json_bytes": 11002,
+   "hop_json_bytes": 46427,
+   "x_caar_hop_header_bytes": 61903,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128f",
+   "subject_alg": "EdDSA",
+   "chain_depth": 1,
+   "capcert_json_bytes": 23311,
+   "hop_json_bytes": 23870,
+   "x_caar_hop_header_bytes": 31827,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128f",
+   "subject_alg": "EdDSA",
+   "chain_depth": 2,
+   "capcert_json_bytes": 23311,
+   "hop_json_bytes": 47801,
+   "x_caar_hop_header_bytes": 63735,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128f",
+   "subject_alg": "EdDSA",
+   "chain_depth": 4,
+   "capcert_json_bytes": 23311,
+   "hop_json_bytes": 95663,
+   "x_caar_hop_header_bytes": 127551,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "ES256",
+   "subject_alg": "ES256",
+   "chain_depth": 1,
+   "capcert_json_bytes": 667,
+   "hop_json_bytes": 1240,
+   "x_caar_hop_header_bytes": 1654,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ES256",
+   "subject_alg": "ES256",
+   "chain_depth": 2,
+   "capcert_json_bytes": 667,
+   "hop_json_bytes": 2541,
+   "x_caar_hop_header_bytes": 3388,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ES256",
+   "subject_alg": "ES256",
+   "chain_depth": 4,
+   "capcert_json_bytes": 667,
+   "hop_json_bytes": 5143,
+   "x_caar_hop_header_bytes": 6858,
+   "fits_nginx_8k": true,
+   "fits_node_16k": true
+  },
+  {
+   "issuer_alg": "ML-DSA-65",
+   "subject_alg": "ML-DSA-65",
+   "chain_depth": 1,
+   "capcert_json_bytes": 7517,
+   "hop_json_bytes": 12420,
+   "x_caar_hop_header_bytes": 16560,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "ML-DSA-65",
+   "subject_alg": "ML-DSA-65",
+   "chain_depth": 2,
+   "capcert_json_bytes": 7517,
+   "hop_json_bytes": 24901,
+   "x_caar_hop_header_bytes": 33202,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "ML-DSA-65",
+   "subject_alg": "ML-DSA-65",
+   "chain_depth": 4,
+   "capcert_json_bytes": 7517,
+   "hop_json_bytes": 49863,
+   "x_caar_hop_header_bytes": 66484,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "ML-DSA-65-Ed25519",
+   "subject_alg": "ML-DSA-65-Ed25519",
+   "chain_depth": 1,
+   "capcert_json_bytes": 7662,
+   "hop_json_bytes": 12659,
+   "x_caar_hop_header_bytes": 16879,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "ML-DSA-65-Ed25519",
+   "subject_alg": "ML-DSA-65-Ed25519",
+   "chain_depth": 2,
+   "capcert_json_bytes": 7662,
+   "hop_json_bytes": 25379,
+   "x_caar_hop_header_bytes": 33839,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "ML-DSA-65-Ed25519",
+   "subject_alg": "ML-DSA-65-Ed25519",
+   "chain_depth": 4,
+   "capcert_json_bytes": 7662,
+   "hop_json_bytes": 50819,
+   "x_caar_hop_header_bytes": 67759,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "SLH-DSA-SHA2-128s",
+   "chain_depth": 1,
+   "capcert_json_bytes": 11036,
+   "hop_json_bytes": 22010,
+   "x_caar_hop_header_bytes": 29347,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "SLH-DSA-SHA2-128s",
+   "chain_depth": 2,
+   "capcert_json_bytes": 11036,
+   "hop_json_bytes": 44081,
+   "x_caar_hop_header_bytes": 58775,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "SLH-DSA-SHA2-128s",
+   "chain_depth": 4,
+   "capcert_json_bytes": 11036,
+   "hop_json_bytes": 88223,
+   "x_caar_hop_header_bytes": 117631,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128f",
+   "subject_alg": "SLH-DSA-SHA2-128f",
+   "chain_depth": 1,
+   "capcert_json_bytes": 23345,
+   "hop_json_bytes": 46628,
+   "x_caar_hop_header_bytes": 62171,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128f",
+   "subject_alg": "SLH-DSA-SHA2-128f",
+   "chain_depth": 2,
+   "capcert_json_bytes": 23345,
+   "hop_json_bytes": 93317,
+   "x_caar_hop_header_bytes": 124423,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128f",
+   "subject_alg": "SLH-DSA-SHA2-128f",
+   "chain_depth": 4,
+   "capcert_json_bytes": 23345,
+   "hop_json_bytes": 186695,
+   "x_caar_hop_header_bytes": 248927,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "ML-DSA-65",
+   "chain_depth": 1,
+   "capcert_json_bytes": 13588,
+   "hop_json_bytes": 18491,
+   "x_caar_hop_header_bytes": 24655,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "ML-DSA-65",
+   "chain_depth": 2,
+   "capcert_json_bytes": 13588,
+   "hop_json_bytes": 37043,
+   "x_caar_hop_header_bytes": 49391,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  },
+  {
+   "issuer_alg": "SLH-DSA-SHA2-128s",
+   "subject_alg": "ML-DSA-65",
+   "chain_depth": 4,
+   "capcert_json_bytes": 13588,
+   "hop_json_bytes": 74147,
+   "x_caar_hop_header_bytes": 98863,
+   "fits_nginx_8k": false,
+   "fits_node_16k": false
+  }
+ ],
+ "timings": {
+  "EdDSA": {
+   "sign_ms_median": 0.028,
+   "verify_ms_median": 0.084
+  },
+  "ES256": {
+   "sign_ms_median": 0.024,
+   "verify_ms_median": 0.064
+  },
+  "ML-DSA-65": {
+   "sign_ms_median": 0.461,
+   "verify_ms_median": 0.153
+  },
+  "ML-DSA-65-Ed25519": {
+   "sign_ms_median": 0.75,
+   "verify_ms_median": 0.252
+  },
+  "SLH-DSA-SHA2-128s": {
+   "sign_ms_median": 211.991,
+   "verify_ms_median": 0.28
+  },
+  "SLH-DSA-SHA2-128f": {
+   "sign_ms_median": 10.683,
+   "verify_ms_median": 0.751
+  }
+ }
+}

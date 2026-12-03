@@ -36,7 +36,7 @@ import {
 } from "./errors.js";
 import {
   bindAlgorithm,
-  loadPublicKey,
+  loadSubjectPublicKey,
   publicKeyB64u,
   sameDigest,
   samePublicKey,
@@ -410,7 +410,7 @@ function verifyHopInternal(
   const capcert = presented[0]!;
   const subject = capcert.subject_public_key;
   rejectUnboundKey(body, subject);
-  const subjectKey = loadPublicKey(subject);
+  const subjectKey = loadSubjectPublicKey(capcert as unknown as Record<string, unknown>);
   bindAlgorithm(body, subjectKey);
   verifyBytes(subjectKey, signature, canonicalize(body), "hop");
 

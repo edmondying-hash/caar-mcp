@@ -202,6 +202,8 @@ function receiptBody(options: SignReceiptOptions): ReceiptBody {
 
 export interface VerifyReceiptOptions {
   serverSubjectPublicKey: string;
+  /** The server CapCert's subject_alg. Required for an SLH-DSA server key. */
+  serverSubjectAlg?: string | null;
   serverCertId: string;
   hop: Pick<HopEnvelope, "hop_id" | "nonce" | "tool_name" | "tool_digest" | "args_digest">;
   resultDigest: string;
@@ -259,7 +261,8 @@ export function verifyReceipt(
       throw new Malformed("server_key_id must be a non-empty string");
     }
   }
-  const serverKey = loadPublicKey(serverSubjectPublicKey);
+  // Pass `serverSubjectAlg` (the server CapCert's subject_alg) for an SLH-DSA server key.
+  const serverKey = loadPublicKey(serverSubjectPublicKey, options.serverSubjectAlg ?? null);
   bindAlgorithm(body, serverKey);
   for (const field of [
     "receipt_id",

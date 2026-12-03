@@ -18,6 +18,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest==9.2.0"]
+# ML-DSA-65 and ML-DSA-65-Ed25519 need nothing extra: cryptography >= 48 ships
+# ML-DSA in its OpenSSL 3.5+ wheels. SLH-DSA is optional and experimental.
+slh-dsa = ["pqcrypto==1.0.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

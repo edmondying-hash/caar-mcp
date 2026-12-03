@@ -38,6 +38,7 @@ from caar_mcp.errors import (
 from caar_mcp.keys import (
     bind_algorithm,
     load_public_key,
+    load_subject_public_key,
     public_key_b64u,
     same_digest,
     same_public_key,
@@ -347,7 +348,7 @@ def verify_hop(
     )
     subject = capcert["subject_public_key"]
     _reject_unbound_key(body, subject)
-    subject_key = load_public_key(subject)
+    subject_key = load_subject_public_key(capcert)
     bind_algorithm(body, subject_key)
     verify_bytes(subject_key, signature, canonicalize(body), kind="hop")
     issued_at = parse_time(body["issued_at"], what="issued_at")

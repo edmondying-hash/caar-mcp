@@ -41,6 +41,7 @@ from caar_mcp.hop import DEFAULT_FUTURE_SKEW
 from caar_mcp.keys import (
     bind_algorithm,
     load_public_key,
+    load_subject_public_key,
     public_key_b64u,
     same_digest,
     same_public_key,
@@ -282,7 +283,7 @@ def verify_tool_manifest(
         raise Malformed("service_id must be a non-empty string")
     if service_id != verified_cert["subject_id"]:
         raise CapCertKeyMismatch("manifest service_id does not match the CapCert subject")
-    subject_key = load_public_key(verified_cert["subject_public_key"])
+    subject_key = load_subject_public_key(verified_cert)
     bind_algorithm(body, subject_key)
     verify_bytes(
         subject_key,

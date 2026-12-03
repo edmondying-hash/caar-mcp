@@ -198,6 +198,7 @@ def verify_receipt(
     server_cert_id: str,
     hop: dict[str, Any],
     result_digest: str,
+    server_subject_alg: str | None = None,
     now: datetime | None = None,
     max_age: timedelta = timedelta(minutes=5),
     max_future_skew: timedelta = timedelta(seconds=60),
@@ -223,7 +224,9 @@ def verify_receipt(
         key_id = body["server_key_id"]
         if not isinstance(key_id, str) or not key_id:
             raise Malformed("server_key_id must be a non-empty string")
-    server_key = load_public_key(server_subject_public_key)
+    # Pass ``server_subject_alg`` (the server CapCert's subject_alg) for an
+    # SLH-DSA server key; other algorithms are typed by length.
+    server_key = load_public_key(server_subject_public_key, alg=server_subject_alg)
     bind_algorithm(body, server_key)
     for field in ("receipt_id", "hop_id", "nonce", "tool_name", "server_cert_id", "status"):
         if not isinstance(body.get(field), str) or not body[field]:

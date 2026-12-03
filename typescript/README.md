@@ -2,6 +2,8 @@
 
 Wire-compatible TypeScript implementation of **CAAR-MCP v0.5.0** (CapCert, signed hops, receipts, MCP middleware, plain LLM function calling, `caar.tool-manifest/v0` signed manifests, pluggable trust-anchor backends, Ed25519 and ES256 signers, and async nonce stores).
 
+Optional post-quantum algorithms (`ML-DSA-65`, `ML-DSA-65-Ed25519`, `SLH-DSA-SHA2-128s`, `SLH-DSA-SHA2-128f`) use `node:crypto` only and need Node 24.7 or later; on older Node they fail closed with `unsupported_alg`. See `PqSigner`, `pqSupported()` and [../docs/pq/POST-QUANTUM.md](../docs/pq/POST-QUANTUM.md).
+
 Requires **Node.js >= 22.13** (uses built-in `node:crypto`, `node:sqlite`, `node:http`, and Fetch API; the only runtime dependency is `@modelcontextprotocol/sdk`).
 
 ## Quickstart

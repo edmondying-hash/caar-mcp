@@ -1,8 +1,9 @@
 /**
  * Signer interface.
  *
- * `sign` returns raw signature bytes (64-byte Ed25519, or ES256 as 64-byte
- * JOSE `r || s` or DER). The wire encoding is unpadded base64url and, for
+ * `sign` returns raw signature bytes (64-byte Ed25519, ES256 as 64-byte
+ * JOSE `r || s` or DER, or the exact FIPS 204 / FIPS 205 / composite length
+ * for the post-quantum algorithms in `pq.ts`). The wire encoding is unpadded base64url and, for
  * ES256, low-S. An in-process signer is the default. A KMS, HSM, or other
  * remote signer implements the same methods and keeps the private key elsewhere.
  *
@@ -20,16 +21,30 @@ import {
   canonicalEs256Signature,
   isEd25519PrivateKey,
   isP256PrivateKey,
+  type Algorithm,
+  type PrivateKeyLike,
+  type PublicKeyLike,
   publicKeyB64u,
   publicKeyOf,
 } from "./keys.js";
+import {
+  ALG_MLDSA65,
+  ALG_MLDSA65_ED25519,
+  CompositePrivateKey,
+  PQ_ALGS,
+  type PqAlgorithm,
+  SIGNATURE_SIZES,
+  generatePqPrivateKey,
+  pqAlgorithmOfKeyObject,
+  pqSign,
+} from "./pq.js";
 
 export interface Signer {
   /** `""` means the signed document omits the key id. */
   readonly keyId: string;
-  readonly alg: "EdDSA" | "ES256";
+  readonly alg: Algorithm;
   sign(bytes: Uint8Array): Promise<Uint8Array>;
-  publicKey(): KeyObject;
+  publicKey(): PublicKeyLike;
   publicKeyB64u(): string;
 }
 
@@ -111,8 +126,67 @@ export class ES256Signer implements SyncSigner {
   }
 }
 
+/**
+ * In-process post-quantum signer: ML-DSA-65, ML-DSA-65-Ed25519 (composite),
+ * SLH-DSA-SHA2-128s or SLH-DSA-SHA2-128f. Needs Node.js with OpenSSL 3.5+.
+ */
+export class PqSigner implements SyncSigner {
+  readonly alg: PqAlgorithm;
+  readonly keyId: string;
+  private readonly _privateKey: KeyObject | CompositePrivateKey;
+
+  constructor(
+    privateKey?: KeyObject | CompositePrivateKey | null,
+    keyId: string | null = null,
+    alg: PqAlgorithm = ALG_MLDSA65,
+  ) {
+    const key = privateKey ?? generatePqPrivateKey(alg);
+    const keyAlg =
+      key instanceof CompositePrivateKey
+        ? ALG_MLDSA65_ED25519
+        : key.type === "private"
+          ? pqAlgorithmOfKeyObject(key)
+          : null;
+    if (keyAlg === null) {
+      throw new Malformed("PqSigner requires an ML-DSA-65, composite, or SLH-DSA private key");
+    }
+    checkKeyId(keyId);
+    this._privateKey = key;
+    this.alg = keyAlg;
+    this.keyId = keyId ?? "";
+  }
+
+  publicKey(): PublicKeyLike {
+    return this._privateKey instanceof CompositePrivateKey
+      ? this._privateKey.publicKey()
+      : publicKeyOf(this._privateKey);
+  }
+
+  publicKeyB64u(): string {
+    return publicKeyB64u(this.publicKey());
+  }
+
+  signSync(payload: Uint8Array): Uint8Array {
+    return pqSign(this._privateKey, Buffer.from(payload));
+  }
+
+  async sign(payload: Uint8Array): Promise<Uint8Array> {
+    return this.signSync(payload);
+  }
+}
+
+/** Convenience: a fresh in-process signer for a PQ alg (tests, demo). */
+export function generatePqSigner(alg: PqAlgorithm = ALG_MLDSA65, keyId: string | null = null): PqSigner {
+  return new PqSigner(null, keyId, alg);
+}
+
 export function isSyncSigner(value: unknown): value is SyncSigner {
-  if (value instanceof KeyObject || typeof value !== "object" || value === null) {
+  if (
+    value instanceof KeyObject ||
+    value instanceof CompositePrivateKey ||
+    typeof value !== "object" ||
+    value === null
+  ) {
     return false;
   }
   const candidate = value as Partial<SyncSigner>;
@@ -125,7 +199,12 @@ export function isSyncSigner(value: unknown): value is SyncSigner {
 }
 
 export function isSigner(value: unknown): value is Signer {
-  if (value instanceof KeyObject || typeof value !== "object" || value === null) {
+  if (
+    value instanceof KeyObject ||
+    value instanceof CompositePrivateKey ||
+    typeof value !== "object" ||
+    value === null
+  ) {
     return false;
   }
   const candidate = value as Partial<Signer>;
@@ -136,9 +215,15 @@ export function isSigner(value: unknown): value is Signer {
   );
 }
 
-export function asSyncSigner(value: KeyObject | SyncSigner): SyncSigner {
-  if (value instanceof Ed25519Signer || value instanceof ES256Signer) {
+export function asSyncSigner(value: PrivateKeyLike | SyncSigner): SyncSigner {
+  if (value instanceof Ed25519Signer || value instanceof ES256Signer || value instanceof PqSigner) {
     return value;
+  }
+  if (value instanceof CompositePrivateKey) {
+    return new PqSigner(value);
+  }
+  if (value instanceof KeyObject && value.type === "private" && pqAlgorithmOfKeyObject(value) !== null) {
+    return new PqSigner(value);
   }
   if (isSyncSigner(value)) {
     if (!SUPPORTED_ALGS.has(value.alg)) {
@@ -158,8 +243,8 @@ export function asSyncSigner(value: KeyObject | SyncSigner): SyncSigner {
   throw new Malformed("signing key must be a Signer, an Ed25519 private key, or a P-256 private key");
 }
 
-export function asSigner(value: KeyObject | Signer): Signer {
-  if (value instanceof KeyObject) {
+export function asSigner(value: PrivateKeyLike | Signer): Signer {
+  if (value instanceof KeyObject || value instanceof CompositePrivateKey) {
     return asSyncSigner(value);
   }
   if (isSyncSigner(value) || value instanceof Ed25519Signer || value instanceof ES256Signer) {
@@ -237,6 +322,13 @@ function wireSignature(algorithm: string, raw: Buffer): Buffer {
   }
   if (algorithm === ALG_ES256) {
     return canonicalEs256Signature(raw);
+  }
+  if (PQ_ALGS.has(algorithm)) {
+    const expected = SIGNATURE_SIZES[algorithm as PqAlgorithm];
+    if (raw.length !== expected) {
+      throw new Malformed(`${algorithm} signature must be ${expected} bytes`);
+    }
+    return raw;
   }
   throw new UnsupportedAlg(`unsupported alg '${algorithm}'`);
 }

@@ -55,6 +55,8 @@ anchor = TrustAnchor("caar-root", load_issuer_public_key("issuer.pub.pem"), epoc
 
 Absent `alg` means EdDSA, so previously signed objects still verify. An ES256 document always carries `alg: "ES256"`. The verifier uses the trusted key's algorithm and rejects a mismatch (`alg_mismatch`) or any other value, including `none` (`unsupported_alg`). ES256 public keys are the 65-byte uncompressed P-256 point. Signatures are 64-byte JOSE `r || s` with low-S. High-S is rejected.
 
+Post-quantum signing is optional and off by default: `ML-DSA-65`, the composite `ML-DSA-65-Ed25519` (both need only `cryptography`), and experimental `SLH-DSA-SHA2-128s` / `SLH-DSA-SHA2-128f` (`pip install 'caar-mcp[slh-dsa]'`). Use `MLDSA65Signer`, `MLDSA65Ed25519Signer` or `SLHDSASigner(alg=...)` through the same `Signer` interface. An SLH-DSA subject key needs `issue_capcert(..., subject_alg=...)` because its 32 bytes look like Ed25519. Exact encodings are in [DESIGN.md](DESIGN.md); sizes, header limits and the rollout plan are in [docs/pq/POST-QUANTUM.md](docs/pq/POST-QUANTUM.md).
+
 `TrustAnchor(..., key_id="current", keys=(TrustAnchorKey(next_public, "next"),))` holds more than one issuer key. `issuer_key_id` on a CapCert selects one of them. It is not trusted by itself. An unknown id is `unknown_key_id`. Hops, receipts, and manifests may carry `signer_key_id` as a signed hint. The subject public key inside the CapCert remains the verification key.
 
 `AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` implement `AsyncNonceStore.check_and_record`. The SQLite store runs the existing sync store with `asyncio.to_thread`. `verify_hop` and the sync stores are unchanged. `SyncNonceStoreAdapter` wraps a sync store for `verify_hop_async`.

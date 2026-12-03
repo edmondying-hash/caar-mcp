@@ -7,6 +7,9 @@
  *   (32-byte big-endian integers). `s` must be low (`1 <= s <= n/2`).
  *   High-S, zero, or out-of-range components are rejected. Signers emit low-S.
  *
+ * - ML-DSA-65, ML-DSA-65-Ed25519, SLH-DSA-SHA2-128s/f: raw FIPS 204 / FIPS 205 /
+ *   composite bytes with exact lengths, behind Node 24.7+ (see `pq.ts`).
+ *
  * Absent `alg` on a signed document means EdDSA. Verification takes the
  * algorithm from the trusted key and rejects a document whose `alg` disagrees.
  *
@@ -37,13 +40,32 @@ import {
   ReceiptInvalid,
   UnsupportedAlg,
 } from "./errors.js";
+import {
+  ALG_MLDSA65,
+  ALG_MLDSA65_ED25519,
+  CompositePrivateKey,
+  CompositePublicKey,
+  PQ_ALGS,
+  type PqAlgorithm,
+  pqAlgorithmOfKeyObject,
+  pqLoadPublicKey,
+  pqRawPublicKey,
+  pqSign,
+  pqVerify,
+} from "./pq.js";
+
+/** A verification key: a node:crypto KeyObject or a composite ML-DSA-65-Ed25519 key. */
+export type PublicKeyLike = KeyObject | CompositePublicKey;
+/** A signing key: a node:crypto KeyObject or a composite ML-DSA-65-Ed25519 key. */
+export type PrivateKeyLike = KeyObject | CompositePrivateKey;
 
 export const PASSPHRASE_ENV = "CAAR_ISSUER_PASSPHRASE";
 
 export const ALG_EDDSA = "EdDSA" as const;
 export const ALG_ES256 = "ES256" as const;
-export type Algorithm = typeof ALG_EDDSA | typeof ALG_ES256;
-export const SUPPORTED_ALGS: ReadonlySet<string> = new Set([ALG_EDDSA, ALG_ES256]);
+export type Algorithm = typeof ALG_EDDSA | typeof ALG_ES256 | PqAlgorithm;
+/** The alg field is the switch. Every value a verifier accepts is listed here. */
+export const SUPPORTED_ALGS: ReadonlySet<string> = new Set([ALG_EDDSA, ALG_ES256, ...PQ_ALGS]);
 
 /** SEC 1 / FIPS 186-4 group order of P-256. */
 export const P256_ORDER = BigInt(
@@ -93,13 +115,26 @@ export function isP256PublicKey(value: unknown): value is KeyObject {
   );
 }
 
-export function isSupportedPublicKey(value: unknown): value is KeyObject {
+export function isSupportedPublicKey(value: unknown): value is PublicKeyLike {
+  if (value instanceof CompositePublicKey) {
+    return true;
+  }
+  if (value instanceof KeyObject && value.type === "public" && pqAlgorithmOfKeyObject(value) !== null) {
+    return true;
+  }
   return isEd25519PublicKey(value) || isP256PublicKey(value);
 }
 
 /** Algorithm a verifier must use for this trusted key. Never taken from `alg`. */
-export function algorithmOfPublicKey(key: KeyObject): Algorithm {
+export function algorithmOfPublicKey(key: PublicKeyLike | CompositePrivateKey): Algorithm {
+  if (key instanceof CompositePublicKey || key instanceof CompositePrivateKey) {
+    return ALG_MLDSA65_ED25519;
+  }
   const pub = key.type === "private" ? createPublicKey(key) : key;
+  const pqAlg = pqAlgorithmOfKeyObject(pub);
+  if (pqAlg !== null) {
+    return pqAlg;
+  }
   if (isEd25519PublicKey(pub)) {
     return ALG_EDDSA;
   }
@@ -125,7 +160,8 @@ export function generateEs256PrivateKey(): KeyObject {
 }
 
 export function publicKeyOf(privateKey: KeyObject): KeyObject {
-  if (!isEd25519PrivateKey(privateKey) && !isP256PrivateKey(privateKey)) {
+  const isPq = privateKey instanceof KeyObject && privateKey.type === "private" && pqAlgorithmOfKeyObject(privateKey) !== null;
+  if (!isEd25519PrivateKey(privateKey) && !isP256PrivateKey(privateKey) && !isPq) {
     throw new Malformed("key must be an Ed25519 or P-256 private key");
   }
   return createPublicKey(privateKey);
@@ -150,26 +186,37 @@ export function b64uDecode(value: unknown, what: string): Buffer {
   return decoded;
 }
 
-function signerPublicKey(key: unknown): KeyObject | null {
-  if (typeof key !== "object" || key === null || key instanceof KeyObject) {
+function signerPublicKey(key: unknown): PublicKeyLike | null {
+  if (
+    typeof key !== "object" ||
+    key === null ||
+    key instanceof KeyObject ||
+    key instanceof CompositePublicKey
+  ) {
     return null;
   }
   const getter = (key as { publicKey?: unknown }).publicKey;
   if (typeof getter !== "function") {
     return null;
   }
-  const pub = getter.call(key) as KeyObject;
-  return pub instanceof KeyObject ? pub : null;
+  const pub = getter.call(key) as PublicKeyLike;
+  return pub instanceof KeyObject || pub instanceof CompositePublicKey ? pub : null;
 }
 
 export function publicKeyB64u(key: KeyObject | object): string {
   const fromSigner = signerPublicKey(key);
   const material = fromSigner ?? key;
+  if (material instanceof CompositePublicKey) {
+    return b64uEncode(material.raw);
+  }
   if (!(material instanceof KeyObject)) {
     throw new Malformed("key must be an Ed25519 or P-256 key");
   }
   const pub: KeyObject = material.type === "private" ? createPublicKey(material) : material;
   const algorithm = algorithmOfPublicKey(pub);
+  if (PQ_ALGS.has(algorithm)) {
+    return b64uEncode(pqRawPublicKey(pub));
+  }
   const spki = pub.export({ type: "spki", format: "der" }) as Buffer;
   if (algorithm === ALG_EDDSA) {
     return b64uEncode(spki.subarray(spki.length - 32));
@@ -181,8 +228,41 @@ export function publicKeyB64u(key: KeyObject | object): string {
   return b64uEncode(point);
 }
 
-export function loadPublicKey(value: unknown): KeyObject {
+/**
+ * Load a wire public key.
+ *
+ * With `alg` the bytes are parsed strictly for that algorithm. `alg` must come
+ * from a trusted context (a configured anchor, a party key's `alg`, or a
+ * CapCert's issuer-signed `subject_alg`), never from the document being verified.
+ * Without `alg` the length decides: 32 Ed25519, 65 P-256, 1952 ML-DSA-65,
+ * 1984 ML-DSA-65-Ed25519. SLH-DSA (32 bytes) is never inferred.
+ */
+export function loadPublicKey(value: unknown, alg?: string | null): PublicKeyLike {
   const raw = b64uDecode(value, "public key");
+  if (alg !== undefined && alg !== null) {
+    if (typeof alg !== "string") {
+      throw new Malformed("alg must be a string");
+    }
+    if (alg === ALG_EDDSA) {
+      if (raw.length !== 32) {
+        throw new Malformed("EdDSA public key must be 32 bytes");
+      }
+    } else if (alg === ALG_ES256) {
+      if (raw.length !== 65 || raw[0] !== 0x04) {
+        throw new Malformed("ES256 public key must be a 65-byte uncompressed P-256 point");
+      }
+    } else if (PQ_ALGS.has(alg)) {
+      return pqLoadPublicKey(alg as PqAlgorithm, raw);
+    } else {
+      throw new UnsupportedAlg(`unsupported alg '${alg}'`);
+    }
+  }
+  if (raw.length === 1952) {
+    return pqLoadPublicKey(ALG_MLDSA65, raw);
+  }
+  if (raw.length === 1984) {
+    return pqLoadPublicKey(ALG_MLDSA65_ED25519, raw);
+  }
   if (raw.length === 32) {
     const der = Buffer.concat([ED25519_SPKI_PREFIX, raw]);
     return createPublicKey({ key: der, format: "der", type: "spki" });
@@ -207,7 +287,25 @@ export function loadPublicKey(value: unknown): KeyObject {
   );
 }
 
-/** Constant-time compare of two base64url Ed25519 public keys. */
+/** Subject key of a CapCert, typed by its issuer-signed `subject_alg` (absent means EdDSA). */
+export function loadSubjectPublicKey(document: Record<string, unknown>): PublicKeyLike {
+  const subject = document.subject_public_key;
+  if (typeof subject !== "string" || !subject) {
+    throw new Malformed("subject_public_key must be a non-empty string");
+  }
+  const declared = Object.prototype.hasOwnProperty.call(document, "subject_alg")
+    ? document.subject_alg
+    : ALG_EDDSA;
+  if (typeof declared !== "string") {
+    throw new Malformed("subject_alg must be a string");
+  }
+  if (!SUPPORTED_ALGS.has(declared)) {
+    throw new UnsupportedAlg(`unsupported alg '${declared}'`);
+  }
+  return loadPublicKey(subject, declared);
+}
+
+/** Constant-time compare of two base64url public keys. */
 export function samePublicKey(left: string, right: string): boolean {
   let leftRaw: Buffer;
   let rightRaw: Buffer;
@@ -323,7 +421,13 @@ export function es256SignatureIsCanonical(raw: Buffer): boolean {
   return r >= 1n && r < P256_ORDER && s >= 1n && s <= P256_HALF_ORDER;
 }
 
-export function signBytes(privateKey: KeyObject, payload: Buffer): string {
+export function signBytes(privateKey: PrivateKeyLike, payload: Buffer): string {
+  if (privateKey instanceof CompositePrivateKey) {
+    return b64uEncode(pqSign(privateKey, payload));
+  }
+  if (privateKey.type === "private" && pqAlgorithmOfKeyObject(privateKey) !== null) {
+    return b64uEncode(pqSign(privateKey, payload));
+  }
   if (isEd25519PrivateKey(privateKey)) {
     return b64uEncode(cryptoSign(null, payload, privateKey));
   }
@@ -345,7 +449,12 @@ export function bindSubjectAlgorithm(document: Record<string, unknown>): Algorit
   if (typeof subject !== "string" || !subject) {
     throw new Malformed("subject_public_key must be a non-empty string");
   }
-  const keyAlg = algorithmOfPublicKey(loadPublicKey(subject));
+  const signedAlg = document.subject_alg;
+  const keyAlg =
+    typeof signedAlg === "string" && signedAlg.startsWith("SLH-DSA-") && SUPPORTED_ALGS.has(signedAlg)
+      ? // SLH-DSA cannot be inferred from length; the signed subject_alg types it.
+        algorithmOfPublicKey(loadPublicKey(subject, signedAlg))
+      : algorithmOfPublicKey(loadPublicKey(subject));
   let declared: string;
   if (!Object.prototype.hasOwnProperty.call(document, "subject_alg")) {
     declared = ALG_EDDSA;
@@ -369,7 +478,7 @@ export function bindSubjectAlgorithm(document: Record<string, unknown>): Algorit
 
 export function bindAlgorithm(
   document: Record<string, unknown>,
-  publicKey: KeyObject,
+  publicKey: PublicKeyLike,
 ): Algorithm {
   const keyAlg = algorithmOfPublicKey(publicKey);
   let declared: string;
@@ -396,12 +505,19 @@ export function bindAlgorithm(
 export type SignatureKind = "capcert" | "hop" | "receipt" | "manifest";
 
 export function verifyBytes(
-  publicKey: KeyObject,
+  publicKey: PublicKeyLike,
   signature: string,
   payload: Buffer,
   kind: SignatureKind,
 ): void {
   const raw = b64uDecode(signature, `${kind} signature`);
+  if (publicKey instanceof CompositePublicKey || pqAlgorithmOfKeyObject(publicKey) !== null) {
+    // Exact length check happens inside pqVerify before the primitive runs.
+    if (!pqVerify(publicKey, raw, payload)) {
+      raiseSig(kind);
+    }
+    return;
+  }
   if (isEd25519PublicKey(publicKey)) {
     if (raw.length !== 64 || !cryptoVerify(null, payload, publicKey, raw)) {
       raiseSig(kind);
