@@ -262,12 +262,17 @@ function singleHeader(req: http.IncomingMessage, name: string): string | undefin
   return value;
 }
 
-function verifyPop(subjectPublicKey: string, header: string | undefined, body: Buffer): void {
+function verifyPop(
+  subjectPublicKey: string,
+  subjectAlg: string | null,
+  header: string | undefined,
+  body: Buffer,
+): void {
   if (header === undefined || header.length === 0 || header.length > 512) {
     throw new HttpError(401, "pop_invalid", "subject proof of possession is missing or invalid");
   }
   try {
-    verifyBytes(loadPublicKey(subjectPublicKey), header, body, "hop");
+    verifyBytes(loadPublicKey(subjectPublicKey, subjectAlg), header, body, "hop");
   } catch {
     throw new HttpError(401, "pop_invalid", "subject proof of possession is missing or invalid");
   }
@@ -335,6 +340,9 @@ async function handle(
       party_id: runtime.partyId,
       epoch: runtime.epoch,
       active_key_id: runtime.activeKeyId,
+      issuer_alg: runtime.preview.issuerAlg,
+      subject_alg: runtime.preview.subjectAlg,
+      x_caar_hop_bytes: runtime.preview.xCaarHopBytes,
     });
     return;
   }
@@ -431,6 +439,9 @@ async function handleDemo(
       server_capcert: await demo.serverCapcert(),
       tools: demo.tools,
       call: "POST /demo/call",
+      issuer_alg: runtime.preview.issuerAlg,
+      subject_alg: runtime.preview.subjectAlg,
+      x_caar_hop_bytes: runtime.preview.xCaarHopBytes,
     });
     return;
   }
@@ -491,7 +502,7 @@ async function handleIssue(
     throw err;
   }
   try {
-    verifyPop(parsed.subjectPublicKey, singleHeader(req, "x-caar-pop"), raw);
+    verifyPop(parsed.subjectPublicKey, parsed.subjectAlg, singleHeader(req, "x-caar-pop"), raw);
   } catch (err) {
     await recordDenial(runtime, requestId, client.clientId, "pop_invalid", {
       subject_id: parsed.subjectId,

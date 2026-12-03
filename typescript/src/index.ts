@@ -120,6 +120,7 @@ export {
   defaultPublicKeyPath,
   ALG_EDDSA,
   ALG_ES256,
+  algorithmOfPublicKey,
   generateEs256PrivateKey,
   generatePrivateKey,
   loadIssuerPrivateKey,

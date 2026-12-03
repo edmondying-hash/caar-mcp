@@ -16,22 +16,23 @@ import {
   type SyncSigner,
 } from "caar-mcp";
 import { ConfigError } from "./http-error.js";
-import { asClassicalAlg, type PublishedKey } from "./keys.js";
+import { issuerAlg, type IssuerAlg, type PublishedKey } from "./keys.js";
 
 export const TRUST_VERSION = "caar.ten-trust/v0" as const;
 
 export interface TrustKey {
   key_id: string;
-  alg: "EdDSA" | "ES256";
+  alg: IssuerAlg;
   public_key: string;
-  public_key_pem: string;
+  /** Present for Ed25519, P-256, and ML-DSA-65. Omitted for the hybrid. */
+  public_key_pem?: string;
   epoch: number;
   revoked: boolean;
 }
 
 export interface TrustSignature {
   key_id: string;
-  alg: "EdDSA" | "ES256";
+  alg: IssuerAlg;
   signature: string;
 }
 
@@ -45,14 +46,17 @@ export interface TrustDocument {
 }
 
 export function trustKey(key: PublishedKey): TrustKey {
-  return {
+  const published: TrustKey = {
     key_id: key.keyId,
     alg: key.alg,
     public_key: key.publicKey,
-    public_key_pem: key.publicKeyPem,
     epoch: key.epoch,
     revoked: key.revoked,
   };
+  if (key.publicKeyPem !== undefined) {
+    published.public_key_pem = key.publicKeyPem;
+  }
+  return published;
 }
 
 export async function buildTrustDocument(options: {
@@ -95,7 +99,7 @@ export async function buildTrustDocument(options: {
     const raw = await signer.sign(bytes);
     signatures.push({
       key_id: signer.keyId,
-      alg: asClassicalAlg(signer.alg),
+      alg: issuerAlg(signer.alg),
       signature: b64uEncode(raw),
     });
   }

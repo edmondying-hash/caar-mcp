@@ -116,6 +116,10 @@ The same issuer public key must not be trusted by two backends. Registration and
 
 Participants will self-issue CapCerts under an on-chain DID whose key can rotate (for example `did:ethr`). Receivers grant relationships on-chain, receiver-owned, in the same role `allowedDocTypes` plays for TEN. A registry contract with timelocked governance stores DID keys, grants, and revocations. Verifiers sync that contract in the background and verify from a local cache with a max-staleness limit, failing closed past it. The call path does not make a chain RPC. `CachedRegistryBackend` is the stand-in for that cache. The contract, the sync job, and DID resolution are not in v0.5.
 
+## Future work: on-chain CapCert
+
+The planned path is a Rust program on Solana, not a Solidity contract, so verification cost is not exposed to EVM gas spikes. A full ML-DSA-65 or SLH-DSA verify likely exceeds Solana's 1.4 million compute units per transaction. Until a native post-quantum verify syscall exists, verification stays off-chain and the chain holds a small anchor: the cert id, the thumbprint, and the issuer key id. Measure the compute-unit cost on devnet before any mainnet work.
+
 ## Cuts relative to the v3 runtime
 
 Left out on purpose, because this slice is the middleware and the certificates, not the rest of the draft:
@@ -183,7 +187,7 @@ Limits that are specific to this path: `FunctionRegistry` supports synchronous c
 
 The issuer service signs the CapCert document above. It does not add a version. Every certificate it issues sets `anchor` to `ten`, `issuer_id` and `issuer_party_id` to the configured party, `epoch` to the configured epoch, `alg` (including explicit `EdDSA`), `subject_alg`, and `issuer_key_id`. The signature is `issueCapcertAsync` under the active key. Only that key signs. Other published keys remain on `GET /v1/trust` so TEN can still verify certificates from the previous key.
 
-`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem`, `epoch`, `revoked`). `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature.
+`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem` when the key has a single SPKI, `epoch`, `revoked`). `public_key_pem` is present for Ed25519, P-256, and ML-DSA-65. The composite `ML-DSA-65-Ed25519` key omits it. `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature. Demo mode may publish an ephemeral `ML-DSA-65` or `ML-DSA-65-Ed25519` issuer when `CAAR_ISSUER_DEMO_ALG` is set. Production ignores that variable and still loads `CAAR_ISSUER_KEYS`. Subject keys stay Ed25519 or P-256.
 
 `GET /v1/revocations` is `{ "v": "caar.revocations/v0", "revoked": ["<cert_id>"] }`, the same object `loadRevocationList` reads. `verifyCapcert(..., { revoked })` is what enforces it. The issuer does not push revocations.
 
