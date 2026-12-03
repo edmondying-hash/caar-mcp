@@ -4,9 +4,10 @@
  * not include secret values.
  */
 
+import { ALG_EDDSA, ALG_MLDSA65, ALG_MLDSA65_ED25519 } from "caar-mcp";
 import { hashApiKey } from "./api-key.js";
 import { ConfigError } from "./http-error.js";
-import { loadIssuerKeys, type LoadedIssuerKeys } from "./keys.js";
+import { loadIssuerKeys, type IssuerAlg, type LoadedIssuerKeys } from "./keys.js";
 import type { Logger } from "./log.js";
 import { pgSslOption } from "./store.js";
 
@@ -66,6 +67,20 @@ function flag(value: string | undefined): boolean {
   return value === "1" || value === "true";
 }
 
+function demoAlgFromEnv(env: NodeJS.ProcessEnv, mode: "production" | "demo"): IssuerAlg {
+  if (mode !== "demo") {
+    return ALG_EDDSA;
+  }
+  const raw = env.CAAR_ISSUER_DEMO_ALG;
+  if (raw === undefined || raw === "") {
+    return ALG_EDDSA;
+  }
+  if (raw !== ALG_EDDSA && raw !== ALG_MLDSA65 && raw !== ALG_MLDSA65_ED25519) {
+    throw new ConfigError("CAAR_ISSUER_DEMO_ALG must be EdDSA, ML-DSA-65, or ML-DSA-65-Ed25519");
+  }
+  return raw;
+}
+
 function requireToken(value: string | undefined, name: string): string {
   if (value === undefined || !TOKEN_RE.test(value)) {
     throw new ConfigError(`${name} must be 32-256 URL-safe characters`);
@@ -117,7 +132,8 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
       throw new ConfigError("production mode requires DATABASE_URL");
     }
   }
-  const keys = loadIssuerKeys(env, { mode, epoch });
+  const demoAlg = demoAlgFromEnv(env, mode);
+  const keys = loadIssuerKeys(env, { mode, epoch, demoAlg });
   if (mode === "production" && keys.ephemeral) {
     throw new ConfigError("production mode cannot use ephemeral issuer keys");
   }
@@ -143,10 +159,11 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
     demoClientKeyHash = hashApiKey(demoClientKey, pepper).toString("hex");
   }
   if (keys.ephemeral) {
+    const active = keys.published.find((key) => key.keyId === keys.activeKeyId);
     logger.info("issuer_keys_ephemeral", {
       key_id: keys.activeKeyId,
-      alg: "EdDSA",
-      public_key: keys.published[0]?.publicKey ?? "",
+      alg: active?.alg ?? keys.signers.get(keys.activeKeyId)?.alg ?? ALG_EDDSA,
+      public_key: active?.publicKey ?? "",
       warning: "demo mode generated an ephemeral issuer key; this process is not a production issuer",
     });
   } else {

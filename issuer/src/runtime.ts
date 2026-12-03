@@ -5,6 +5,7 @@ import { createDemoState, type DemoState } from "./demo.js";
 import type { Logger } from "./log.js";
 import type { ClientPolicy } from "./policy.js";
 import type { PublishedKey } from "./keys.js";
+import { measureSampleHop, type IssuerPreview } from "./preview.js";
 import type { ClientRecord, Store } from "./store.js";
 import { buildTrustDocument, registryFromPublished, type TrustDocument } from "./trust.js";
 
@@ -25,6 +26,7 @@ export interface Runtime {
   notBeforeSkewSeconds: number;
   revocationListCap: number;
   serviceVersion: string;
+  preview: IssuerPreview;
   store: Store;
   logger: Logger;
   demo: DemoState | null;
@@ -44,6 +46,12 @@ export async function buildRuntime(config: ServiceConfig, store: Store, logger: 
   if (active === undefined) {
     throw new Error("active issuer key is not loaded");
   }
+  const preview = measureSampleHop({
+    partyId: config.partyId,
+    epoch: config.epoch,
+    issuer: active,
+    anchor: registry,
+  });
   const demo = config.demoTools
     ? await createDemoState({
         partyId: config.partyId,
@@ -69,6 +77,7 @@ export async function buildRuntime(config: ServiceConfig, store: Store, logger: 
     notBeforeSkewSeconds: config.notBeforeSkewSeconds,
     revocationListCap: config.revocationListCap,
     serviceVersion: SERVICE_VERSION,
+    preview,
     store,
     logger,
     demo,

@@ -4,8 +4,9 @@
  * Production loads encrypted PKCS#8 PEMs from `CAAR_ISSUER_KEYS` or
  * `CAAR_ISSUER_KEYS_FILE`. A revoked key is public-only, so a compromised
  * private key is not decrypted into this process. Demo mode may generate one
- * ephemeral Ed25519 key when no material is configured. That path is refused
- * in production.
+ * ephemeral key when no material is configured. That path is refused in
+ * production. Demo mode may set `CAAR_ISSUER_DEMO_ALG` to mint ML-DSA-65 or
+ * ML-DSA-65-Ed25519 instead of Ed25519. Production ignores that variable.
  */
 
 import { KeyObject, createPrivateKey } from "node:crypto";
@@ -13,18 +14,33 @@ import fs from "node:fs";
 import {
   ALG_EDDSA,
   ALG_ES256,
+  ALG_MLDSA65,
+  ALG_MLDSA65_ED25519,
   Ed25519Signer,
   ES256Signer,
+  algorithmOfPublicKey,
+  generatePqSigner,
   loadPublicKey,
+  pqSupported,
   publicKeyB64u,
+  type PublicKeyLike,
   type SyncSigner,
 } from "caar-mcp";
 import { ConfigError } from "./http-error.js";
 
+/** Algorithms this process will publish. Configured PEMs stay EdDSA or ES256. */
+export type IssuerAlg = "EdDSA" | "ES256" | "ML-DSA-65" | "ML-DSA-65-Ed25519";
+
+export function issuerAlg(alg: string): IssuerAlg {
+  if (alg === ALG_EDDSA || alg === ALG_ES256 || alg === ALG_MLDSA65 || alg === ALG_MLDSA65_ED25519) {
+    return alg;
+  }
+  throw new ConfigError(`issuer alg '${alg}' is not enabled on this issuer`);
+}
+
 /**
- * The issuer signs with EdDSA or ES256 only. caar-mcp's key types also cover
- * the optional post-quantum algorithms; this narrows them back for the issuer.
- * Adding a PQ issuer key is a separate, reviewed rollout step.
+ * Configured PKCS#8 keys are Ed25519 or P-256. The demo ephemeral path is
+ * the only place this process constructs a post-quantum signer.
  */
 export function asClassicalKey(key: unknown, what = "issuer key"): KeyObject {
   if (!(key instanceof KeyObject)) {
@@ -45,9 +61,14 @@ const MAX_KEYS_JSON = 256 * 1024;
 
 export interface PublishedKey {
   keyId: string;
-  alg: "EdDSA" | "ES256";
+  alg: IssuerAlg;
+  /** Raw FIPS or classical public key, unpadded base64url. */
   publicKey: string;
-  publicKeyPem: string;
+  /**
+   * SPKI PEM for a single key (Ed25519, P-256, ML-DSA-65 when Node can export
+   * it). Omitted for ML-DSA-65-Ed25519, which has no single SPKI.
+   */
+  publicKeyPem?: string;
   epoch: number;
   revoked: boolean;
 }
@@ -66,16 +87,6 @@ interface SigningKeySpec {
   encrypted_pkcs8_pem: string;
   passphrase?: string;
   passphrase_env?: string;
-}
-
-function algOf(key: KeyObject): "EdDSA" | "ES256" {
-  if (key.asymmetricKeyType === "ed25519") {
-    return ALG_EDDSA;
-  }
-  if (key.asymmetricKeyType === "ec") {
-    return ALG_ES256;
-  }
-  throw new ConfigError("issuer key algorithm is not supported");
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -104,19 +115,43 @@ function requireKeyId(value: unknown): string {
   return value;
 }
 
-function publicMaterial(publicKey: KeyObject, spec: { keyId: string; alg: "EdDSA" | "ES256"; epoch: number; revoked: boolean }): PublishedKey {
-  if (algOf(publicKey) !== spec.alg) {
+function spkiPem(key: PublicKeyLike): string | undefined {
+  if (!(key instanceof KeyObject)) {
+    return undefined;
+  }
+  try {
+    const pem = key.export({ type: "spki", format: "pem" });
+    if (typeof pem !== "string" || !pem.includes("BEGIN PUBLIC KEY")) {
+      return undefined;
+    }
+    return pem;
+  } catch {
+    return undefined;
+  }
+}
+
+function publishedKey(
+  publicKey: PublicKeyLike,
+  spec: { keyId: string; alg: IssuerAlg; epoch: number; revoked: boolean },
+): PublishedKey {
+  let actual: string;
+  try {
+    actual = algorithmOfPublicKey(publicKey);
+  } catch {
+    throw new ConfigError(`issuer key '${spec.keyId}' algorithm is not supported`);
+  }
+  if (actual !== spec.alg) {
     throw new ConfigError(`issuer key '${spec.keyId}' alg does not match the key`);
   }
-  const pem = publicKey.export({ type: "spki", format: "pem" });
-  if (typeof pem !== "string") {
+  const pem = spec.alg === ALG_MLDSA65_ED25519 ? undefined : spkiPem(publicKey);
+  if ((spec.alg === ALG_EDDSA || spec.alg === ALG_ES256) && pem === undefined) {
     throw new ConfigError(`issuer key '${spec.keyId}' public key could not be exported`);
   }
   return {
     keyId: spec.keyId,
     alg: spec.alg,
     publicKey: publicKeyB64u(publicKey),
-    publicKeyPem: pem,
+    ...(pem === undefined ? {} : { publicKeyPem: pem }),
     epoch: spec.epoch,
     revoked: spec.revoked,
   };
@@ -199,7 +234,7 @@ function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedI
       } catch {
         throw new ConfigError(`revoked issuer key '${keyId}' public key was rejected`);
       }
-      published.push(publicMaterial(publicKey, { keyId, alg, epoch, revoked: true }));
+      published.push(publishedKey(publicKey, { keyId, alg, epoch, revoked: true }));
       continue;
     }
     if (item.revoked !== undefined && item.revoked !== false) {
@@ -221,7 +256,7 @@ function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedI
     const signer = decryptSigningKey(item as unknown as SigningKeySpec, env);
     signers.set(keyId, signer);
     published.push(
-      publicMaterial(asClassicalKey(signer.publicKey()), { keyId, alg, epoch, revoked: false }),
+      publishedKey(asClassicalKey(signer.publicKey()), { keyId, alg, epoch, revoked: false }),
     );
   }
   if (!signers.has(activeKeyId)) {
@@ -238,9 +273,22 @@ function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedI
   return { activeKeyId, signers, published, ephemeral: false };
 }
 
+function ephemeralSigner(alg: IssuerAlg): SyncSigner {
+  if (alg === ALG_EDDSA) {
+    return new Ed25519Signer(null, "ephemeral");
+  }
+  if (alg !== ALG_MLDSA65 && alg !== ALG_MLDSA65_ED25519) {
+    throw new ConfigError(`issuer alg '${alg}' is not enabled on this issuer`);
+  }
+  if (!pqSupported(alg)) {
+    throw new ConfigError(`${alg} needs Node.js 24.7 or later`);
+  }
+  return generatePqSigner(alg, "ephemeral");
+}
+
 export function loadIssuerKeys(
   env: NodeJS.ProcessEnv,
-  options: { mode: "production" | "demo"; epoch: number },
+  options: { mode: "production" | "demo"; epoch: number; demoAlg?: IssuerAlg },
 ): LoadedIssuerKeys {
   const inline = env.CAAR_ISSUER_KEYS;
   const file = env.CAAR_ISSUER_KEYS_FILE;
@@ -274,10 +322,11 @@ export function loadIssuerKeys(
     if (options.mode !== "demo") {
       throw new ConfigError("production mode requires CAAR_ISSUER_KEYS or CAAR_ISSUER_KEYS_FILE");
     }
-    const signer = new Ed25519Signer(null, "ephemeral");
-    const published = publicMaterial(asClassicalKey(signer.publicKey()), {
+    const alg = options.demoAlg ?? ALG_EDDSA;
+    const signer = ephemeralSigner(alg);
+    const published = publishedKey(signer.publicKey(), {
       keyId: "ephemeral",
-      alg: ALG_EDDSA,
+      alg,
       epoch: options.epoch,
       revoked: false,
     });
@@ -297,6 +346,6 @@ export function loadIssuerKeys(
   return parseSpec(parsed, env, options.epoch);
 }
 
-export function ephemeralDemoKeys(epoch: number): LoadedIssuerKeys {
-  return loadIssuerKeys({}, { mode: "demo", epoch });
+export function ephemeralDemoKeys(epoch: number, alg: IssuerAlg = ALG_EDDSA): LoadedIssuerKeys {
+  return loadIssuerKeys({}, { mode: "demo", epoch, demoAlg: alg });
 }

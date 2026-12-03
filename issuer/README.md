@@ -1,6 +1,6 @@
 # CapCert issuer
 
-HTTP service that issues [caar.capcert/v0](../DESIGN.md) certificates for **one TEN party**. TEN vendors `typescript/` at v0.5.0 and verifies those certificates with `TenTrustBackend`: `issuer_id` is the party, each issuer key has `alg` (`EdDSA` or `ES256`) and `key_id`, and TEN may add relationships that narrow role, subject, scopes, and tools.
+HTTP service that issues [caar.capcert/v0](../DESIGN.md) certificates for **one TEN party**. TEN vendors `typescript/` at v0.5.0 and verifies those certificates with `TenTrustBackend`: `issuer_id` is the party, each issuer key has `alg` (`EdDSA` or `ES256`, or, on the preview demo only, `ML-DSA-65` or `ML-DSA-65-Ed25519`) and `key_id`, and TEN may add relationships that narrow role, subject, scopes, and tools. Subject keys stay Ed25519 or P-256.
 
 The service signs with `issueCapcertAsync` (the async `Signer` path). It does not run tools, touch the filesystem, or open outbound connections. Toy `echo` / `time` / `add` tools exist only when demo mode is turned on explicitly, and they are a separate set of routes.
 
@@ -59,6 +59,16 @@ SUBJECT_ID=demo-caller SCOPES=demo.echo TOOLS=echo npx tsx examples/issue-capcer
 ```
 
 Questions and feedback: [GitHub issues](https://github.com/edmondying-hash/caar-mcp/issues).
+
+## Post-quantum preview
+
+This is a separate Railway environment and a separate service from production and from the Ed25519 demo above. Set `CAAR_ISSUER_DEMO_ALG=ML-DSA-65-Ed25519` (or `ML-DSA-65`). Leave `CAAR_ISSUER_KEYS` unset so demo mode mints an ephemeral signer with key id `ephemeral`. Generate fresh `CAAR_ISSUER_ADMIN_KEY`, `CAAR_ISSUER_KEY_PEPPER`, and, if you enable the toy tools, `CAAR_ISSUER_DEMO_CLIENT_KEY`. Do not reuse production keys or `DATABASE_URL`. If the preview stores anything, give it a new Postgres database. `CAAR_ISSUER_STORE=memory` is also allowed in demo mode and drops state, including the ephemeral key, on restart. Pin `GET /v1/trust` from that process. The public key changes every time the process starts.
+
+`CAAR_ISSUER_DEMO_ALG` does nothing in production. Production still requires `CAAR_ISSUER_KEYS` and still signs with those keys.
+
+`GET /version` and `GET /demo` report `issuer_alg`, `subject_alg`, and `x_caar_hop_bytes`. The size is one sample `X-CAAR-Hop` with an Ed25519 subject and no chained parent. For these issuer algorithms that header stays under the 8 KB Nginx default. A post-quantum subject key is rejected.
+
+`issuer/Dockerfile` uses `node:24-bookworm-slim` for the build and the runtime. ML-DSA in `node:crypto` needs Node 24.7 or later. `package.json` still allows Node >= 22.13, and a classical issuer still runs there. On Node 22 a post-quantum `CAAR_ISSUER_DEMO_ALG` fails closed at startup. The Dockerfile is shared, so the production service moves to Node 24 on its next build. That build does not turn on the preview algorithm and does not change the production keys.
 
 ## Run locally (production shape)
 
@@ -155,7 +165,7 @@ That script prints a successful echo, then `replay`, then `args_digest_mismatch`
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | GET | `/health` | no | `{ "ok": true }` or 503 |
-| GET | `/version` | no | service version, CAAR `0.5.0`, party, epoch, active key id |
+| GET | `/version` | no | service version, CAAR `0.5.0`, party, epoch, active key id, `issuer_alg`, `subject_alg`, and `x_caar_hop_bytes` for one Ed25519-subject hop |
 | GET | `/` | no | endpoint index |
 | GET | `/v1/trust` | no | party keys for `TenTrustBackend`, signed by every non-revoked key |
 | GET | `/v1/revocations` | no | `{ "v": "caar.revocations/v0", "revoked": ["cert-id"] }` |
@@ -260,6 +270,7 @@ const anchor = new TrustAnchorRegistry([new TenTrustBackend(null, { parties, rel
 | `CAAR_ISSUER_REVOCATION_CAP` | no | Above this, the public list is 503. Default 10000. |
 | `CAAR_ISSUER_DEMO_TOOLS` | no | `1` enables `/demo`. Refused in production. |
 | `CAAR_ISSUER_DEMO_CLIENT_KEY` | no | Seeds the demo client. Requires demo mode and demo tools. Refused in production. |
+| `CAAR_ISSUER_DEMO_ALG` | no | Demo only: `EdDSA` (default), `ML-DSA-65`, or `ML-DSA-65-Ed25519`. Mints the ephemeral issuer key when no key material is set. Ignored in production. Needs Node 24.7+ for the post-quantum values. |
 
 `CAAR_ISSUER_KEYS` shape:
 
@@ -295,7 +306,7 @@ Signing keys must be encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`) with a pas
 
 Do not deploy until this change is reviewed. Nothing in this repo auto-deploys.
 
-1. In the Railway project, create a service from this GitHub repository. Leave **Root Directory** empty (the repository root). The config file is `railway.toml` at that root. It selects `issuer/Dockerfile`, health check `GET /health`, and **one replica**. A second replica would not share the in-memory rate limit; revocations and audit rows are shared through Postgres.
+1. In the Railway project, create a service from this GitHub repository. Leave **Root Directory** empty (the repository root). The config file is `railway.toml` at that root. It selects `issuer/Dockerfile`, health check `GET /health`, and **one replica**. A second replica would not share the in-memory rate limit; revocations and audit rows are shared through Postgres. The image is Node 24. The next production build uses that image. It does not set `CAAR_ISSUER_DEMO_ALG`. A post-quantum preview belongs in its own Railway environment and service, with fresh secrets, and must not reuse this service's keys or `DATABASE_URL`. See [Post-quantum preview](#post-quantum-preview).
 2. Add a Postgres plugin. On the issuer service, set `DATABASE_URL` to the plugin's `DATABASE_URL` reference (Railway's private URL, no TLS). Do not set `CAAR_ISSUER_PGSSL` for that URL. If you use the public proxy URL instead, set `CAAR_ISSUER_PGSSL=require` (or `require-insecure` if the proxy presents a certificate Node will not chain).
 3. Set the production variables from the table: `CAAR_ISSUER_MODE=production`, `CAAR_ISSUER_PARTY_ID`, `CAAR_ISSUER_EPOCH`, `CAAR_ISSUER_ADMIN_KEY`, `CAAR_ISSUER_KEY_PEPPER`, `CAAR_ISSUER_KEYS` (or mount `CAAR_ISSUER_KEYS_FILE`), and one passphrase variable per `passphrase_env`. Set `CAAR_ISSUER_TRUST_PROXY=1`. Do not set `CAAR_ISSUER_STORE=memory`, `CAAR_ISSUER_DEMO_TOOLS`, or `CAAR_ISSUER_DEMO_CLIENT_KEY`. Railway sets `PORT`.
 4. Deploy. Confirm `https://<domain>/health` is `{"ok":true}` and `https://<domain>/v1/trust` shows the party and key ids you expect. The image listens on `0.0.0.0` and `process.env.PORT`.

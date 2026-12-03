@@ -1,6 +1,9 @@
 # Build context is the repository root (see railway.toml). Do not set
 # Railway's root directory to issuer/: this image needs typescript/ as well.
-FROM node:22-bookworm-slim AS build
+# Node 24 supplies ML-DSA in node:crypto (OpenSSL 3.5, Node >= 24.7). The
+# package engines stay >=22.13 so a classical issuer can still run on Node 22.
+# This image is shared with production, which moves to Node 24 on its next build.
+FROM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY typescript/package.json typescript/package-lock.json typescript/
 COPY typescript/tsconfig.json typescript/tsconfig.build.json typescript/
@@ -11,7 +14,7 @@ COPY issuer/tsconfig.json issuer/tsconfig.build.json issuer/
 COPY issuer/src issuer/src
 RUN cd issuer && npm ci && npm run build && npm prune --omit=dev
 
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 WORKDIR /app/issuer
 ENV NODE_ENV=production
 COPY --from=build --chown=node:node /app/issuer/package.json ./package.json

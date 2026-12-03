@@ -6,7 +6,7 @@
  * are an allow-list unless the operator sets `allow_any_subject_key`.
  */
 
-import { loadPublicKey, publicKeyB64u } from "caar-mcp";
+import { ALG_EDDSA, ALG_ES256, algorithmOfPublicKey, loadPublicKey, publicKeyB64u, type PublicKeyLike } from "caar-mcp";
 import { HttpError } from "./http-error.js";
 
 export type CapCertRole = "caller" | "server";
@@ -76,6 +76,39 @@ function uniqueLabels(value: unknown, what: string): string[] {
   return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+/**
+ * Subject keys stay Ed25519 or P-256. A post-quantum public key is rejected
+ * from its algorithm, not accepted under a classical name.
+ */
+export function requireClassicalSubject(
+  value: unknown,
+  declared: string | null,
+  invalidKeyMessage: string,
+): { publicKey: string; alg: "EdDSA" | "ES256" } {
+  if (declared !== null && declared !== ALG_EDDSA && declared !== ALG_ES256) {
+    throw new HttpError(400, "malformed", "subject_alg must be EdDSA or ES256");
+  }
+  let loaded: PublicKeyLike;
+  try {
+    loaded = loadPublicKey(value);
+  } catch {
+    throw new HttpError(400, "malformed", invalidKeyMessage);
+  }
+  let alg: string;
+  try {
+    alg = algorithmOfPublicKey(loaded);
+  } catch {
+    throw new HttpError(400, "malformed", invalidKeyMessage);
+  }
+  if (alg !== ALG_EDDSA && alg !== ALG_ES256) {
+    throw new HttpError(400, "malformed", invalidKeyMessage);
+  }
+  if (declared !== null && declared !== alg) {
+    throw new HttpError(400, "malformed", "subject_alg does not match the subject key");
+  }
+  return { publicKey: publicKeyB64u(loaded), alg };
+}
+
 function canonicalKeys(value: unknown): string[] {
   if (!Array.isArray(value)) {
     throw new HttpError(400, "malformed", "subject_public_keys must be an array");
@@ -85,12 +118,11 @@ function canonicalKeys(value: unknown): string[] {
   }
   const seen = new Set<string>();
   for (const item of value) {
-    let canonical: string;
-    try {
-      canonical = publicKeyB64u(loadPublicKey(item));
-    } catch {
-      throw new HttpError(400, "malformed", "subject_public_keys must be Ed25519 or P-256 public keys");
-    }
+    const canonical = requireClassicalSubject(
+      item,
+      null,
+      "subject_public_keys must be Ed25519 or P-256 public keys",
+    ).publicKey;
     if (seen.has(canonical)) {
       throw new HttpError(400, "malformed", "subject_public_keys contains duplicates");
     }
@@ -256,19 +288,20 @@ export function parseIssueRequest(value: unknown): ParsedIssueRequest {
     }
   }
   const subjectId = requireId(value.subject_id, "subject_id");
-  let subjectPublicKey: string;
-  try {
-    subjectPublicKey = publicKeyB64u(loadPublicKey(value.subject_public_key));
-  } catch {
-    throw new HttpError(400, "malformed", "subject_public_key must be an Ed25519 or P-256 public key");
-  }
-  let subjectAlg: string | null = null;
+  let declaredAlg: string | null = null;
   if (value.subject_alg !== undefined) {
-    if (value.subject_alg !== "EdDSA" && value.subject_alg !== "ES256") {
+    if (typeof value.subject_alg !== "string") {
       throw new HttpError(400, "malformed", "subject_alg must be EdDSA or ES256");
     }
-    subjectAlg = value.subject_alg;
+    declaredAlg = value.subject_alg;
   }
+  const subject = requireClassicalSubject(
+    value.subject_public_key,
+    declaredAlg,
+    "subject_public_key must be an Ed25519 or P-256 public key",
+  );
+  const subjectPublicKey = subject.publicKey;
+  const subjectAlg = declaredAlg;
   if (value.role !== "caller" && value.role !== "server") {
     throw new HttpError(400, "malformed", "role must be caller or server");
   }
