@@ -1,0 +1,6 @@
+EdDSA                sign     0.038 ms   verify   0.107 ms
+ES256                sign     0.038 ms   verify   0.086 ms
+ML-DSA-65            sign     0.640 ms   verify   0.173 ms
+ML-DSA-65-Ed25519    sign     0.806 ms   verify   0.373 ms
+SLH-DSA-SHA2-128s    sign   274.985 ms   verify   0.465 ms
+SLH-DSA-SHA2-128f    sign    12.701 ms   verify   0.824 ms
