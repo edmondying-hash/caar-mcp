@@ -1,16 +1,16 @@
 /**
- * Signed function calls (`caar.functions/v0`).
+ * Signed function calls (`caar.functions/v1`).
  *
  * A model returns a function name and JSON arguments. The caller runtime signs
- * a `caar.hop/v0` envelope over the parsed arguments. `FunctionVerifier` checks
+ * a `caar.hop/v1` token over the parsed arguments (`ctx` = `fn:call`). `FunctionVerifier` checks
  * that hop under the caller CapCert, checks freshness, replay, audience, scope,
  * argument schema binding, and the live function digest, and only then runs
- * the registered function and returns a signed `caar.receipt/v0`.
+ * the registered function and returns a signed `caar.receipt/v1`.
  */
 
 import { KeyObject } from "node:crypto";
 import { toolBindingDigest } from "../binding.js";
-import { canonicalize, jsonDigest } from "../canonical.js";
+import { canonicalize, jsonDigest, sameSha256 } from "../canonical.js";
 import { coerceRegistry } from "../anchor.js";
 import {
   CapCert,
@@ -21,6 +21,7 @@ import {
   verifyCapcert,
 } from "../capcert.js";
 import {
+  ArtifactUnknown,
   CaarError,
   CapCertKeyMismatch,
   Malformed,
@@ -30,13 +31,15 @@ import {
   ToolPoisoned,
 } from "../errors.js";
 import {
+  CTX_FUNCTIONS,
   DEFAULT_FUTURE_SKEW_MS,
-  HopEnvelope,
   VerifiedHop,
   argsDigest,
+  decodeToken,
   signHop,
   verifyHop,
 } from "../hop.js";
+import { ArtifactCache, type ArtifactStore, type PresentationWire } from "../present.js";
 import { publicKeyB64u, sameDigest, samePublicKey } from "../keys.js";
 import { type SyncSigner, asSyncSigner } from "../signer.js";
 import { DEFAULT_FRESHNESS_WINDOW_MS, NonceCache, NonceStore } from "../nonce.js";
@@ -58,14 +61,17 @@ import {
 } from "./manifest.js";
 import { FunctionRegistry, RegisteredFunction } from "./registry.js";
 
-export const FUNCTIONS_VERSION = "caar.functions/v0";
+export const FUNCTIONS_VERSION = "caar.functions/v1";
 export type NowFn = () => Date;
 
 export interface FunctionCallRequest {
   v: typeof FUNCTIONS_VERSION;
   name: string;
   arguments: Record<string, unknown>;
-  hop: HopEnvelope;
+  /** The v1 hop token. */
+  hop: string;
+  /** Optional `caar.present/v1` bundle; a warm verifier does not need it. */
+  present?: PresentationWire;
 }
 
 export interface FunctionCallSuccessResponse {
@@ -84,6 +90,8 @@ export interface FunctionCallErrorResponse {
   ok: false;
   caar_code: string;
   message: string;
+  /** Present when `caar_code` is `artifact_unknown`. */
+  missing?: string[];
 }
 
 export type FunctionCallResponse =
@@ -174,6 +182,8 @@ export interface FunctionCallerOptions {
   revoked?: ReadonlySet<string> | null;
   backingCapcerts?: readonly CapCert[] | null;
   serverBackingCapcerts?: readonly CapCert[] | null;
+  /** Attach `present` to every signed call (default true). */
+  present?: boolean;
 }
 
 /** Sign hops for model-selected calls and check the signed receipt. */
@@ -188,6 +198,7 @@ export class FunctionCaller {
   private readonly _hopTtlMs: number;
   private readonly _maxFutureSkewMs: number;
   private readonly _freshnessWindowMs: number;
+  private readonly _present: boolean;
   private readonly _revoked: ReadonlySet<string> | null;
 
   constructor(options: FunctionCallerOptions) {
@@ -203,7 +214,9 @@ export class FunctionCaller {
       revoked = null,
       backingCapcerts = null,
       serverBackingCapcerts = null,
+      present = true,
     } = options;
+    this._present = present;
 
     asSyncSigner(privateKey);
     coerceRegistry(anchor);
@@ -269,6 +282,7 @@ export class FunctionCaller {
       arguments: argsCopy,
       toolDigest: pinned,
       audience: server.subject_id,
+      ctx: CTX_FUNCTIONS,
       now,
       ttlMs: this._hopTtlMs,
       maxFutureSkewMs: this._maxFutureSkewMs,
@@ -279,7 +293,8 @@ export class FunctionCaller {
       v: FUNCTIONS_VERSION,
       name,
       arguments: argsCopy,
-      hop,
+      hop: hop.token,
+      ...(this._present ? { present: hop.presentation() } : {}),
     };
   }
 
@@ -322,10 +337,10 @@ export class FunctionCaller {
     }
     const hop = isPlainObject(request) ? request.hop : undefined;
     const args = isPlainObject(request) ? request.arguments : undefined;
-    if (!isPlainObject(hop) || !isPlainObject(args)) {
+    if (typeof hop !== "string" || !isPlainObject(args)) {
       throw new Malformed("function request is missing the signed hop or arguments");
     }
-    if (response.name !== hop.tool_name) {
+    if (response.name !== decodeToken(hop).claims.tool) {
       throw new ReceiptInvalid("function name does not match the hop");
     }
     const isError = response.is_error;
@@ -346,7 +361,7 @@ export class FunctionCaller {
     const body = verifyReceipt(receipt, {
       serverSubjectPublicKey: server.subject_public_key,
       serverCertId: server.cert_id,
-      hop: hop as unknown as HopEnvelope,
+      hop,
       resultDigest: resultDigestFromWire(wire),
       now,
       maxFutureSkewMs: this._maxFutureSkewMs,
@@ -373,6 +388,7 @@ export interface FunctionVerifierOptions {
   freshnessWindowMs?: number;
   revoked?: ReadonlySet<string> | null;
   serverBackingCapcerts?: readonly CapCert[] | null;
+  artifactCache?: ArtifactStore;
 }
 
 /** Check a signed call, run the live function, and sign a receipt. */
@@ -382,6 +398,7 @@ export class FunctionVerifier {
   readonly serverCapcert: CapCert;
   readonly serverBackingCapcerts: CapCert[];
   readonly nonceStore: NonceStore;
+  readonly artifactCache: ArtifactStore;
   private readonly _serverPrivateKey: KeyObject | SyncSigner;
   private readonly _now: NowFn;
   private readonly _maxFutureSkewMs: number;
@@ -404,6 +421,7 @@ export class FunctionVerifier {
       freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
       revoked = null,
       serverBackingCapcerts = null,
+      artifactCache = new ArtifactCache(),
     } = options;
 
     if (!(registry instanceof FunctionRegistry)) {
@@ -417,6 +435,7 @@ export class FunctionVerifier {
     this.serverCapcert = serverCapcert;
     this.serverBackingCapcerts = [...(serverBackingCapcerts ?? [])];
     this.nonceStore = nonceStore;
+    this.artifactCache = artifactCache;
     this._now = now;
     this._maxFutureSkewMs = maxFutureSkewMs;
     this._freshnessWindowMs = freshnessWindowMs;
@@ -442,13 +461,16 @@ export class FunctionVerifier {
    * does not run the function.
    */
   dispatch(request: unknown): FunctionCallSuccessResponse {
-    const [name, args, hop] = requestParts(request);
+    const [name, args, hop, present] = requestParts(request);
     const now = this._now();
     const verified = verifyHop(hop, {
       anchor: this.anchor,
       now,
       nonceCache: this.nonceStore,
       arguments: args,
+      presentation: present,
+      cache: this.artifactCache,
+      expectedCtx: CTX_FUNCTIONS,
       expectedAudience: this._serverSubjectId,
       maxFutureSkewMs: this._maxFutureSkewMs,
       freshnessWindowMs: this._freshnessWindowMs,
@@ -510,6 +532,7 @@ export class FunctionVerifier {
           ok: false,
           caar_code: err.code,
           message: err.message,
+          ...(err instanceof ArtifactUnknown ? { missing: [...err.missing] } : {}),
         };
       }
       throw err;
@@ -634,7 +657,7 @@ export class FunctionVerifier {
     if (typeof pinned !== "string" || !sameDigest(pinned, live)) {
       throw new ToolPoisoned("live function does not match the server CapCert binding digest");
     }
-    if (!sameDigest(hop.toolDigest, live)) {
+    if (!sameSha256(hop.toolDigest, live)) {
       throw new ToolPoisoned("hop tool_digest does not match the live function");
     }
     return spec;
@@ -670,22 +693,20 @@ function validateArgumentsAgainstSchema(
 
 function requestParts(
   request: unknown,
-): [string, Record<string, unknown>, Record<string, unknown>] {
+): [string, Record<string, unknown>, string, PresentationWire | null] {
   if (!isPlainObject(request)) {
     throw new Malformed("function request must be an object");
   }
   if (request.v !== FUNCTIONS_VERSION) {
     throw new Malformed("unsupported function request version");
   }
-  const keys = Object.keys(request).sort();
+  const keys = new Set(Object.keys(request));
+  const allowed = new Set(["v", "name", "arguments", "hop", "present"]);
   if (
-    keys.length !== 4 ||
-    keys[0] !== "arguments" ||
-    keys[1] !== "hop" ||
-    keys[2] !== "name" ||
-    keys[3] !== "v"
+    !["v", "name", "arguments", "hop"].every((key) => keys.has(key)) ||
+    ![...keys].every((key) => allowed.has(key))
   ) {
-    throw new Malformed("function request has unknown fields");
+    throw new Malformed("function request has unknown or missing fields");
   }
   const name = request.name;
   const args = request.arguments;
@@ -696,11 +717,15 @@ function requestParts(
   if (!isPlainObject(args)) {
     throw new Malformed("function arguments must be a JSON object");
   }
-  if (!isPlainObject(hop)) {
-    throw new Malformed("function hop must be an object");
+  if (typeof hop !== "string") {
+    throw new Malformed("function hop must be a token string");
   }
-  if (hop.tool_name !== name) {
+  if (decodeToken(hop).claims.tool !== name) {
     throw new ScopeViolation("function name does not match the signed hop");
   }
-  return [name, args, hop];
+  const present = request.present ?? null;
+  if (present !== null && !isPlainObject(present)) {
+    throw new Malformed("function present must be an object");
+  }
+  return [name, args, hop, present as PresentationWire | null];
 }

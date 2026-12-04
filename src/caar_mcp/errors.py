@@ -178,3 +178,19 @@ class UnknownKeyId(CaarError):
     """``issuer_key_id`` does not name a key registered for this party."""
 
     code = "unknown_key_id"
+
+
+class ArtifactUnknown(CaarError):
+    """A hop names a CapCert or parent hop by digest that the verifier does not hold.
+
+    ``missing`` lists ``"capcert:<base64url sha256>"`` and ``"hop:<base64url sha256>"``
+    references. The caller re-sends the call with a presentation that carries
+    them (or presents them first). The digests are the caller's own claims, so
+    echoing them leaks nothing.
+    """
+
+    code = "artifact_unknown"
+
+    def __init__(self, message: str, missing: list[str] | tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.missing = tuple(missing)

@@ -1,13 +1,14 @@
 /**
  * MCP client and server middleware using `@modelcontextprotocol/sdk`.
  *
- * Attestation rides the official `_meta.caar` field (`caar.mcp/v0`). On failure
- * the server refuses `tools/call` with an `McpError` carrying `data.caar_code`
- * before the tool runs. On success it appends a signed `caar.receipt/v0` and
- * `server_capcert` under `_meta.caar`.
+ * Attestation rides the official `_meta.caar` field (`caar.mcp/v1`):
+ * `{v, hop: <token>, present?}`. On failure the server refuses `tools/call`
+ * with an `McpError` carrying `data.caar_code` (and `data.missing` for an
+ * `artifact_unknown` cache miss) before the tool runs. On success it appends a
+ * signed `caar.receipt/v1` and `server_capcert` under `_meta.caar`.
  *
  * Only `tools/call` is gated; `resources/read`, `prompts/get`, and `tools/list`
- * pass through unsigned (same scope as Python `caar-mcp` v0.4.0).
+ * pass through unsigned (same scope as Python `caar-mcp`).
  */
 
 import { KeyObject } from "node:crypto";
@@ -20,7 +21,7 @@ import {
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import { toolBindingDigest } from "./binding.js";
-import { canonicalize, jsonDigest } from "./canonical.js";
+import { canonicalize, jsonDigest, sameSha256 } from "./canonical.js";
 import {
   CapCert,
   ROLE_CALLER,
@@ -30,6 +31,7 @@ import {
   verifyCapcert,
 } from "./capcert.js";
 import {
+  ArtifactUnknown,
   CaarError,
   Malformed,
   ReceiptInvalid,
@@ -39,11 +41,14 @@ import {
 import {
   DEFAULT_FUTURE_SKEW_MS,
   DownstreamGrant,
-  HopEnvelope,
+  CTX_MCP,
+  type SignedHop,
   VerifiedHop,
+  decodeToken,
   signHop,
   verifyHop,
 } from "./hop.js";
+import { ArtifactCache, type ArtifactStore, type PresentationWire } from "./present.js";
 import { publicKeyB64u, sameDigest, samePublicKey } from "./keys.js";
 import { DEFAULT_FRESHNESS_WINDOW_MS, NonceCache, NonceStore } from "./nonce.js";
 import {
@@ -55,7 +60,7 @@ import {
 } from "./receipt.js";
 import { utcNow } from "./timeutil.js";
 
-export const META_VERSION = "caar.mcp/v0";
+export const META_VERSION = "caar.mcp/v1";
 export type NowFn = () => Date;
 
 export type McpToolHandler = (
@@ -184,6 +189,8 @@ export interface CaarServerMiddlewareOptions {
   freshnessWindowMs?: number;
   revoked?: ReadonlySet<string> | null;
   serverBackingCapcerts?: readonly CapCert[] | null;
+  /** Verified CapCerts and parent hops, so a client may omit `_meta.caar.present` once seen. */
+  artifactCache?: ArtifactStore;
 }
 
 function toWireResult(value: unknown): WireToolResult {
@@ -212,12 +219,16 @@ function extractCaarObject(params: Record<string, unknown>): Record<string, unkn
   throw new Malformed("tools/call is missing _meta.caar");
 }
 
-function hopFromMeta(caar: Record<string, unknown>): Record<string, unknown> {
+function hopFromMeta(caar: Record<string, unknown>): string {
   if (caar.v !== META_VERSION) {
     throw new Malformed("unsupported _meta.caar version");
   }
-  if (!isPlainObject(caar.hop)) {
-    throw new Malformed("_meta.caar.hop must be an object");
+  const unknown = Object.keys(caar).filter((key) => !["v", "hop", "present"].includes(key));
+  if (unknown.length > 0) {
+    throw new Malformed(`_meta.caar has unknown fields: ${unknown.sort().join(", ")}`);
+  }
+  if (typeof caar.hop !== "string") {
+    throw new Malformed("_meta.caar.hop must be a hop token string");
   }
   return caar.hop;
 }
@@ -258,7 +269,7 @@ function enforceServerPolicy(
   if (typeof pinned !== "string" || !sameDigest(pinned, live)) {
     throw new ToolPoisoned("live tool does not match the server CapCert tool digest");
   }
-  if (!sameDigest(hop.toolDigest, live)) {
+  if (!sameSha256(hop.toolDigest, live)) {
     throw new ToolPoisoned("hop tool_digest does not match the live tool");
   }
   return tool;
@@ -291,6 +302,7 @@ export function caarServerMiddleware(
     freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
     revoked = null,
     serverBackingCapcerts = null,
+    artifactCache = new ArtifactCache(),
   } = options;
   const backing = [...(serverBackingCapcerts ?? [])];
 
@@ -308,12 +320,13 @@ export function caarServerMiddleware(
   return async (request) => {
     try {
       const params = (request.params ?? {}) as Record<string, unknown>;
-      const hop = hopFromMeta(extractCaarObject(params));
+      const caar = extractCaarObject(params);
+      const hop = hopFromMeta(caar);
       const rawArgs = params.arguments ?? {};
       if (!isPlainObject(rawArgs)) {
         throw new Malformed("tools/call arguments must be an object");
       }
-      if (params.name !== hop.tool_name) {
+      if (params.name !== decodeToken(hop).claims.tool) {
         throw new ScopeViolation("tools/call name does not match the signed hop");
       }
       const verified = verifyHop(hop, {
@@ -321,6 +334,9 @@ export function caarServerMiddleware(
         now: now(),
         nonceCache,
         arguments: rawArgs,
+        presentation: (caar.present ?? null) as PresentationWire | null,
+        cache: artifactCache,
+        expectedCtx: CTX_MCP,
         expectedAudience: serverSubjectId,
         maxFutureSkewMs,
         freshnessWindowMs,
@@ -367,7 +383,7 @@ export function caarServerMiddleware(
         throw new McpError(
           ErrorCode.InvalidParams,
           `caar: ${err.code}: ${err.message}`,
-          { caar_code: err.code },
+          err instanceof ArtifactUnknown ? { caar_code: err.code, missing: [...err.missing] } : { caar_code: err.code },
         );
       }
       throw err;
@@ -401,6 +417,8 @@ export interface CaarClientMiddlewareOptions {
   revoked?: ReadonlySet<string> | null;
   backingCapcerts?: readonly CapCert[] | null;
   serverBackingCapcerts?: readonly CapCert[] | null;
+  /** Attach `_meta.caar.present` to every call (default true; it rides in the body). */
+  present?: boolean;
 }
 
 export interface BuildMetaOptions {
@@ -408,13 +426,19 @@ export interface BuildMetaOptions {
   arguments?: Record<string, unknown> | null;
   scopes: string[];
   downstream?: DownstreamGrant | null;
-  parentHop?: HopEnvelope | null;
+  parentHop?: SignedHop | VerifiedHop | null;
+  present?: boolean;
+}
+
+export interface CaarMeta {
+  [key: string]: unknown;
+  caar: { v: typeof META_VERSION; hop: string; present?: PresentationWire };
 }
 
 export interface CallToolOptions {
   scopes: string[];
   downstream?: DownstreamGrant | null;
-  parentHop?: HopEnvelope | null;
+  parentHop?: SignedHop | VerifiedHop | null;
   extraMeta?: Record<string, unknown>;
 }
 
@@ -430,6 +454,7 @@ export class CaarClientMiddleware {
   private readonly _hopTtlMs: number;
   private readonly _maxFutureSkewMs: number;
   private readonly _revoked: ReadonlySet<string> | null;
+  private readonly _present: boolean;
 
   constructor(options: CaarClientMiddlewareOptions) {
     const {
@@ -443,7 +468,9 @@ export class CaarClientMiddleware {
       revoked = null,
       backingCapcerts = null,
       serverBackingCapcerts = null,
+      present = true,
     } = options;
+    this._present = present;
     this._privateKey = privateKey;
     this._capcert = capcert;
     this._anchor = anchor;
@@ -472,13 +499,14 @@ export class CaarClientMiddleware {
     });
   }
 
-  buildMeta(options: BuildMetaOptions): { caar: { v: typeof META_VERSION; hop: HopEnvelope } } {
+  buildMeta(options: BuildMetaOptions): CaarMeta {
     const {
       toolName,
       arguments: args = null,
       scopes,
       downstream = null,
       parentHop = null,
+      present = this._present,
     } = options;
     const server = verifyCapcert(this._serverCapcert, this._anchor, {
       now: this._now(),
@@ -498,14 +526,17 @@ export class CaarClientMiddleware {
       arguments: args,
       toolDigest: pinned,
       audience: server.subject_id,
+      ctx: CTX_MCP,
       now: this._now(),
       ttlMs: this._hopTtlMs,
       downstream,
-      parentHop,
+      parent: parentHop,
       maxFutureSkewMs: this._maxFutureSkewMs,
       backingCapcerts: this._backing.length > 0 ? this._backing : null,
     });
-    return { caar: { v: META_VERSION, hop } };
+    return {
+      caar: { v: META_VERSION, hop: hop.token, ...(present ? { present: hop.presentation() } : {}) },
+    };
   }
 
   async callTool(
@@ -537,7 +568,7 @@ export class CaarClientMiddleware {
     return result;
   }
 
-  verifyResult(result: WireToolResult, hop: HopEnvelope): ReceiptBody {
+  verifyResult(result: WireToolResult, hop: string | SignedHop | VerifiedHop): ReceiptBody {
     const meta = result._meta ?? {};
     if (!isPlainObject(meta)) {
       throw new ReceiptInvalid("tool result meta is not an object");

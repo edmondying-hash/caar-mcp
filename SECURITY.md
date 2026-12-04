@@ -4,10 +4,10 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.5.x | Yes. This is the current line. |
-| Older pre-1.0 releases (0.4.x, 0.3.x, 0.2.x, and earlier) | No |
+| 0.6.x | Yes. This is the current line. |
+| Older pre-1.0 releases (0.5.x, 0.4.x, 0.3.x, 0.2.x, and earlier) | No |
 
-There is no 1.0 release. Fixes land on 0.5.x.
+There is no 1.0 release. Fixes land on 0.6.x. 0.6.0 replaces `caar.hop/v0` with `caar.hop/v1` and adds optional post-quantum signatures (`ML-DSA-65`, `ML-DSA-65-Ed25519`, `SLH-DSA-SHA2-128s`, and experimental `SLH-DSA-SHA2-128f`).
 
 ## Reporting a vulnerability
 
@@ -19,7 +19,7 @@ https://github.com/edmondying-hash/caar-mcp/security/advisories/new
 
 Include:
 
-* the affected version (a 0.5.x release, or a git commit if you built from source)
+* the affected version (a 0.6.x release, or a git commit if you built from source)
 * a reproduction (steps, inputs, and the code path)
 * the impact (what an attacker can do if the bug is real)
 
@@ -29,13 +29,13 @@ Acknowledgement is best effort within 7 days. That window is not a guarantee of 
 
 ## Coordinated disclosure
 
-Please allow up to 90 days after the report before any public disclosure, so a fix can ship on 0.5.x first. If you plan to publish earlier, say so in the report.
+Please allow up to 90 days after the report before any public disclosure, so a fix can ship on 0.6.x first. If you plan to publish earlier, say so in the report.
 
 ## Scope
 
 In scope:
 
-* bypasses of signature, CapCert, role, audience, algorithm binding, or tool-manifest verification (`alg` must match the trusted key; `none` is rejected)
+* bypasses of signature, CapCert, role, audience, algorithm binding, hop-v1 claim binding, or tool-manifest verification (`alg` must match the trusted key; `none` is rejected; a hybrid or post-quantum subject must not verify as Ed25519)
 * replay of a hop or nonce (same-server or cross-server) that the verifier should have rejected
 * races in the nonce store that accept the same nonce twice
 * digest collisions or other ways to bypass a tool, function, or manifest pin
@@ -44,7 +44,7 @@ In scope:
 
 Out of scope:
 
-Behavior that [README.md](README.md) and [docs/FUNCTIONS.md](docs/FUNCTIONS.md) already state as a limit. That includes the example HTTP and ASGI servers, which do not terminate TLS, and a tool description or schema that was already malicious when the issuer signed the digest. Also out of scope are the other documented limits: MCP `tools/list` is not signed and MCP `resources/read` / `prompts/get` are not gated; the binding digest is not a measured boot and does not prove runtime behavior; changes outside source, bytecode, recursive code metadata, defaults, and closure cells (for example mutated module globals or C extensions) are not detected; the shipped signers are in-process (a remote `Signer` is an interface, not a bundled HSM, TPM, or KMS); the nonce store is one process or one SQLite file; call arguments are checked for Python signature binding (`inspect.signature`) rather than a full JSON Schema type validator; this is not the rest of the CAAR runtime (no shell sandbox, SQL hash chain, federation, or AI self-healing). Those are design limits, not undisclosed vulnerabilities.
+Behavior that [README.md](README.md) and [docs/FUNCTIONS.md](docs/FUNCTIONS.md) already state as a limit. That includes the example HTTP and ASGI servers, which do not terminate TLS, and a tool description or schema that was already malicious when the issuer signed the digest. Also out of scope are the other documented limits: MCP `tools/list` is not signed and MCP `resources/read` / `prompts/get` are not gated; the binding digest is not a measured boot and does not prove runtime behavior; changes outside source, bytecode, recursive code metadata, defaults, and closure cells (for example mutated module globals or C extensions) are not detected; the shipped signers are in-process (a remote `Signer` is an interface, not a bundled HSM, TPM, or KMS); the nonce store is one process or one SQLite file; call arguments are checked for Python signature binding (`inspect.signature`) rather than a full JSON Schema type validator; this is not the rest of the CAAR runtime (no shell sandbox, SQL hash chain, federation, or AI self-healing). Those are design limits, not undisclosed vulnerabilities. SLH-DSA hop subjects are body-only: `X-CAAR-Hop` and `X-CAAR-Present` refuse them, and MCP `_meta` or the function-call body is the transport. A parent hop's audience is not required to equal the child subject, and the artifact cache is per process. Both are documented future options, not 0.6.0 behavior.
 
 ## CapCert issuer service
 
@@ -56,7 +56,7 @@ Out of scope for the issuer, in addition to the library limits above:
 
 * A verifier that does not pin `/v1/trust` and does not pass `/v1/revocations` into `verifyCapcert`. Expiry is then the only bound.
 * A database administrator changing policies or deleting revocation rows. Postgres is trusted for that state. It does not hold issuer private keys or raw API keys.
-* Demo mode (`CAAR_ISSUER_MODE=demo`), ephemeral issuer keys, the in-memory store, and `/demo` toy tools. Those are refused in production. Do not point TEN at a demo process.
+* Demo mode (`CAAR_ISSUER_MODE=demo`), ephemeral issuer keys, the in-memory store, and `/demo` toy tools. Those are refused in production. Do not point TEN at a demo process. `CAAR_ISSUER_ALLOW_PQ_SUBJECTS` is demo-only: production ignores it and logs a warning. Post-quantum subject certificates from a demo issuer are not a production trust anchor.
 * Rate limits, which are per process. Run one replica, as `railway.toml` does.
 * A subject digest the client supplied. The issuer binds it into the cert and does not evaluate tool code.
 * `allow_any_subject_key` on a rule the operator chose. Possession of the API key plus any subject key is then enough for that subject id.

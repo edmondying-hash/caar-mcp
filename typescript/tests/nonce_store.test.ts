@@ -17,6 +17,7 @@ import {
   signHop,
   toolBindingDigest,
   verifyHop,
+  CTX_MCP,
 } from "../src/index.js";
 import { Clock, NOW, SCHEMA, ledgerBalance, window } from "./helpers.js";
 
@@ -154,12 +155,19 @@ describe("NonceStore (MemoryNonceStore & SqliteNonceStore)", () => {
         arguments: { account: "acct-100" },
         toolDigest: digest,
         audience: "ledger-server",
+        ctx: CTX_MCP,
         now: NOW,
       });
+      const bind = {
+        expectedAudience: "ledger-server",
+        expectedCtx: CTX_MCP,
+        arguments: { account: "acct-100" },
+        presentation: hop.presentation(),
+      };
 
       const shortMem = new MemoryNonceStore({ windowMs: 60_000, now: () => NOW });
       expect(() =>
-        verifyHop(hop, { anchor, now: NOW, nonceCache: shortMem, freshnessWindowMs: 300_000 }),
+        verifyHop(hop.token, { ...bind, anchor, now: NOW, nonceCache: shortMem, freshnessWindowMs: 300_000 }),
       ).toThrow(Malformed);
 
       const shortSql = new SqliteNonceStore(path.join(tmpDir, "short.sqlite"), {
@@ -168,7 +176,7 @@ describe("NonceStore (MemoryNonceStore & SqliteNonceStore)", () => {
       });
       try {
         expect(() =>
-          verifyHop(hop, { anchor, now: NOW, nonceCache: shortSql, freshnessWindowMs: 300_000 }),
+          verifyHop(hop.token, { ...bind, anchor, now: NOW, nonceCache: shortSql, freshnessWindowMs: 300_000 }),
         ).toThrow(Malformed);
       } finally {
         shortSql.close();

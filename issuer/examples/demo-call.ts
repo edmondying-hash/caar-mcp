@@ -1,6 +1,10 @@
 /**
  * Demo-mode call: issue a short caller cert, call echo, replay the hop, tamper the body.
  *
+ * The first call sends X-CAAR-Hop and X-CAAR-Present (the CapCert by value).
+ * Later calls send only the token: the server's ArtifactCache resolves the
+ * CapCert by digest.
+ *
  * The server must be started with CAAR_ISSUER_MODE=demo and CAAR_ISSUER_DEMO_TOOLS=1.
  * The API key's policy must allow subject demo-caller, tool echo, scope demo.echo.
  *
@@ -11,7 +15,9 @@ import {
   PartyIssuerKey,
   TenTrustBackend,
   TrustAnchorRegistry,
-  encodeHopHeader,
+  HOP_HEADER,
+  PRESENT_HEADER,
+  requestHeaders,
   generatePrivateKey,
   type CapCert,
   publicKeyB64u,
@@ -77,10 +83,13 @@ const anchor = new TrustAnchorRegistry([
   }),
 ]);
 
-async function call(body: Buffer, hopHeader: string): Promise<{ status: number; error?: string; result?: unknown }> {
+async function call(
+  body: Buffer,
+  caar: Record<string, string>,
+): Promise<{ status: number; error?: string; result?: unknown }> {
   const response = await fetch(new URL("/demo/call", url), {
     method: "POST",
-    headers: { "content-type": "application/json", "x-caar-hop": hopHeader },
+    headers: { "content-type": "application/json", ...caar },
     body,
   });
   const json = (await response.json()) as { error?: string; result?: unknown };
@@ -88,34 +97,29 @@ async function call(body: Buffer, hopHeader: string): Promise<{ status: number; 
 }
 
 const body = Buffer.from(JSON.stringify({ text: "hello" }));
-const hop = encodeHopHeader(
+const capcert = issueBody.capcert;
+const sign = () =>
   signRequestHop({
     privateKey: subject,
-    capcert: issueBody.capcert,
+    capcert,
     anchor,
     toolName: "echo",
     scopes: ["demo.echo"],
     body,
     toolDigest: echo.digest,
     audience: demo.audience,
-  }),
+    method: "POST",
+    target: "/demo/call",
+  });
+const first = requestHeaders(sign(), { present: true });
+const success = await call(body, first);
+process.stdout.write(
+  `success ${success.status} ${JSON.stringify(success.result)} ` +
+    `(${HOP_HEADER} ${first[HOP_HEADER]?.length ?? 0} B, ${PRESENT_HEADER} ${first[PRESENT_HEADER]?.length ?? 0} B)\n`,
 );
-const success = await call(body, hop);
-process.stdout.write(`success ${success.status} ${JSON.stringify(success.result)}\n`);
-const replay = await call(body, hop);
+const replay = await call(body, first);
 process.stdout.write(`replay ${replay.status} ${replay.error}\n`);
-const tamperHop = encodeHopHeader(
-  signRequestHop({
-    privateKey: subject,
-    capcert: issueBody.capcert,
-    anchor,
-    toolName: "echo",
-    scopes: ["demo.echo"],
-    body,
-    toolDigest: echo.digest,
-    audience: demo.audience,
-  }),
-);
+const tamperHop = requestHeaders(sign());
 const tampered = await call(Buffer.from(JSON.stringify({ text: "hello!" })), tamperHop);
 process.stdout.write(`tamper ${tampered.status} ${tampered.error}\n`);
 if (success.status !== 200 || replay.error !== "replay" || tampered.error !== "args_digest_mismatch") {

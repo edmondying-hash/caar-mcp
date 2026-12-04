@@ -59,6 +59,9 @@ from caar_mcp.functions import (
     service_manifest_url,
 )
 from tests.conftest import NOW, Clock, evil_balance, ledger_balance, resign, window
+from tests.hopkit import claims_of, forge
+from caar_mcp import CTX_MCP, build_presentation, capcert_digest
+from caar_mcp.errors import HopSignatureInvalid
 
 SCHEMA = {
     "type": "object",
@@ -161,7 +164,7 @@ def test_mcp_cross_server_hop_replay_rejected_with_audience_mismatch() -> None:
             arguments={"account": "acct-100"},
             scopes=["ledger.read"],
         )
-        assert meta_for_a["caar"]["hop"]["audience"] == "server-a"
+        assert claims_of(meta_for_a["caar"]["hop"])["aud"] == "server-a"
 
         async with Client(server_b) as client:
             with pytest.raises(MCPError) as raised:
@@ -231,20 +234,15 @@ def test_function_verifier_rejects_cross_server_hop_replay() -> None:
         now=clock,
     )
     request_for_a = caller_for_a.sign_call("ledger_balance", {"account": "acct-100"}, ["ledger.read"])
-    assert request_for_a["hop"]["audience"] == "ledger-a"
+    assert claims_of(request_for_a["hop"])["aud"] == "ledger-a"
 
     with pytest.raises(AudienceMismatch) as raised:
         verifier_b.dispatch(request_for_a)
     assert raised.value.code == "audience_mismatch"
 
     # Hand-crafted signed hop missing audience fails closed as Malformed.
-    stripped_body = {
-        k: v
-        for k, v in request_for_a["hop"].items()
-        if k not in ("audience", "hop_signature")
-    }
-    no_aud_hop = resign(stripped_body, caller_key, "hop_signature")
-    assert "audience" not in no_aud_hop
+    no_aud_hop = forge(request_for_a["hop"], caller_key, aud=None)
+    assert "aud" not in claims_of(no_aud_hop)
     with pytest.raises(Malformed) as raised_malformed:
         verifier_b.dispatch(
             {
@@ -267,6 +265,7 @@ def test_function_verifier_rejects_cross_server_hop_replay() -> None:
             arguments={"account": "acct-100"},
             tool_digest=server_b_cert["tool_digests"]["ledger_balance"],
             audience="",
+            ctx=CTX_MCP,
             now=clock(),
         )
 
@@ -316,6 +315,7 @@ def test_expected_audience_checked_on_leaf_hop_only() -> None:
         arguments={"account": "acct-100"},
         tool_digest=digest,
         audience="server-a",
+        ctx=CTX_MCP,
         downstream={"allowed_tools": ["ledger_balance"], "allowed_scopes": ["ledger.read"]},
         now=NOW,
     )
@@ -328,25 +328,22 @@ def test_expected_audience_checked_on_leaf_hop_only() -> None:
         arguments={"account": "acct-100"},
         tool_digest=digest,
         audience="server-b",
-        parent_hop=parent,
+        ctx=CTX_MCP,
+        parent=parent,
         now=NOW,
     )
-    verified = verify_hop(
-        child,
+    common = dict(
         anchor=anchor,
         now=NOW,
-        nonce_cache=NonceCache(),
-        expected_audience="server-b",
+        expected_ctx=CTX_MCP,
+        arguments={"account": "acct-100"},
+        presentation=child.presentation(),
     )
+    verified = verify_hop(child.token, nonce_cache=NonceCache(), expected_audience="server-b", **common)
     assert verified.audience == "server-b"
+    assert verified.parent is not None and verified.parent.audience == "server-a"
     with pytest.raises(AudienceMismatch):
-        verify_hop(
-            child,
-            anchor=anchor,
-            now=NOW,
-            nonce_cache=NonceCache(),
-            expected_audience="server-a",
-        )
+        verify_hop(child.token, nonce_cache=NonceCache(), expected_audience="server-a", **common)
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +410,7 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
             arguments={"account": "acct-100"},
             tool_digest=digest,
             audience="ledger-server",
+            ctx=CTX_MCP,
             now=clock(),
         )
     assert raised.value.code == "role_violation"
@@ -427,11 +425,21 @@ def test_role_separation_enforced_across_hops_servers_and_manifests() -> None:
         arguments={"account": "acct-100"},
         tool_digest=digest,
         audience="ledger-server",
+        ctx=CTX_MCP,
         now=clock(),
     )
-    forged_server_hop = resign(legit_hop, server_key, "hop_signature", capcert=server_cert)
+    forged_server_hop = forge(legit_hop.token, server_key, cap=capcert_digest(server_cert))
     with pytest.raises(RoleViolation) as raised:
-        verify_hop(forged_server_hop, anchor=anchor, now=clock(), nonce_cache=NonceCache())
+        verify_hop(
+            forged_server_hop,
+            anchor=anchor,
+            now=clock(),
+            nonce_cache=NonceCache(),
+            presentation=build_presentation([server_cert]),
+            expected_audience="ledger-server",
+            expected_ctx=CTX_MCP,
+            arguments={"account": "acct-100"},
+        )
     assert raised.value.code == "role_violation"
 
     # Caller cert cannot be used as server_capcert on FunctionVerifier, FunctionCaller, or MCP middleware.
@@ -927,17 +935,26 @@ def test_unknown_fields_rejected_on_capcert_and_hop() -> None:
         arguments={"account": "acct-100"},
         tool_digest=digest,
         audience="ledger-server",
+        ctx=CTX_MCP,
         now=NOW,
     )
-    extra_hop = resign(hop, caller_key, "hop_signature", unexpected_field=123)
+    common = dict(
+        anchor=anchor,
+        now=NOW,
+        nonce_cache=NonceCache(),
+        presentation=hop.presentation(),
+        expected_audience="ledger-server",
+        expected_ctx=CTX_MCP,
+        arguments={"account": "acct-100"},
+    )
+    extra_hop = forge(hop.token, caller_key, unexpected_field=123)
     with pytest.raises(Malformed) as raised:
-        verify_hop(extra_hop, anchor=anchor, now=NOW, nonce_cache=NonceCache())
+        verify_hop(extra_hop, **common)
     assert raised.value.code == "malformed"
 
-    # public_key mismatch on hop still yields CapCertKeyMismatch.
-    bad_key_hop = resign(hop, caller_key, "hop_signature", public_key=public_key_b64u(attacker))
-    with pytest.raises(CapCertKeyMismatch):
-        verify_hop(bad_key_hop, anchor=anchor, now=NOW, nonce_cache=NonceCache())
+    # v1 carries no envelope key: a hop re-signed by another key fails the signature check.
+    with pytest.raises(HopSignatureInvalid):
+        verify_hop(forge(hop.token, attacker), **common)
 
 
 # ---------------------------------------------------------------------------
@@ -1023,8 +1040,10 @@ def test_verify_hop_rejects_nonce_store_shorter_than_freshness_window(tmp_path: 
         arguments={"account": "acct-100"},
         tool_digest=digest,
         audience="ledger-server",
+        ctx=CTX_MCP,
         now=NOW,
     )
+    hop = hop.token
     short_mem = MemoryNonceStore(window=timedelta(seconds=60), now=lambda: NOW)
     with pytest.raises(Malformed):
         verify_hop(
@@ -1033,6 +1052,9 @@ def test_verify_hop_rejects_nonce_store_shorter_than_freshness_window(tmp_path: 
             now=NOW,
             nonce_cache=short_mem,
             freshness_window=timedelta(seconds=300),
+            expected_audience="ledger-server",
+            expected_ctx=CTX_MCP,
+            arguments={"account": "acct-100"},
         )
     with SqliteNonceStore(tmp_path / "short.sqlite", window=timedelta(seconds=60), now=lambda: NOW) as short_sql:
         with pytest.raises(Malformed):
@@ -1042,6 +1064,9 @@ def test_verify_hop_rejects_nonce_store_shorter_than_freshness_window(tmp_path: 
                 now=NOW,
                 nonce_cache=short_sql,
                 freshness_window=timedelta(seconds=300),
+                expected_audience="ledger-server",
+                expected_ctx=CTX_MCP,
+                arguments={"account": "acct-100"},
             )
 
 

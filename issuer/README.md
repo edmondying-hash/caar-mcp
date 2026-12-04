@@ -1,6 +1,6 @@
 # CapCert issuer
 
-HTTP service that issues [caar.capcert/v0](../DESIGN.md) certificates for **one TEN party**. TEN vendors `typescript/` at v0.5.0 and verifies those certificates with `TenTrustBackend`: `issuer_id` is the party, each issuer key has `alg` (`EdDSA` or `ES256`, or, on the preview demo only, `ML-DSA-65` or `ML-DSA-65-Ed25519`) and `key_id`, and TEN may add relationships that narrow role, subject, scopes, and tools. Subject keys stay Ed25519 or P-256.
+HTTP service that issues [caar.capcert/v0](../DESIGN.md) certificates for **one TEN party**. TEN vendors `typescript/` at 0.6.0 and verifies those certificates with `TenTrustBackend`: `issuer_id` is the party, each issuer key has `alg` (`EdDSA` or `ES256`, or, on the preview demo only, `ML-DSA-65` or `ML-DSA-65-Ed25519`) and `key_id`, and TEN may add relationships that narrow role, subject, scopes, and tools. Subject keys stay Ed25519 or P-256.
 
 The service signs with `issueCapcertAsync` (the async `Signer` path). It does not run tools, touch the filesystem, or open outbound connections. Toy `echo` / `time` / `add` tools exist only when demo mode is turned on explicitly, and they are a separate set of routes.
 
@@ -66,7 +66,9 @@ This is a separate Railway environment and a separate service from production an
 
 `CAAR_ISSUER_DEMO_ALG` does nothing in production. Production still requires `CAAR_ISSUER_KEYS` and still signs with those keys.
 
-`GET /version` and `GET /demo` report `issuer_alg`, `subject_alg`, and `x_caar_hop_bytes`. The size is one sample `X-CAAR-Hop` with an Ed25519 subject and no chained parent. For these issuer algorithms that header stays under the 8 KB Nginx default. A post-quantum subject key is rejected.
+`GET /version` and `GET /demo` report `issuer_alg`, `subject_alg`, `x_caar_hop_bytes`, and `x_caar_present_bytes`. They measure one sample `caar.hop/v1` token with an Ed25519 subject (`X-CAAR-Hop`, about 540 bytes for any issuer alg, since the token references the CapCert by digest) and the one-time `X-CAAR-Present` that carries that CapCert (about 1 KB for an EdDSA issuer, about 7 KB for `ML-DSA-65-Ed25519`). A post-quantum subject key is rejected unless demo mode has `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` (below); `/version` reports `pq_subjects`.
+
+`CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` is demo-only. Demo mode then certifies `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subject keys. Production mode ignores the variable and logs a warning; subject keys stay Ed25519 or P-256. The request must name the alg in `subject_alg`; a PQ key is never typed by its length. Client policies may then pin PQ subject keys. `X-CAAR-PoP` is signed by the PQ subject key and its length cap follows the declared alg (4412, 4498, and 10475 characters; 512 for Ed25519 and P-256). An `ML-DSA-65` or hybrid subject makes a hop of about 4.9 KB, which fits one header line. An `SLH-DSA-SHA2-128s` subject makes a hop of about 11 KB. The HTTP header path refuses those hops. Use MCP `_meta` or the function-call body. `SLH-DSA-SHA2-128f` is not offered.
 
 `issuer/Dockerfile` uses `node:24-bookworm-slim` for the build and the runtime. ML-DSA in `node:crypto` needs Node 24.7 or later. `package.json` still allows Node >= 22.13, and a classical issuer still runs there. On Node 22 a post-quantum `CAAR_ISSUER_DEMO_ALG` fails closed at startup. The Dockerfile is shared, so the production service moves to Node 24 on its next build. That build does not turn on the preview algorithm and does not change the production keys.
 
@@ -156,6 +158,8 @@ ISSUER_URL=http://127.0.0.1:8080 API_KEY="$CAAR_ISSUER_DEMO_CLIENT_KEY" \
   npx tsx examples/demo-call.ts
 ```
 
+`POST /demo/call` takes `X-CAAR-Hop`, a `caar.hop/v1` token bound to `ctx = "http:POST /demo/call"`, to the demo audience, and to SHA-256 of the raw body. The first call from a caller also sends `X-CAAR-Present` with its CapCert. The demo keeps a bounded `ArtifactCache` (1024 entries, 64 KiB each, 1 hour, never past the cert), so later calls send only the token. A cold call without the CapCert fails with `artifact_unknown` and `missing: ["capcert:<sha256>"]` and does not spend the hop's `jti`. A presentation too large for one header goes to `POST /demo/present` as the JSON body first; it is verified all-or-nothing and cached.
+
 That script prints a successful echo, then `replay`, then `args_digest_mismatch`. A replay of the successful hop is rejected. A second hop signed over the original body, sent with a different body, is rejected for the argument digest. The same nonce is consumed when the digest check fails inside `verifyRequestHop`, so the tamper demonstration uses a new hop.
 
 `GET /demo` is 404 unless demo tools are on.
@@ -165,7 +169,7 @@ That script prints a successful echo, then `replay`, then `args_digest_mismatch`
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | GET | `/health` | no | `{ "ok": true }` or 503 |
-| GET | `/version` | no | service version, CAAR `0.5.0`, party, epoch, active key id, `issuer_alg`, `subject_alg`, and `x_caar_hop_bytes` for one Ed25519-subject hop |
+| GET | `/version` | no | service version, CAAR `0.6.0`, party, epoch, active key id, `issuer_alg`, `subject_alg`, `x_caar_hop_bytes` and `x_caar_present_bytes` for one Ed25519-subject hop, `pq_subjects` |
 | GET | `/` | no | endpoint index |
 | GET | `/v1/trust` | no | party keys for `TenTrustBackend`, signed by every non-revoked key |
 | GET | `/v1/revocations` | no | `{ "v": "caar.revocations/v0", "revoked": ["cert-id"] }` |
@@ -185,7 +189,7 @@ Unknown routes are 404. Failures are `{ "ok": false, "error", "message", "reques
 
 - `Authorization: Bearer <api key>`
 - `Content-Type: application/json`
-- `X-CAAR-PoP`: unpadded base64url of the subject key's signature over the **raw** request body (Ed25519, or ES256 low-S `r || s`)
+- `X-CAAR-PoP`: unpadded base64url of the subject key's signature over the **raw** request body (Ed25519, or ES256 low-S `r || s`; with `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1`, the declared PQ `subject_alg`)
 - optional `Idempotency-Key` (the same body returns the same cert; a different body is 409)
 
 ```json
@@ -269,6 +273,7 @@ const anchor = new TrustAnchorRegistry([new TenTrustBackend(null, { parties, rel
 | `CAAR_ISSUER_RATE_MAX_KEYS` | no | Cap on the in-memory limiter. A full map fails closed. Default 10000. |
 | `CAAR_ISSUER_REVOCATION_CAP` | no | Above this, the public list is 503. Default 10000. |
 | `CAAR_ISSUER_DEMO_TOOLS` | no | `1` enables `/demo`. Refused in production. |
+| `CAAR_ISSUER_ALLOW_PQ_SUBJECTS` | no | Demo only. `1` accepts `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subject keys (explicit `subject_alg` required). Off by default. Production ignores it and logs a warning. Needs Node 24.7+. |
 | `CAAR_ISSUER_DEMO_CLIENT_KEY` | no | Seeds the demo client. Requires demo mode and demo tools. Refused in production. |
 | `CAAR_ISSUER_DEMO_ALG` | no | Demo only: `EdDSA` (default), `ML-DSA-65`, or `ML-DSA-65-Ed25519`. Mints the ephemeral issuer key when no key material is set. Ignored in production. Needs Node 24.7+ for the post-quantum values. |
 

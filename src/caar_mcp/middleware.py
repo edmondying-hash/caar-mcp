@@ -7,7 +7,7 @@ passes it to ``Client.call_tool(..., meta=)``, which is the SDK's public
 request-metadata argument. The SDK has no client middleware list.
 
 ``mcp`` 2.3 exposes the live tool function on ``MCPServer._tool_manager``.
-That attribute is private. v0 is pinned to this SDK so the code digest is
+That attribute is private. CAAR-MCP is pinned to this SDK so the code digest is
 taken from the function the server will actually call.
 """
 
@@ -22,7 +22,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 
 from caar_mcp.binding import tool_binding_digest
-from caar_mcp.canonical import json_digest
+from caar_mcp.canonical import json_digest, same_sha256
 from caar_mcp.capcert import (
     ROLE_CALLER,
     ROLE_SERVER,
@@ -31,14 +31,15 @@ from caar_mcp.capcert import (
     server_capcerts_for_call,
     verify_capcert,
 )
-from caar_mcp.errors import CaarError, Malformed, ReceiptInvalid, ScopeViolation, ToolPoisoned
-from caar_mcp.hop import DEFAULT_FUTURE_SKEW, VerifiedHop, sign_hop, verify_hop
+from caar_mcp.errors import ArtifactUnknown, CaarError, Malformed, ReceiptInvalid, ScopeViolation, ToolPoisoned
+from caar_mcp.hop import CTX_MCP, DEFAULT_FUTURE_SKEW, SignedHop, VerifiedHop, decode_token, sign_hop, verify_hop
+from caar_mcp.present import ArtifactCache
 from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
 from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, NonceCache, NonceStore
 from caar_mcp.receipt import result_digest_from_client, sign_receipt, verify_receipt
 from caar_mcp.timeutil import utc_now
 
-META_VERSION = "caar.mcp/v0"
+META_VERSION = "caar.mcp/v1"
 NowFn = Callable[[], datetime]
 
 
@@ -94,14 +95,18 @@ def caar_server_middleware(
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
     revoked: set[str] | None = None,
     server_backing_capcerts: list[dict[str, Any]] | None = None,
+    artifact_cache: ArtifactCache | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Return middleware that refuses ``tools/call`` unless the hop verifies.
 
     On success it runs the tool and appends a signed receipt to the result's
     ``_meta.caar``. On failure it raises ``MCPError`` and does not call the tool.
+    ``artifact_cache`` keeps verified CapCerts and parent hops so a client may
+    omit ``_meta.caar.present`` once this server has seen them.
     """
     clock = now or utc_now
-    cache = nonce_cache or NonceCache()
+    cache = nonce_cache if nonce_cache is not None else NonceCache()
+    artifacts = artifact_cache if artifact_cache is not None else ArtifactCache()
     backing = list(server_backing_capcerts or [])
     server_body = load_capcert_set(
         server_capcert,
@@ -121,11 +126,12 @@ def caar_server_middleware(
             return await call_next(ctx)
         try:
             params = dict(ctx.params or {})
-            hop = _hop_from_meta(_caar_object(ctx))
+            caar = _caar_object(ctx)
+            hop = _hop_from_meta(caar)
             arguments = params.get("arguments") or {}
             if not isinstance(arguments, dict):
                 raise Malformed("tools/call arguments must be an object")
-            if params.get("name") != hop.get("tool_name"):
+            if params.get("name") != decode_token(hop)[0]["tool"]:
                 raise ScopeViolation("tools/call name does not match the signed hop")
             verified = verify_hop(
                 hop,
@@ -133,6 +139,9 @@ def caar_server_middleware(
                 now=clock(),
                 nonce_cache=cache,
                 arguments=arguments,
+                presentation=caar.get("present"),
+                cache=artifacts,
+                expected_ctx=CTX_MCP,
                 expected_audience=server_subject_id,
                 max_future_skew=max_future_skew,
                 freshness_window=freshness_window,
@@ -172,10 +181,13 @@ def caar_server_middleware(
             result["_meta"] = meta
             return result
         except CaarError as exc:
+            data: dict[str, Any] = {"caar_code": exc.code}
+            if isinstance(exc, ArtifactUnknown):
+                data["missing"] = list(exc.missing)
             raise MCPError(
                 INVALID_PARAMS,
                 f"caar: {exc.code}: {exc}",
-                data={"caar_code": exc.code},
+                data=data,
             ) from exc
 
     return middleware
@@ -197,7 +209,10 @@ class CaarClientMiddleware:
         revoked: set[str] | None = None,
         backing_capcerts: list[dict[str, Any]] | None = None,
         server_backing_capcerts: list[dict[str, Any]] | None = None,
+        present: bool = True,
     ) -> None:
+        """``present`` attaches ``_meta.caar.present`` to every call (it rides in the body)."""
+        self._present = bool(present)
         self._private_key = private_key
         self._capcert = capcert
         self._anchor = anchor
@@ -236,7 +251,8 @@ class CaarClientMiddleware:
         arguments: dict[str, Any] | None,
         scopes: list[str],
         downstream: dict[str, Any] | None = None,
-        parent_hop: dict[str, Any] | None = None,
+        parent_hop: SignedHop | VerifiedHop | None = None,
+        present: bool | None = None,
     ) -> dict[str, Any]:
         server = verify_capcert(
             self._server_capcert,
@@ -259,12 +275,16 @@ class CaarClientMiddleware:
             now=self._now(),
             ttl=self._hop_ttl,
             downstream=downstream,
-            parent_hop=parent_hop,
+            parent=parent_hop,
             audience=server["subject_id"],
+            ctx=CTX_MCP,
             max_future_skew=self._max_future_skew,
             backing_capcerts=self._backing or None,
         )
-        return {"caar": {"v": META_VERSION, "hop": hop}}
+        caar: dict[str, Any] = {"v": META_VERSION, "hop": hop.token}
+        if self._present if present is None else present:
+            caar["present"] = hop.presentation()
+        return {"caar": caar}
 
     async def call_tool(
         self,
@@ -274,7 +294,7 @@ class CaarClientMiddleware:
         *,
         scopes: list[str],
         downstream: dict[str, Any] | None = None,
-        parent_hop: dict[str, Any] | None = None,
+        parent_hop: SignedHop | VerifiedHop | None = None,
         extra_meta: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -293,7 +313,7 @@ class CaarClientMiddleware:
         self.verify_result(result, meta["caar"]["hop"])
         return result
 
-    def verify_result(self, result: Any, hop: dict[str, Any]) -> dict[str, Any]:
+    def verify_result(self, result: Any, hop: str | SignedHop | VerifiedHop) -> dict[str, Any]:
         meta = result.meta or {}
         if not isinstance(meta, dict):
             raise ReceiptInvalid("tool result meta is not an object")
@@ -348,12 +368,15 @@ def _caar_object(ctx: Any) -> dict[str, Any]:
     raise Malformed("tools/call is missing _meta.caar")
 
 
-def _hop_from_meta(caar: dict[str, Any]) -> dict[str, Any]:
+def _hop_from_meta(caar: dict[str, Any]) -> str:
     if caar.get("v") != META_VERSION:
         raise Malformed("unsupported _meta.caar version")
+    unknown = set(caar) - {"v", "hop", "present"}
+    if unknown:
+        raise Malformed(f"_meta.caar has unknown fields: {', '.join(sorted(unknown))}")
     hop = caar.get("hop")
-    if not isinstance(hop, dict):
-        raise Malformed("_meta.caar.hop must be an object")
+    if not isinstance(hop, str):
+        raise Malformed("_meta.caar.hop must be a hop token string")
     return hop
 
 
@@ -381,5 +404,5 @@ def _enforce_server_policy(
     pinned = server_cert["tool_digests"].get(hop.tool_name)
     if not isinstance(pinned, str) or not same_digest(pinned, live):
         raise ToolPoisoned("live tool does not match the server CapCert tool digest")
-    if not same_digest(hop.tool_digest, live):
+    if not same_sha256(hop.tool_digest, live):
         raise ToolPoisoned("hop tool_digest does not match the live tool")

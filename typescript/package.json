@@ -1,6 +1,6 @@
 {
   "name": "caar-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "TypeScript implementation of CAAR-MCP: CapCert, signed hops, receipts, and signed tool manifests for MCP tool calls and plain LLM function calling.",
   "license": "Apache-2.0",
   "author": "Edmond Ying",

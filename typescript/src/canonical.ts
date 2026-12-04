@@ -7,8 +7,8 @@
  * RFC 8785 §3.2.2.3.
  */
 
-import { createHash } from "node:crypto";
-import { CanonicalizationError } from "./errors.js";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { CanonicalizationError, Malformed } from "./errors.js";
 
 function hasLoneSurrogate(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -116,7 +116,75 @@ export function sha256Hex(data: Buffer | Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-/** SHA-256 lowercase hex of the JCS encoding of `value`. */
+/** SHA-256 lowercase hex of the JCS encoding of `value`.
+ *
+ * CapCert `tool_digests` pins, tool-binding documents, and manifests keep
+ * this encoding. Hop claims and receipt binding use `jsonDigestB64u`.
+ */
 export function jsonDigest(value: unknown): string {
   return sha256Hex(canonicalize(value));
+}
+
+/** Unpadded base64url of SHA-256. 32 bytes, 43 characters. */
+export function sha256B64u(data: Buffer | Uint8Array | string): string {
+  return createHash("sha256").update(data).digest("base64url");
+}
+
+/** Unpadded base64url SHA-256 of the JCS encoding of `value`. */
+export function jsonDigestB64u(value: unknown): string {
+  return sha256B64u(canonicalize(value));
+}
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const B64U_SHA256_RE = /^[A-Za-z0-9_-]{43}$/;
+
+/** True for a canonical unpadded base64url encoding of exactly 32 bytes. */
+export function digestB64uOk(value: unknown): value is string {
+  if (typeof value !== "string" || !B64U_SHA256_RE.test(value)) {
+    return false;
+  }
+  const raw = Buffer.from(value, "base64url");
+  return raw.length === 32 && raw.toString("base64url") === value;
+}
+
+/** Decode a SHA-256 written as lowercase hex or unpadded base64url. */
+export function sha256DigestBytes(value: unknown): Buffer | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  if (HEX64_RE.test(value)) {
+    return Buffer.from(value, "hex");
+  }
+  if (!B64U_SHA256_RE.test(value)) {
+    return null;
+  }
+  const raw = Buffer.from(value, "base64url");
+  if (raw.length !== 32 || raw.toString("base64url") !== value) {
+    return null;
+  }
+  return raw;
+}
+
+/** Hop encoding of a SHA-256 pin.
+ *
+ * CapCert pins and `toolBindingDigest` stay lowercase hex. A v1 hop stores
+ * the same 32 bytes as unpadded base64url. A value that is already that
+ * encoding is returned unchanged.
+ */
+export function toHopDigest(value: string): string {
+  const raw = sha256DigestBytes(value);
+  if (raw === null) {
+    throw new Malformed("digest must be lowercase SHA-256 hex or unpadded base64url SHA-256");
+  }
+  return raw.toString("base64url");
+}
+
+/** Compare two SHA-256 digests that may use hex or unpadded base64url. */
+export function sameSha256(left: unknown, right: unknown): boolean {
+  const leftRaw = sha256DigestBytes(left);
+  const rightRaw = sha256DigestBytes(right);
+  if (leftRaw === null || rightRaw === null || leftRaw.length !== rightRaw.length) {
+    return false;
+  }
+  return timingSafeEqual(leftRaw, rightRaw);
 }

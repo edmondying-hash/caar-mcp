@@ -23,6 +23,8 @@ export interface Runtime {
   limits: ServiceConfig["limits"];
   trustProxy: boolean;
   maxTtlSeconds: number;
+  /** `CAAR_ISSUER_ALLOW_PQ_SUBJECTS`: accept ML-DSA-65, the hybrid and SLH-DSA-SHA2-128s subjects. */
+  allowPqSubjects: boolean;
   notBeforeSkewSeconds: number;
   revocationListCap: number;
   serviceVersion: string;
@@ -74,6 +76,7 @@ export async function buildRuntime(config: ServiceConfig, store: Store, logger: 
     limits: config.limits,
     trustProxy: config.trustProxy,
     maxTtlSeconds: config.maxTtlSeconds,
+    allowPqSubjects: config.allowPqSubjects,
     notBeforeSkewSeconds: config.notBeforeSkewSeconds,
     revocationListCap: config.revocationListCap,
     serviceVersion: SERVICE_VERSION,

@@ -42,6 +42,8 @@ from caar_mcp.errors import (
 from caar_mcp.functions import sign_tool_manifest, verify_tool_manifest
 from caar_mcp.keys import P256_ORDER, b64u_decode, b64u_encode, load_public_key
 from tests.conftest import NOW, resign, window
+from tests.hopkit import claims_of
+from caar_mcp import CTX_MCP
 
 SCHEMA = {
     "type": "object",
@@ -164,14 +166,15 @@ def test_es256_capcert_hop_receipt_and_manifest_round_trip() -> None:
         arguments={"account": "acct-100"},
         tool_digest=caller_cert["tool_digests"]["ledger_balance"],
         audience="ledger",
+        ctx=CTX_MCP,
         now=NOW,
-        include_alg=True,
     )
-    assert hop["alg"] == "ES256"
+    assert claims_of(hop.token)["alg"] == "ES256"
     assert caller_cert["subject_alg"] == "ES256"
-    assert "signer_key_id" not in hop
     verified = verify_hop(
-        hop,
+        hop.token,
+        presentation=hop.presentation(),
+        expected_ctx=CTX_MCP,
         anchor=anchor,
         now=NOW,
         nonce_cache=MemoryNonceStore(now=lambda: NOW),
@@ -334,17 +337,21 @@ def test_receipt_server_key_id_is_a_hint_and_high_s_hop_fails() -> None:
         arguments={"account": "acct-100"},
         tool_digest=digest,
         audience="ledger",
+        ctx=CTX_MCP,
         now=NOW,
-        hop_id="hop-1",
         nonce="a" * 22,
     )
-    verified = verify_hop(
-        hop,
+    vkw = dict(
         anchor=anchor,
         now=NOW,
         nonce_cache=MemoryNonceStore(now=lambda: NOW),
         record_nonce=False,
+        presentation=hop.presentation(),
+        expected_audience="ledger",
+        expected_ctx=CTX_MCP,
+        arguments={"account": "acct-100"},
     )
+    verified = verify_hop(hop.token, **vkw)
     from caar_mcp import sign_receipt
 
     receipt = sign_receipt(
@@ -382,19 +389,13 @@ def test_receipt_server_key_id_is_a_hint_and_high_s_hop_fails() -> None:
             result_digest=result_digest_from_wire({"content": [], "isError": False}),
             now=NOW,
         )
-    raw = b64u_decode(hop["hop_signature"], what="signature")
+    head, sig = hop.token.split(".")
+    raw = b64u_decode(sig, what="signature")
     r = int.from_bytes(raw[:32], "big")
     high_s = P256_ORDER - int.from_bytes(raw[32:], "big")
-    malleable = dict(hop)
-    malleable["hop_signature"] = b64u_encode(r.to_bytes(32, "big") + high_s.to_bytes(32, "big"))
+    malleable = f"{head}.{b64u_encode(r.to_bytes(32, 'big') + high_s.to_bytes(32, 'big'))}"
     with pytest.raises(HopSignatureInvalid):
-        verify_hop(
-            malleable,
-            anchor=anchor,
-            now=NOW,
-            nonce_cache=MemoryNonceStore(now=lambda: NOW),
-            record_nonce=False,
-        )
+        verify_hop(malleable, **vkw)
 
 
 def test_eddsa_object_without_alg_still_verifies() -> None:

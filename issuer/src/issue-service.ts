@@ -12,7 +12,7 @@ import {
   type CapCert,
 } from "caar-mcp";
 import { HttpError } from "./http-error.js";
-import { authorizeIssue, requireClassicalSubject, type ParsedIssueRequest } from "./policy.js";
+import { authorizeIssue, requireSubject, type ParsedIssueRequest, type SubjectAlg } from "./policy.js";
 import type { Runtime } from "./runtime.js";
 import type { ClientRecord } from "./store.js";
 
@@ -21,8 +21,10 @@ export interface IssueOutcome {
   cert: CapCert;
 }
 
-function subjectAlgorithm(publicKey: string, declared: string | null): "EdDSA" | "ES256" {
-  return requireClassicalSubject(publicKey, declared, "subject key algorithm is not supported").alg;
+function subjectAlgorithm(runtime: Runtime, publicKey: string, declared: string | null): SubjectAlg {
+  return requireSubject(publicKey, declared, "subject key algorithm is not supported", {
+    allowPq: runtime.allowPqSubjects,
+  }).alg;
 }
 
 function floorSeconds(date: Date): Date {
@@ -51,7 +53,7 @@ export async function issueCertificate(
   idempotencyKey: string | null,
   requestId: string,
 ): Promise<IssueOutcome> {
-  const actualAlg = subjectAlgorithm(request.subjectPublicKey, request.subjectAlg);
+  const actualAlg = subjectAlgorithm(runtime, request.subjectPublicKey, request.subjectAlg);
   if (request.subjectAlg !== null && request.subjectAlg !== actualAlg) {
     throw new HttpError(400, "malformed", "subject_alg does not match the subject key");
   }

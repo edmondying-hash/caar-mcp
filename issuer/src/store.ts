@@ -91,7 +91,7 @@ function splitSql(sql: string): string[] {
 
 function asPolicy(value: unknown, ceiling: number): ClientPolicy {
   try {
-    return parseClientPolicy(value, ceiling);
+    return parseClientPolicy(value, ceiling, { allowPq: true });
   } catch {
     throw new ConfigError("stored client policy failed validation");
   }

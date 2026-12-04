@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   CapCertExpired,
   Ed25519Signer,
-  encodeHopHeader,
+  HOP_HEADER,
+  PRESENT_HEADER,
+  requestHeaders,
   generatePrivateKey,
   issueCapcertAsync,
   publicKeyB64u,
@@ -60,20 +62,21 @@ describe("demo server certificate", () => {
 
     const callEcho = async () => {
       const body = Buffer.from(JSON.stringify({ text: "hello" }));
-      const header = encodeHopHeader(
-        signRequestHop({
-          privateKey: caller,
-          capcert: callerCert,
-          anchor,
-          toolName: "echo",
-          scopes: ["demo.echo"],
-          body,
-          toolDigest: echo?.digest ?? "",
-          audience: DEMO_AUDIENCE,
-          now: clock(),
-        }),
-      );
-      return demo.call(header, body);
+      const hop = signRequestHop({
+        privateKey: caller,
+        capcert: callerCert,
+        anchor,
+        toolName: "echo",
+        scopes: ["demo.echo"],
+        body,
+        toolDigest: echo?.digest ?? "",
+        audience: DEMO_AUDIENCE,
+        method: "POST",
+        target: "/demo/call",
+        now: clock(),
+      });
+      const headers = requestHeaders(hop, { present: true });
+      return demo.call(headers[HOP_HEADER] ?? "", body, headers[PRESENT_HEADER] ?? null);
     };
 
     expect((await callEcho()).serverCapcert.cert_id).toBe(first.cert_id);

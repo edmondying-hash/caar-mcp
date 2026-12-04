@@ -17,6 +17,8 @@ import {
   publicKeyOf,
   signHop,
   verifyHopAsync,
+  ArtifactUnknown,
+  CTX_MCP,
 } from "../src/index.js";
 import { NOW, window } from "./helpers.js";
 
@@ -100,20 +102,27 @@ describe("async nonce stores", () => {
       arguments: { account: "acct-100" },
       toolDigest: "ab".repeat(32),
       audience: "ledger",
+      ctx: CTX_MCP,
       now: NOW,
       nonce: "b".repeat(22),
     });
     const store = new AsyncMemoryNonceStore({ now: () => NOW });
-    const verified = await verifyHopAsync(hop, {
+    const bind = {
       anchor,
       now: NOW,
-      nonceStore: store,
+      expectedAudience: "ledger",
+      expectedCtx: CTX_MCP,
       arguments: { account: "acct-100" },
-    });
-    expect(verified.nonce).toBe("b".repeat(22));
-    await expect(verifyHopAsync(hop, { anchor, now: NOW, nonceStore: store })).rejects.toBeInstanceOf(
-      ReplayError,
+      presentation: hop.presentation(),
+    };
+    // A cold miss must not consume the nonce.
+    await expect(verifyHopAsync(hop.token, { ...bind, presentation: null, nonceStore: store })).rejects.toBeInstanceOf(
+      ArtifactUnknown,
     );
+    const verified = await verifyHopAsync(hop.token, { ...bind, nonceStore: store });
+    expect(verified.nonce).toBe("b".repeat(22));
+    expect(verified.jti).toBe("b".repeat(22));
+    await expect(verifyHopAsync(hop.token, { ...bind, nonceStore: store })).rejects.toBeInstanceOf(ReplayError);
     const adapter = new SyncNonceStoreAdapter(new MemoryNonceStore({ now: () => NOW }));
     expect(await adapter.checkAndRecord("adapter", NOW)).toBe(true);
     expect(await adapter.checkAndRecord("adapter", NOW)).toBe(false);

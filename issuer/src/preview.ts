@@ -1,14 +1,17 @@
 /**
- * One measured X-CAAR-Hop for the active issuer key.
+ * One measured v1 hop for the active issuer key.
  *
- * The subject is a throwaway Ed25519 key. The hop is depth 1 and is not
- * published. Callers use the byte length to see whether the header fits the
- * 8 KB Nginx default. A post-quantum subject is not part of this sample.
+ * The subject is a throwaway Ed25519 key and the hop is depth 1; neither is
+ * published. `xCaarHopBytes` is the `X-CAAR-Hop` token, the only header a
+ * warm server needs. `xCaarPresentBytes` is the one-time `X-CAAR-Present`
+ * (the CapCert by value), whose size follows the issuer alg. Compare both to
+ * the 8 KB Nginx default line limit.
  */
 
 import {
+  CTX_MCP,
   Ed25519Signer,
-  encodeHopHeader,
+  encodePresentHeader,
   issueCapcert,
   signHop,
   type SyncSigner,
@@ -22,6 +25,7 @@ export interface IssuerPreview {
   issuerAlg: string;
   subjectAlg: "EdDSA";
   xCaarHopBytes: number;
+  xCaarPresentBytes: number;
 }
 
 export function measureSampleHop(options: {
@@ -60,13 +64,14 @@ export function measureSampleHop(options: {
     arguments: { account: "acct-100" },
     toolDigest: SAMPLE_DIGEST,
     audience: "ledger",
+    ctx: CTX_MCP,
     now,
     ttlMs: 60_000,
-    includeAlg: true,
   });
   return {
     issuerAlg: options.issuer.alg,
     subjectAlg: "EdDSA",
-    xCaarHopBytes: encodeHopHeader(hop).length,
+    xCaarHopBytes: hop.token.length,
+    xCaarPresentBytes: encodePresentHeader(hop.presentation()).length,
   };
 }

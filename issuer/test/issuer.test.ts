@@ -8,7 +8,9 @@ import {
   TenTrustBackend,
   TrustAnchorRegistry,
   canonicalize,
-  encodeHopHeader,
+  buildPresentation,
+  capcertDigest,
+  encodePresentHeader,
   generatePrivateKey,
   issueCapcertAsync,
   loadPublicKey,
@@ -182,7 +184,7 @@ describe("issuance", () => {
     expect(() => verifyCapcert(wide, narrowed)).toThrow(ScopeViolation);
 
     const version = (await (await fetch(`${fixture.url}/version`)).json()) as { caar: string; active_key_id: string };
-    expect(version.caar).toBe("0.5.0");
+    expect(version.caar).toBe("0.6.0");
     expect(version.active_key_id).toBe("ed-1");
     const health = await fetch(`${fixture.url}/health`);
     expect(health.status).toBe(200);
@@ -451,16 +453,48 @@ describe("demo tools", () => {
       body: raw,
       toolDigest: echo?.digest ?? "",
       audience: demo.audience,
+      method: "POST",
+      target: "/demo/call",
     });
-    const header = encodeHopHeader(hop);
-    const call = async (body: Buffer, hopHeader: string) => {
+    const header = hop.token;
+    const call = async (body: Buffer, hopHeader: string, presentHeader?: string) => {
       const response = await fetch(`${fixture.url}/demo/call`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-caar-hop": hopHeader },
+        headers: {
+          "content-type": "application/json",
+          "x-caar-hop": hopHeader,
+          ...(presentHeader === undefined ? {} : { "x-caar-present": presentHeader }),
+        },
         body,
       });
-      return { status: response.status, json: (await response.json()) as { ok: boolean; error?: string; result?: { text: string }; receipt?: { signature: string } } };
+      return {
+        status: response.status,
+        json: (await response.json()) as {
+          ok: boolean;
+          error?: string;
+          missing?: string[];
+          result?: { text: string };
+          receipt?: { signature: string };
+        },
+      };
     };
+    // Cold server, token only: refused with the digest it lacks, nonce not spent.
+    const cold = await call(raw, header);
+    expect(cold.status).toBe(400);
+    expect(cold.json.error).toBe("artifact_unknown");
+    expect(cold.json.missing).toEqual([`capcert:${capcertDigest(issued.json.capcert)}`]);
+    // A tampered presentation cannot answer for the digest.
+    const forged = { ...(issued.json.capcert as Record<string, unknown>), allowed_scopes: ["demo.echo", "demo.add"] };
+    const poisoned = await call(raw, header, encodePresentHeader(buildPresentation([forged as never])));
+    expect(poisoned.json.error).toBe("artifact_unknown");
+    // Preflight over the body, then the token alone is enough.
+    const preflight = await fetch(`${fixture.url}/demo/present`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(hop.presentation()),
+    });
+    expect(preflight.status).toBe(200);
+    expect(((await preflight.json()) as { accepted: string[] }).accepted).toEqual(cold.json.missing);
     const success = await call(raw, header);
     expect(success.status).toBe(200);
     expect(success.json.result).toEqual({ text: "hello" });
@@ -480,18 +514,18 @@ describe("demo tools", () => {
     expect(replay.status).toBe(400);
     expect(replay.json.error).toBe("replay");
     const tamperedBody = Buffer.from(JSON.stringify({ text: "hello!" }));
-    const tamperHop = encodeHopHeader(
-      signRequestHop({
-        privateKey: subject,
-        capcert: issued.json.capcert as never,
-        anchor,
-        toolName: "echo",
-        scopes: ["demo.echo"],
-        body: raw,
-        toolDigest: echo?.digest ?? "",
-        audience: demo.audience,
-      }),
-    );
+    const tamperHop = signRequestHop({
+      privateKey: subject,
+      capcert: issued.json.capcert as never,
+      anchor,
+      toolName: "echo",
+      scopes: ["demo.echo"],
+      body: raw,
+      toolDigest: echo?.digest ?? "",
+      audience: demo.audience,
+      method: "POST",
+      target: "/demo/call",
+    }).token;
     const tampered = await call(tamperedBody, tamperHop);
     expect(tampered.status).toBe(400);
     expect(tampered.json.error).toBe("args_digest_mismatch");

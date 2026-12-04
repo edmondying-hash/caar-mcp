@@ -22,7 +22,6 @@ import {
   ToolPoisoned,
   TrustAnchor,
   VERSION,
-  formatTime,
   functionFetchHandler,
   generatePrivateKey,
   issueCapcert,
@@ -34,7 +33,9 @@ import {
   startFunctionHttpServer,
   toolBindingDigest,
   verifyToolList,
+  CTX_FUNCTIONS,
 } from "../src/index.js";
+import { claimsOf, forge } from "./hopkit.js";
 import {
   Clock,
   SCHEMA,
@@ -42,7 +43,6 @@ import {
   evilBalance,
   ledgerBalance,
   resetCalls,
-  resign,
   window,
 } from "./helpers.js";
 
@@ -110,9 +110,9 @@ class World {
   }
 }
 
-describe("Function calling (caar.functions/v0)", () => {
-  it("reports package version 0.5.0 and matches toolBindingDigest", () => {
-    expect(VERSION).toBe("0.5.0");
+describe("Function calling (caar.functions/v1)", () => {
+  it("reports package version 0.6.0 and matches toolBindingDigest", () => {
+    expect(VERSION).toBe("0.6.0");
     const w = new World();
     expect(w.registry.digest("ledger_balance")).toBe(
       toolBindingDigest({
@@ -256,10 +256,17 @@ describe("Function calling (caar.functions/v0)", () => {
       arguments: {},
       toolDigest: fake,
       audience: "ledger-server",
+      ctx: CTX_FUNCTIONS,
       now: w2.clock.now(),
     });
     expect(() =>
-      v2.dispatch({ v: FUNCTIONS_VERSION, name: "admin_wipe", arguments: {}, hop: hopUnknown }),
+      v2.dispatch({
+        v: FUNCTIONS_VERSION,
+        name: "admin_wipe",
+        arguments: {},
+        hop: hopUnknown.token,
+        present: hopUnknown.presentation(),
+      }),
     ).toThrow(ScopeViolation);
 
     // Out-of-scope
@@ -274,29 +281,16 @@ describe("Function calling (caar.functions/v0)", () => {
     expect(() => w4.verifier.dispatch(reqRep)).toThrow(ReplayError);
 
     // Stale & future
-    const staleHop = resign(
-      reqRep.hop as unknown as Record<string, unknown>,
-      w4.callerKey,
-      "hop_signature",
-      { issued_at: formatTime(new Date(w4.clock.current.getTime() - 301_000)) },
-    );
+    const iat = claimsOf(reqRep.hop).iat as number;
+    const staleHop = forge(reqRep.hop, w4.callerKey, { iat: iat - 301 });
     expect(() => w4.verifier.dispatch({ ...reqRep, hop: staleHop })).toThrow(HopStale);
 
-    const futureHop = resign(
-      reqRep.hop as unknown as Record<string, unknown>,
-      w4.callerKey,
-      "hop_signature",
-      { issued_at: formatTime(new Date(w4.clock.current.getTime() + 31_000)) },
-    );
+    const futureHop = forge(reqRep.hop, w4.callerKey, { iat: iat + 31 });
     expect(() => w4.verifier.dispatch({ ...reqRep, hop: futureHop })).toThrow(HopFuture);
 
     // Forged caller key
     const attacker = generatePrivateKey();
-    const forgedHop = resign(
-      reqRep.hop as unknown as Record<string, unknown>,
-      attacker,
-      "hop_signature",
-    );
+    const forgedHop = forge(reqRep.hop, attacker);
     expect(() => w4.verifier.dispatch({ ...reqRep, hop: forgedHop })).toThrow(HopSignatureInvalid);
 
     // Argument swap
@@ -310,6 +304,32 @@ describe("Function calling (caar.functions/v0)", () => {
     expect(() =>
       w4.caller.verifyResponse({ ...okRes, result: "9999.00" }, reqArg),
     ).toThrow(ReceiptInvalid);
+  });
+
+  it("serves token-only calls once warm and reports missing digests when cold", () => {
+    const w = new World();
+    const bare = new FunctionCaller({
+      privateKey: w.callerKey,
+      capcert: w.callerCert,
+      anchor: w.anchor,
+      serverCapcert: w.serverCert,
+      now: w.clock.now,
+      present: false,
+    });
+    const cold = bare.signCall("ledger_balance", { account: "acct-100" }, ["ledger.read"]);
+    expect("present" in cold).toBe(false);
+    const refused = w.verifier.handleRequest(cold) as { caar_code?: string; missing?: string[] };
+    expect(refused.caar_code).toBe("artifact_unknown");
+    expect(refused.missing?.[0]?.startsWith("capcert:")).toBe(true);
+    expect(callCounts.balance).toBe(0);
+    // The refused call did not burn its nonce: retrying with the presentation works.
+    const withPresent = w.caller.signCall("ledger_balance", { account: "acct-100" }, ["ledger.read"]);
+    w.verifier.dispatch(withPresent);
+    const warm = bare.signCall("ledger_balance", { account: "acct-100" }, ["ledger.read"]);
+    const res = w.verifier.dispatch(warm);
+    expect(bare.verifyResponse(res, warm).status).toBe("ok");
+    expect(res.result).toBe("1280.00");
+    expect(callCounts.balance).toBe(2);
   });
 
   it("round-trips over HTTP server and Fetch handler (including AbortSignal disconnect)", async () => {
