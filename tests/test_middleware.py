@@ -9,6 +9,7 @@ from mcp.shared.exceptions import MCPError
 
 from caar_mcp import generate_private_key, public_key_b64u
 from tests.conftest import Harness, call, evil_balance, resign
+from tests.hopkit import forge
 
 
 def _run(coro):
@@ -126,12 +127,7 @@ def test_scope_violation_is_refused() -> None:
             arguments={"account": "acct-100"},
             scopes=["ledger.read"],
         )
-        meta["caar"]["hop"] = resign(
-            meta["caar"]["hop"],
-            harness.client_key,
-            "hop_signature",
-            scopes=["ledger.write"],
-        )
+        meta["caar"]["hop"] = forge(meta["caar"]["hop"], harness.client_key, scp=["ledger.write"])
         async with Client(harness.server) as client:
             with pytest.raises(MCPError) as raised:
                 await client.call_tool("ledger_balance", {"account": "acct-100"}, meta=meta)
@@ -167,16 +163,11 @@ def test_unbound_key_is_refused_on_the_wire() -> None:
             arguments={"account": "acct-100"},
             scopes=["ledger.read"],
         )
-        meta["caar"]["hop"] = resign(
-            meta["caar"]["hop"],
-            attacker,
-            "hop_signature",
-            signer_public_key=public_key_b64u(attacker),
-        )
+        meta["caar"]["hop"] = forge(meta["caar"]["hop"], attacker)
         async with Client(harness.server) as client:
             with pytest.raises(MCPError) as raised:
                 await client.call_tool("ledger_balance", {"account": "acct-100"}, meta=meta)
-        assert raised.value.data["caar_code"] == "capcert_key_mismatch"
+        assert raised.value.data["caar_code"] == "hop_signature_invalid"
         assert harness.calls()["balance"] == 0
 
     _run(body())
@@ -193,3 +184,57 @@ def test_missing_attestation_is_refused() -> None:
 
     _run(body())
 
+
+
+
+def test_empty_shared_nonce_store_is_used_not_replaced() -> None:
+    """An empty store is falsy (it defines __len__). The middleware must still use it."""
+
+    async def body():
+        harness = Harness()
+        assert len(harness.nonce_cache) == 0
+        await call(harness)
+        assert len(harness.nonce_cache) == 1
+
+    _run(body())
+
+
+def test_warm_server_accepts_token_only_meta_and_cold_server_lists_missing() -> None:
+    async def body():
+        harness = Harness()
+        bare = harness.client_mw.build_meta(
+            tool_name="ledger_balance", arguments={"account": "acct-100"}, scopes=["ledger.read"], present=False
+        )
+        assert set(bare["caar"]) == {"v", "hop"}
+        async with Client(harness.server) as client:
+            with pytest.raises(MCPError) as raised:
+                await client.call_tool("ledger_balance", {"account": "acct-100"}, meta=bare)
+            assert raised.value.data["caar_code"] == "artifact_unknown"
+            assert raised.value.data["missing"][0].startswith("capcert:")
+            await harness.client_mw.call_tool(client, "ledger_balance", {"account": "acct-100"}, scopes=["ledger.read"])
+            again = harness.client_mw.build_meta(
+                tool_name="ledger_balance", arguments={"account": "acct-100"}, scopes=["ledger.read"], present=False
+            )
+            result = await client.call_tool("ledger_balance", {"account": "acct-100"}, meta=again)
+            harness.client_mw.verify_result(result, again["caar"]["hop"])
+        assert harness.calls()["balance"] == 2
+
+    _run(body())
+
+
+def test_unknown_meta_fields_and_dict_hops_are_refused() -> None:
+    async def body():
+        harness = Harness()
+        meta = harness.client_mw.build_meta(tool_name="ledger_balance", arguments={"account": "acct-100"}, scopes=["ledger.read"])
+        async with Client(harness.server) as client:
+            for caar in (
+                {**meta["caar"], "extra": 1},
+                {**meta["caar"], "hop": {"v": "caar.hop/v0"}},
+                {**meta["caar"], "v": "caar.mcp/v0"},
+            ):
+                with pytest.raises(MCPError) as raised:
+                    await client.call_tool("ledger_balance", {"account": "acct-100"}, meta={"caar": caar})
+                assert raised.value.data["caar_code"] == "malformed"
+        assert harness.calls()["balance"] == 0
+
+    _run(body())

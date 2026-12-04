@@ -167,3 +167,20 @@ export class UnsupportedAlg extends CaarError {
 export class UnknownKeyId extends CaarError {
   static override readonly code = "unknown_key_id";
 }
+
+/**
+ * A hop names a CapCert or parent hop by digest that the verifier does not hold.
+ *
+ * `missing` lists `capcert:<sha256 hex>` and `hop:<sha256 hex>` references. The
+ * caller re-sends the call with a presentation that carries them (or presents
+ * them first). The digests are the caller's own claims, so echoing them leaks nothing.
+ */
+export class ArtifactUnknown extends CaarError {
+  static override readonly code = "artifact_unknown";
+  readonly missing: readonly string[];
+
+  constructor(message: string, missing: readonly string[] = []) {
+    super(message);
+    this.missing = Object.freeze([...missing]);
+  }
+}

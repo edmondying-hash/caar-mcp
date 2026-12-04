@@ -1,10 +1,10 @@
 # caar-mcp
 
-Prototype library (v0.5) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **signed hop envelopes**, and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function. Signatures are Ed25519 by default. ES256 (P-256, low-S) is available through the same `Signer` interface. A verifier can use more than one trust-anchor backend.
+Prototype library (0.6.0) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **compact signed hop tokens** (`caar.hop/v1`), and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function. Signatures are Ed25519 by default. ES256 (P-256, low-S) is available through the same `Signer` interface. A verifier can use more than one trust-anchor backend.
 
 White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md). SOP-governed AI ERP framework papers: [docs/erp/](docs/erp/).
 
-This is a v0.5 research prototype, not audited. Report a vulnerability privately; see [SECURITY.md](SECURITY.md).
+This is a 0.6.0 research prototype, not audited. 0.6.0 replaced the v0 hop envelope with the `caar.hop/v1` token and does not accept v0 (see "Hop v1" in [DESIGN.md](DESIGN.md)). Report a vulnerability privately; see [SECURITY.md](SECURITY.md).
 
 A caller proves it holds the private key named by an issuer-signed CapCert. The hop signature is checked against that key. The server runs a tool or function only when the live description, JSON schema, and code still match the digest the issuer signed. The server then returns a receipt signed by its own CapCert subject key.
 
@@ -110,13 +110,13 @@ async with Client(server) as client:
     receipt = result.meta["caar"]["receipt"]
 ```
 
-On the wire the client sends `params._meta.caar.hop`. The server answers with `result._meta.caar.receipt` and the server CapCert. `Client.call_tool(..., meta=)` and `MCPServer(middleware=[...])` are the SDK's own hooks. `Server.middleware` is marked provisional in mcp 2.3; this package is pinned to that version because it reads the live tool from `MCPServer._tool_manager`.
+On the wire the client sends `params._meta.caar = {v: "caar.mcp/v1", hop: <token>, present?}`. `present` carries the CapCerts (and parent tokens) by value; the server caches them after a successful verify (`artifact_cache=`), so a client may send `present=False` once the server has seen them, and a cold server answers `artifact_unknown` with `data["missing"]` instead of running anything. The server answers with `result._meta.caar.receipt` and the server CapCert. `Client.call_tool(..., meta=)` and `MCPServer(middleware=[...])` are the SDK's own hooks. `Server.middleware` is marked provisional in mcp 2.3; this package is pinned to that version because it reads the live tool from `MCPServer._tool_manager`.
 
 Catch `mcp.shared.exceptions.MCPError` inside the client context. `data["caar_code"]` is the stable reason (`tool_poisoned`, `audience_mismatch`, `role_violation`, `replay`, `stale`, `future`, `revoked`, `capcert_expired`, `capcert_not_yet_valid`, `capcert_key_mismatch`, `anchor_not_accepted`, `anchor_key_conflict`, `anchor_cache_stale`, `issuer_party_mismatch`, `alg_mismatch`, `unsupported_alg`, `unknown_key_id`, and the others in `caar_mcp.errors`).
 
 A CapCert may name its trust-anchor backend in `anchor` (`ten`, or `chain:<registry-id>`). Omitting the field means `ten`, and `issue_capcert` leaves it off unless you pass `anchor`, so existing certificates still verify. The `ten` backend is a registry of per-party issuer keys. Each key has `alg` (`EdDSA` or `ES256`) and an optional `key_id`. `issuer_key_id` selects one of that party's keys and is not a key itself. The registered key's `alg` is what verification uses. `issuer_id` is the issuing party. Optional `issuer_party_id` must name that same party. A bare `TrustAnchor` is the one-party case. A `TrustAnchorRegistry` can accept any of a set of backends or require a call to present every one of them. One issuer public key cannot be trusted by two backends. See [DESIGN.md](DESIGN.md).
 
-REST callers that are not MCP put the hop in the `X-CAAR-Hop` header: unpadded base64url of the RFC 8785 hop bytes. `args_digest` is SHA-256 of the raw request body. `encode_hop_header`, `decode_hop_header`, and `verify_request_hop` are the transport-agnostic API. `examples/rest_hop.py` is a one-request sketch.
+REST callers that are not MCP put the token in `X-CAAR-Hop`. `adg` is SHA-256 of the raw request body and `ctx` binds `http:<METHOD> <target>`. The first request to a cold server adds `X-CAAR-Present` (base64url of the presentation) when it fits the 7680-byte header budget, or posts the presentation to a preflight endpoint that calls `accept_presentation`. After that, the token alone is enough. `sign_request_hop(method=, target=)`, `request_headers`, `decode_hop_header`, and `verify_request_hop(present_header=, cache=)` are the transport-agnostic API. `examples/rest_hop.py` is a two-request sketch. A hop is 636 bytes with an Ed25519 subject and about 5 KB with ML-DSA-65 at any chain depth; SLH-DSA-SHA2-128s subjects (about 11 KB) need a body carrier.
 
 ## Function calling
 
@@ -174,7 +174,7 @@ A hop's signed `issued_at` must be no older than 300 seconds and no more than 30
 
 * **Root key custody.** Load the issuer private key from the encrypted PEM (created atomically with `0o600` permissions by `caar_mcp.keygen`). Do not call `generate_private_key()` on server start. The passphrase is an environment variable; the process still sees the decrypted key in memory after load. A remote signer implements `Signer` and is called through the async signing API. The shipped signers are in-process. The server receipt key is a separate subject key and has the same limit.
 
-* **Roles and audience.** Every CapCert requires an explicit `role="server"` or `role="caller"` (`malformed` if absent/invalid, `role_violation` on mismatch). Every hop requires `audience` bound to the target server's `subject_id` so a captured hop cannot be replayed against another server (`audience_mismatch`).
+* **Roles and audience.** Every CapCert requires an explicit `role="server"` or `role="caller"` (`malformed` if absent/invalid, `role_violation` on mismatch). Every hop requires `aud` bound to the target server's `subject_id` so a captured hop cannot be replayed against another server (`audience_mismatch`).
 
 * **Replay store.** `SqliteNonceStore` records nonces in a local SQLite file (WAL, primary key on the nonce, indexed `issued_at`, reusable lock-guarded connection) and rejects a replay after a process restart on that file. `NonceCache` / `MemoryNonceStore` is still RAM only. `AsyncSqliteNonceStore` and `AsyncMemoryNonceStore` keep that contract for `verify_hop_async`. `verify_hop` refuses a store whose `.window` is shorter than `freshness_window`. Neither store is shared across servers. A shared Redis (or anything like it) is out of scope. The file is only as durable as the disk it sits on, and two processes on one file rely on SQLite's lock, not on a cluster.
 

@@ -54,6 +54,9 @@ from caar_mcp.nonce import NonceCache
 from mcp.server import MCPServer
 
 from tests.conftest import NOW, Clock, ledger_balance, reset_calls, resign, window
+from tests.hopkit import claims_of, forge
+from caar_mcp import CTX_MCP, build_presentation, capcert_digest
+from caar_mcp.errors import ArtifactUnknown
 
 SCHEMA = {
     "type": "object",
@@ -274,6 +277,7 @@ def test_require_all_needs_every_anchor_on_the_hop() -> None:
             arguments={"account": "acct-100"},
             tool_digest=digest,
             audience="ledger-server",
+            ctx=CTX_MCP,
             now=NOW,
         )
     hop = sign_hop(
@@ -285,19 +289,30 @@ def test_require_all_needs_every_anchor_on_the_hop() -> None:
         arguments={"account": "acct-100"},
         tool_digest=digest,
         audience="ledger-server",
+        ctx=CTX_MCP,
         now=NOW,
         backing_capcerts=[chain_cert],
     )
-    assert "backing_capcerts" in hop
+    assert claims_of(hop.token)["bck"] == [capcert_digest(chain_cert)]
     from caar_mcp import verify_hop
 
-    verified = verify_hop(hop, anchor=registry, now=NOW, nonce_cache=NonceCache(), record_nonce=False)
+    common = dict(
+        anchor=registry,
+        now=NOW,
+        nonce_cache=NonceCache(),
+        record_nonce=False,
+        expected_audience="ledger-server",
+        expected_ctx=CTX_MCP,
+        arguments={"account": "acct-100"},
+    )
+    verified = verify_hop(hop.token, presentation=hop.presentation(), **common)
     assert verified.tool_name == "ledger_balance"
-    stripped = copy.deepcopy(hop)
-    del stripped["backing_capcerts"]
-    stripped = resign(stripped, caller, "hop_signature")
+    # Without the backing cert in the presentation the verifier asks for it.
+    with pytest.raises(ArtifactUnknown):
+        verify_hop(hop.token, presentation=build_presentation([ten_cert]), **common)
+    stripped = forge(hop.token, caller, bck=None)
     with pytest.raises(AnchorNotAccepted) as raised:
-        verify_hop(stripped, anchor=registry, now=NOW, nonce_cache=NonceCache(), record_nonce=False)
+        verify_hop(stripped, presentation=hop.presentation(), **common)
     assert raised.value.code == "anchor_not_accepted"
 
 

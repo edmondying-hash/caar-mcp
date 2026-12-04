@@ -3,13 +3,22 @@
  * `CAAR_ISSUER_DEMO_TOOLS=1`. No filesystem, shell, or network calls.
  *
  * Callers still obtain a CapCert from `POST /v1/capcerts`. This module only
- * verifies a hop and runs echo, time, or add.
+ * verifies a v1 hop and runs echo, time, or add.
+ *
+ * `POST /demo/call` takes `X-CAAR-Hop` (the token, bound to `POST /demo/call`
+ * and the raw body) and, on a cold cache, `X-CAAR-Present`. A presentation too
+ * large for a header goes to `POST /demo/present` first; after either, the
+ * bounded ArtifactCache resolves the CapCert by digest and later calls send
+ * only the token.
  */
 
 import {
+  ArtifactCache,
   Ed25519Signer,
   FunctionRegistry,
   HOP_HEADER,
+  PRESENT_HEADER,
+  acceptPresentation,
   MemoryNonceStore,
   ScopeViolation,
   ToolPoisoned,
@@ -30,6 +39,9 @@ import { parseClientPolicy, type ClientPolicy } from "./policy.js";
 export const DEMO_AUDIENCE = "caar-demo-server";
 export const DEMO_CLIENT_ID = "demo";
 export const DEMO_SUBJECT_ID = "demo-caller";
+export const DEMO_CALL_TARGET = "/demo/call";
+/** Bounds for the demo ArtifactCache: entries, bytes per artifact, lifetime. */
+export const DEMO_CACHE = { maxEntries: 1_024, maxArtifactBytes: 65_536, maxTtlMs: 60 * 60 * 1000 } as const;
 /**
  * Lifetime of the demo server's own CapCert. This is not
  * `CAAR_ISSUER_MAX_TTL_SECONDS`. The process re-issues before this ends.
@@ -124,8 +136,11 @@ export interface DemoState {
   serverCapcert(): Promise<CapCert>;
   readonly tools: readonly DemoToolInfo[];
   readonly hopHeader: string;
+  readonly presentHeader: string;
   manifest(): Promise<ToolManifest>;
-  call(header: string, body: Buffer): Promise<{
+  /** Preflight: verify every artifact and cache it, all or nothing. */
+  present(presentation: unknown): { accepted: string[] };
+  call(header: string, body: Buffer, presentHeader?: string | null): Promise<{
     tool: string;
     result: unknown;
     receipt: unknown;
@@ -238,12 +253,17 @@ export async function createDemoState(options: {
     { name: "add", scope: "demo.add", digest: digests.add, input_schema: ADD_SCHEMA },
   ];
   const nonces = new MemoryNonceStore({ maxEntries: 10_000 });
+  const artifacts = new ArtifactCache(DEMO_CACHE);
 
   return {
     audience: DEMO_AUDIENCE,
     serverCapcert: currentCert,
     tools,
     hopHeader: HOP_HEADER,
+    presentHeader: PRESENT_HEADER,
+    present(presentation) {
+      return acceptPresentation(presentation as never, { anchor: options.anchor, cache: artifacts, now: clock() });
+    },
     async manifest() {
       const cert = await currentCert();
       const at = clock();
@@ -263,7 +283,7 @@ export async function createDemoState(options: {
       cached = { at: at.getTime(), certId: cert.cert_id, manifest };
       return manifest;
     },
-    async call(header, body) {
+    async call(header, body, presentHeader = null) {
       if (body.length > 4_096) {
         throw new HttpError(413, "body_too_large", "request body is too large");
       }
@@ -271,8 +291,12 @@ export async function createDemoState(options: {
       const at = clock();
       const verified = verifyRequestHop(header, {
         body,
+        method: "POST",
+        target: DEMO_CALL_TARGET,
+        presentHeader,
         anchor: options.anchor,
         nonceCache: nonces,
+        cache: artifacts,
         expectedAudience: DEMO_AUDIENCE,
         now: at,
       });

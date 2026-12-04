@@ -1,8 +1,10 @@
 /**
- * Receipts signed by the server CapCert subject key (`caar.receipt/v0`).
+ * Receipts signed by the server CapCert subject key (`caar.receipt/v1`).
  *
- * The signature covers the hop id, nonce, tool digest, argument digest, and a
- * digest of the tool result (`caar.result/v0`). It does not cover `_meta`, so
+ * The signature covers the SHA-256 digest of the exact hop token that
+ * authorized the call (`hop`, which also binds its aud, ctx, jti, CapCert and
+ * parent digests), the tool name, tool digest, argument digest, and a digest
+ * of the tool result (`caar.result/v0`). It does not cover `_meta`, so
  * attaching the receipt cannot change the bytes it signs. Absent `alg` means
  * EdDSA. `server_key_id` is a signed hint and is not a verification key.
  */
@@ -10,7 +12,9 @@
 import { type KeyObject, randomUUID } from "node:crypto";
 import { canonicalize, jsonDigest } from "./canonical.js";
 import { Malformed, ReceiptInvalid } from "./errors.js";
-import { HopEnvelope, VerifiedHop } from "./hop.js";
+import { type SignedHop, type VerifiedHop, decodeToken } from "./hop.js";
+import { digestHexOk } from "./binding.js";
+import { tokenDigest } from "./present.js";
 import {
   bindAlgorithm,
   loadPublicKey,
@@ -30,14 +34,13 @@ import {
 } from "./signer.js";
 import { ensureUtc, formatTime, parseTime, utcNow } from "./timeutil.js";
 
-export const RECEIPT_VERSION = "caar.receipt/v0";
+export const RECEIPT_VERSION = "caar.receipt/v1";
 export const RESULT_VERSION = "caar.result/v0";
 
 const RECEIPT_REQUIRED = new Set([
   "v",
   "receipt_id",
-  "hop_id",
-  "nonce",
+  "hop",
   "tool_name",
   "tool_digest",
   "args_digest",
@@ -68,8 +71,7 @@ export interface WireToolResult {
 export interface ReceiptBody {
   v: typeof RECEIPT_VERSION;
   receipt_id: string;
-  hop_id: string;
-  nonce: string;
+  hop: string;
   tool_name: string;
   tool_digest: string;
   args_digest: string;
@@ -182,8 +184,7 @@ function receiptBody(options: SignReceiptOptions): ReceiptBody {
   const body: ReceiptBody = {
     v: RECEIPT_VERSION,
     receipt_id: randomUUID(),
-    hop_id: hop.hopId,
-    nonce: hop.nonce,
+    hop: hop.digest,
     tool_name: hop.toolName,
     tool_digest: hop.toolDigest,
     args_digest: hop.argsDigest,
@@ -205,7 +206,8 @@ export interface VerifyReceiptOptions {
   /** The server CapCert's subject_alg. Required for an SLH-DSA server key. */
   serverSubjectAlg?: string | null;
   serverCertId: string;
-  hop: Pick<HopEnvelope, "hop_id" | "nonce" | "tool_name" | "tool_digest" | "args_digest">;
+  /** The hop token that authorized the call, or the SignedHop / VerifiedHop holding it. */
+  hop: string | SignedHop | VerifiedHop;
   resultDigest: string;
   now?: Date | null;
   maxAgeMs?: number;
@@ -266,8 +268,6 @@ export function verifyReceipt(
   bindAlgorithm(body, serverKey);
   for (const field of [
     "receipt_id",
-    "hop_id",
-    "nonce",
     "tool_name",
     "server_cert_id",
     "status",
@@ -277,6 +277,11 @@ export function verifyReceipt(
       throw new Malformed(`receipt ${field} must be a non-empty string`);
     }
   }
+  for (const field of ["hop", "tool_digest", "args_digest", "result_digest"] as const) {
+    if (!digestHexOk(body[field])) {
+      throw new Malformed(`receipt ${field} must be lowercase sha256 hex`);
+    }
+  }
   if (body.status !== "ok" && body.status !== "error") {
     throw new Malformed("receipt status must be ok or error");
   }
@@ -284,16 +289,21 @@ export function verifyReceipt(
   if (body.server_cert_id !== serverCertId) {
     throw new ReceiptInvalid("receipt server_cert_id does not match the pinned CapCert");
   }
-  if (body.hop_id !== hop.hop_id || body.nonce !== hop.nonce) {
+  const token = typeof hop === "string" ? hop : (hop as { token?: unknown } | null)?.token;
+  if (typeof token !== "string") {
+    throw new Malformed("hop must be a token, SignedHop or VerifiedHop");
+  }
+  const { claims } = decodeToken(token);
+  if (!sameDigest(body.hop, tokenDigest(token))) {
     throw new ReceiptInvalid("receipt is not bound to this hop");
   }
-  if (body.tool_name !== hop.tool_name) {
+  if (body.tool_name !== claims.tool) {
     throw new ReceiptInvalid("receipt tool_name does not match the hop");
   }
-  if (!sameDigest(body.tool_digest, hop.tool_digest)) {
+  if (!sameDigest(body.tool_digest, claims.tdg)) {
     throw new ReceiptInvalid("receipt tool_digest does not match the hop");
   }
-  if (!sameDigest(body.args_digest, hop.args_digest)) {
+  if (!sameDigest(body.args_digest, claims.adg)) {
     throw new ReceiptInvalid("receipt args_digest does not match the hop");
   }
   if (!sameDigest(body.result_digest, resultDigest)) {

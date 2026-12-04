@@ -1,52 +1,43 @@
-"""Transport-agnostic hop carriage.
+"""HTTP carriage for v1 hops.
 
-TEN sends a hop as the ``X-CAAR-Hop`` header: unpadded base64url of the RFC 8785
-bytes of the hop object. ``args_digest`` is SHA-256 of the raw request body.
-Verification does not read MCP ``_meta``.
+``X-CAAR-Hop`` carries the compact token unchanged (it is already ASCII).
+``adg`` is SHA-256 of the raw request body and ``ctx`` is
+``http:<METHOD> <target>``, so a token cannot be moved to another method,
+path, body or transport. ``X-CAAR-Present`` optionally carries a
+``caar.present/v1`` presentation as unpadded base64url of its JCS bytes. A
+warm verifier needs only ``X-CAAR-Hop``. When the presentation does not fit
+the header budget, send it once with a preflight (``accept_presentation`` on
+the server) and retry; ``ArtifactUnknown`` lists the missing digests.
 """
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta
 from typing import Any
 
-from caar_mcp.canonical import canonicalize
 from caar_mcp.capcert import TrustAnchor
-from caar_mcp.errors import ArgsDigestMismatch, Malformed
 from caar_mcp.hop import (
     DEFAULT_FUTURE_SKEW,
+    SignedHop,
     VerifiedHop,
-    request_body_digest,
+    decode_token,
+    http_ctx,
     sign_hop,
     verify_hop,
     verify_hop_async,
 )
-from caar_mcp.keys import b64u_decode, b64u_encode, same_digest
 from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, AsyncNonceStore, NonceStore
+from caar_mcp.present import PRESENT_HEADER, ArtifactCache, decode_present_header, encode_present_header
 
 HOP_HEADER = "X-CAAR-Hop"
-
-
-def encode_hop_header(hop: dict[str, Any]) -> str:
-    """Base64url of the JCS encoding of ``hop``, including ``hop_signature``."""
-    if not isinstance(hop, dict):
-        raise Malformed("hop must be an object")
-    return b64u_encode(canonicalize(hop))
+# One header line under Nginx's default 8 KiB large_client_header_buffers,
+# leaving room for the field name and other request-line overhead.
+DEFAULT_HEADER_BUDGET = 7680
 
 
 def decode_hop_header(header: str) -> dict[str, Any]:
-    """Decode ``X-CAAR-Hop``. The payload must be RFC 8785 JSON."""
-    raw = b64u_decode(header, what="X-CAAR-Hop")
-    try:
-        hop = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise Malformed("X-CAAR-Hop is not JSON") from exc
-    if not isinstance(hop, dict):
-        raise Malformed("X-CAAR-Hop must be an object")
-    if canonicalize(hop) != raw:
-        raise Malformed("X-CAAR-Hop is not RFC 8785 JSON")
-    return hop
+    """Return the claims of an ``X-CAAR-Hop`` token after strict syntax checks. Not a verification."""
+    return decode_token(header)[0]
 
 
 def sign_request_hop(
@@ -59,67 +50,99 @@ def sign_request_hop(
     body: bytes,
     tool_digest: str,
     audience: str,
+    method: str,
+    target: str,
     now: datetime | None = None,
     ttl: timedelta = timedelta(seconds=60),
-    include_alg: bool | None = None,
     backing_capcerts: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Sign a hop whose ``args_digest`` is SHA-256 of the raw request body."""
+    downstream: dict[str, Any] | None = None,
+    parent: Any = None,
+) -> SignedHop:
+    """Sign a hop bound to ``method``, ``target`` and SHA-256 of ``body``."""
     return sign_hop(
         private_key=private_key,
         capcert=capcert,
         anchor=anchor,
         tool_name=tool_name,
         scopes=scopes,
-        arguments=None,
         tool_digest=tool_digest,
         audience=audience,
+        ctx=http_ctx(method, target),
+        request_body=body,
         now=now,
         ttl=ttl,
-        include_alg=include_alg,
-        request_body=body,
         backing_capcerts=backing_capcerts,
+        downstream=downstream,
+        parent=parent,
     )
+
+
+def request_headers(
+    hop: SignedHop,
+    *,
+    present: bool = False,
+    budget: int = DEFAULT_HEADER_BUDGET,
+) -> dict[str, str]:
+    """Headers for ``hop``. With ``present``, add ``X-CAAR-Present`` if it fits ``budget``.
+
+    Returns only ``X-CAAR-Hop`` when the presentation is too large for one
+    header line; the caller then preflights it. Check ``PRESENT_HEADER in``
+    the result to know which happened.
+    """
+    headers = {HOP_HEADER: hop.token}
+    if present:
+        value = encode_present_header(hop.presentation())
+        if len(PRESENT_HEADER) + 2 + len(value) <= budget:
+            headers[PRESENT_HEADER] = value
+    return headers
 
 
 def verify_request_hop(
     header: str,
     *,
     body: bytes,
+    method: str,
+    target: str,
     anchor: TrustAnchor | Any,
     nonce_cache: NonceStore,
     expected_audience: str,
+    present_header: str | None = None,
+    cache: ArtifactCache | None = None,
     now: datetime | None = None,
     record_nonce: bool = True,
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
     revoked: set[str] | None = None,
 ) -> VerifiedHop:
-    """Verify a header hop against an arbitrary request body."""
-    hop = decode_hop_header(header)
-    verified = verify_hop(
-        hop,
+    """Verify ``X-CAAR-Hop`` (and optional ``X-CAAR-Present``) for this request."""
+    return verify_hop(
+        header,
         anchor=anchor,
-        now=now,
         nonce_cache=nonce_cache,
-        record_nonce=record_nonce,
         expected_audience=expected_audience,
+        expected_ctx=http_ctx(method, target),
+        body=body,
+        presentation=decode_present_header(present_header) if present_header else None,
+        cache=cache,
+        now=now,
+        record_nonce=record_nonce,
         max_future_skew=max_future_skew,
         freshness_window=freshness_window,
         revoked=revoked,
     )
-    if not same_digest(verified.args_digest, request_body_digest(body)):
-        raise ArgsDigestMismatch("request body does not match the signed args_digest")
-    return verified
 
 
 async def verify_request_hop_async(
     header: str,
     *,
     body: bytes,
+    method: str,
+    target: str,
     anchor: TrustAnchor | Any,
     nonce_store: AsyncNonceStore,
     expected_audience: str,
+    present_header: str | None = None,
+    cache: ArtifactCache | None = None,
     now: datetime | None = None,
     record_nonce: bool = True,
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
@@ -127,18 +150,18 @@ async def verify_request_hop_async(
     revoked: set[str] | None = None,
 ) -> VerifiedHop:
     """Async ``verify_request_hop``. ``check_and_record`` may return a coroutine."""
-    hop = decode_hop_header(header)
-    verified = await verify_hop_async(
-        hop,
+    return await verify_hop_async(
+        header,
         anchor=anchor,
-        now=now,
         nonce_store=nonce_store,
-        record_nonce=record_nonce,
         expected_audience=expected_audience,
+        expected_ctx=http_ctx(method, target),
+        body=body,
+        presentation=decode_present_header(present_header) if present_header else None,
+        cache=cache,
+        now=now,
+        record_nonce=record_nonce,
         max_future_skew=max_future_skew,
         freshness_window=freshness_window,
         revoked=revoked,
     )
-    if not same_digest(verified.args_digest, request_body_digest(body)):
-        raise ArgsDigestMismatch("request body does not match the signed args_digest")
-    return verified

@@ -1,92 +1,98 @@
 /**
- * Transport-agnostic hop carriage.
+ * HTTP carriage for v1 hops.
  *
- * TEN sends a hop as the `X-CAAR-Hop` header: unpadded base64url of the RFC 8785
- * bytes of the hop object. `args_digest` is SHA-256 of the raw request body.
- * Verification does not read MCP `_meta`.
+ * `X-CAAR-Hop` carries the compact token unchanged. `adg` is SHA-256 of the
+ * raw request body and `ctx` is `http:<METHOD> <target>`, so a token cannot
+ * move to another method, path, body or transport. `X-CAAR-Present`
+ * optionally carries a `caar.present/v1` presentation (unpadded base64url of
+ * its JCS bytes). A warm verifier needs only `X-CAAR-Hop`. When the
+ * presentation does not fit the header budget, send it once as a preflight
+ * (`acceptPresentation` on the server) and retry; `ArtifactUnknown` lists the
+ * missing digests.
  */
 
-import { ArgsDigestMismatch, Malformed } from "./errors.js";
 import {
-  type VerifiedHop,
   type SignHopOptions,
+  type SignedHop,
+  type VerifiedHop,
+  type VerifyHopAsyncOptions,
+  type VerifyHopOptions,
+  decodeToken,
+  httpCtx,
   signHop,
   verifyHop,
   verifyHopAsync,
-  requestBodyDigest,
 } from "./hop.js";
-import { b64uDecode, b64uEncode, sameDigest } from "./keys.js";
 import type { AsyncNonceStore, NonceStore } from "./nonce.js";
-import type { VerifyHopAsyncOptions, VerifyHopOptions } from "./hop.js";
-import { canonicalize } from "./canonical.js";
+import { PRESENT_HEADER, decodePresentHeader, encodePresentHeader } from "./present.js";
 
 export const HOP_HEADER = "X-CAAR-Hop";
+/** One header line under Nginx's default 8 KiB buffer, with room for the field name. */
+export const DEFAULT_HEADER_BUDGET = 7680;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-/** Base64url of the JCS encoding of `hop`, including `hop_signature`. */
-export function encodeHopHeader(hop: object): string {
-  if (!isPlainObject(hop)) {
-    throw new Malformed("hop must be an object");
-  }
-  return b64uEncode(canonicalize(hop));
-}
-
-/** Decode `X-CAAR-Hop`. The payload must be RFC 8785 JSON. */
+/** Claims of an `X-CAAR-Hop` token after strict syntax checks. Not a verification. */
 export function decodeHopHeader(header: string): Record<string, unknown> {
-  const raw = b64uDecode(header, "X-CAAR-Hop");
-  let hop: unknown;
-  try {
-    hop = JSON.parse(raw.toString("utf-8"));
-  } catch {
-    throw new Malformed("X-CAAR-Hop is not JSON");
-  }
-  if (!isPlainObject(hop)) {
-    throw new Malformed("X-CAAR-Hop must be an object");
-  }
-  if (!canonicalize(hop).equals(raw)) {
-    throw new Malformed("X-CAAR-Hop is not RFC 8785 JSON");
-  }
-  return hop;
+  return decodeToken(header).claims as unknown as Record<string, unknown>;
 }
 
 export function signRequestHop(
-  options: Omit<SignHopOptions, "arguments" | "requestBody"> & { body: Uint8Array },
-): ReturnType<typeof signHop> {
-  const { body, ...rest } = options;
-  return signHop({ ...rest, arguments: null, requestBody: body });
+  options: Omit<SignHopOptions, "arguments" | "requestBody" | "ctx"> & {
+    body: Uint8Array;
+    method: string;
+    target: string;
+  },
+): SignedHop {
+  const { body, method, target, ...rest } = options;
+  return signHop({ ...rest, ctx: httpCtx(method, target), arguments: null, requestBody: body });
 }
 
-export function verifyRequestHop(
-  header: string,
-  options: Omit<VerifyHopOptions, "arguments"> & { body: Uint8Array },
-): VerifiedHop {
-  const { body, ...rest } = options;
-  const hop = decodeHopHeader(header);
-  const verified = verifyHop(hop, rest);
-  if (!sameDigest(verified.argsDigest, requestBodyDigest(body))) {
-    throw new ArgsDigestMismatch("request body does not match the signed args_digest");
+/**
+ * Headers for `hop`. With `present`, add `X-CAAR-Present` if it fits `budget`.
+ * Check `PRESENT_HEADER in` the result; when absent, preflight the presentation.
+ */
+export function requestHeaders(
+  hop: SignedHop,
+  options: { present?: boolean; budget?: number } = {},
+): Record<string, string> {
+  const { present = false, budget = DEFAULT_HEADER_BUDGET } = options;
+  const headers: Record<string, string> = { [HOP_HEADER]: hop.token };
+  if (present) {
+    const value = encodePresentHeader(hop.presentation());
+    if (PRESENT_HEADER.length + 2 + value.length <= budget) {
+      headers[PRESENT_HEADER] = value;
+    }
   }
-  return verified;
+  return headers;
+}
+
+type RequestVerifyOptions<T> = Omit<T, "arguments" | "body" | "expectedCtx" | "presentation"> & {
+  body: Uint8Array;
+  method: string;
+  target: string;
+  presentHeader?: string | null;
+};
+
+export function verifyRequestHop(header: string, options: RequestVerifyOptions<VerifyHopOptions>): VerifiedHop {
+  const { body, method, target, presentHeader = null, ...rest } = options;
+  return verifyHop(header, {
+    ...rest,
+    body,
+    expectedCtx: httpCtx(method, target),
+    presentation: presentHeader ? decodePresentHeader(presentHeader) : null,
+  });
 }
 
 export async function verifyRequestHopAsync(
   header: string,
-  options: Omit<VerifyHopAsyncOptions, "arguments"> & { body: Uint8Array },
+  options: RequestVerifyOptions<VerifyHopAsyncOptions>,
 ): Promise<VerifiedHop> {
-  const { body, ...rest } = options;
-  const hop = decodeHopHeader(header);
-  const verified = await verifyHopAsync(hop, rest);
-  if (!sameDigest(verified.argsDigest, requestBodyDigest(body))) {
-    throw new ArgsDigestMismatch("request body does not match the signed args_digest");
-  }
-  return verified;
+  const { body, method, target, presentHeader = null, ...rest } = options;
+  return verifyHopAsync(header, {
+    ...rest,
+    body,
+    expectedCtx: httpCtx(method, target),
+    presentation: presentHeader ? decodePresentHeader(presentHeader) : null,
+  });
 }
 
 export type { AsyncNonceStore, NonceStore };

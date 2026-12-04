@@ -39,6 +39,7 @@ export interface ServiceConfig {
   demoTools: boolean;
   trustProxy: boolean;
   maxTtlSeconds: number;
+  allowPqSubjects: boolean;
   notBeforeSkewSeconds: number;
   revocationListCap: number;
   storeKind: "memory" | "postgres";
@@ -112,6 +113,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
   }
   const maxTtlSeconds = intEnv(env, "CAAR_ISSUER_MAX_TTL_SECONDS", 86_400, 60, 604_800);
   const demoTools = flag(env.CAAR_ISSUER_DEMO_TOOLS);
+  const allowPqSubjects = flag(env.CAAR_ISSUER_ALLOW_PQ_SUBJECTS);
   const demoClientKey = env.CAAR_ISSUER_DEMO_CLIENT_KEY;
   const storeRaw = env.CAAR_ISSUER_STORE ?? "postgres";
   if (storeRaw !== "memory" && storeRaw !== "postgres") {
@@ -197,6 +199,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
     demoTools,
     trustProxy: flag(env.CAAR_ISSUER_TRUST_PROXY),
     maxTtlSeconds,
+    allowPqSubjects,
     notBeforeSkewSeconds: intEnv(env, "CAAR_ISSUER_NOT_BEFORE_SKEW_SECONDS", 60, 0, 300),
     revocationListCap: intEnv(env, "CAAR_ISSUER_REVOCATION_CAP", 10_000, 1, 100_000),
     storeKind: storeRaw,

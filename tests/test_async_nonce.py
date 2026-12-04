@@ -21,6 +21,7 @@ from caar_mcp import (
 )
 from caar_mcp.errors import ReplayError
 from tests.conftest import NOW, Clock, window
+from caar_mcp import CTX_MCP
 
 
 def _run(coro):
@@ -104,22 +105,25 @@ def test_async_adapter_and_verify_hop_async_record_once() -> None:
         arguments={"account": "acct-100"},
         tool_digest="ab" * 32,
         audience="ledger",
+        ctx=CTX_MCP,
         now=NOW,
         nonce="b" * 22,
+    )
+    vkw = dict(
+        anchor=anchor,
+        now=NOW,
+        arguments={"account": "acct-100"},
+        presentation=hop.presentation(),
+        expected_audience="ledger",
+        expected_ctx=CTX_MCP,
     )
 
     async def scenario() -> None:
         store = AsyncMemoryNonceStore(now=lambda: NOW)
-        verified = await verify_hop_async(
-            hop,
-            anchor=anchor,
-            now=NOW,
-            nonce_store=store,
-            arguments={"account": "acct-100"},
-        )
+        verified = await verify_hop_async(hop.token, nonce_store=store, **vkw)
         assert verified.nonce == "b" * 22
         try:
-            await verify_hop_async(hop, anchor=anchor, now=NOW, nonce_store=store)
+            await verify_hop_async(hop.token, nonce_store=store, **vkw)
             raise AssertionError("replay was accepted")
         except ReplayError as exc:
             assert exc.code == "replay"

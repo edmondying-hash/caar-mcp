@@ -16,6 +16,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AcceptAnyOf,
+  CTX_FUNCTIONS,
   CachedGrant,
   CachedIssuer,
   CachedRegistryBackend,
@@ -43,6 +44,7 @@ import {
   verifyReceipt,
   writeIssuerKeypair,
 } from "../src/index.js";
+import type { PresentationWire } from "../src/index.js";
 import { NOW, SCHEMA, ledgerBalance } from "./helpers.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -74,7 +76,7 @@ function pythonAvailable(): boolean {
     env: { ...process.env, PYTHONPATH: PY_SRC },
     encoding: "utf-8",
   });
-  return res.status === 0 && res.stdout.trim() === "0.5.0";
+  return res.status === 0 && res.stdout.trim() === "0.6.0";
 }
 
 describe.runIf(pythonAvailable())("Python <-> TypeScript cross-language interoperability", () => {
@@ -215,14 +217,18 @@ print(json.dumps({
 
       const req = bundle.request as {
         arguments: Record<string, unknown>;
-        hop: Parameters<typeof verifyHop>[0];
+        hop: string;
+        present: PresentationWire;
       };
+      expect(typeof req.hop).toBe("string");
       const verifiedHop = verifyHop(req.hop, {
         anchor,
         now: NOW,
         nonceCache: new MemoryNonceStore({ now: () => NOW }),
         arguments: req.arguments,
         expectedAudience: "py-ledger",
+        expectedCtx: CTX_FUNCTIONS,
+        presentation: req.present,
       });
       expect(verifiedHop.toolName).toBe("ledger_balance");
 
@@ -231,7 +237,7 @@ print(json.dumps({
       verifyReceipt(res.receipt, {
         serverSubjectPublicKey: serverCert.subject_public_key,
         serverCertId: serverCert.cert_id,
-        hop: req.hop as never,
+        hop: req.hop,
         resultDigest: res.receipt.result_digest,
         now: NOW,
       });
@@ -327,6 +333,8 @@ vhop = verify_hop(
     nonce_cache=MemoryNonceStore(now=lambda: now),
     arguments=bundle["request"]["arguments"],
     expected_audience="ts-ledger",
+    expected_ctx="fn:call",
+    presentation=bundle["request"]["present"],
 )
 wire = function_result_wire(bundle["response"]["result"], is_error=bundle["response"]["is_error"])
 receipt = verify_receipt(

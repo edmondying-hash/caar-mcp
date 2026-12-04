@@ -1,28 +1,30 @@
 /**
- * Signed hop envelopes (`caar.hop/v0`).
+ * Signed hops, wire version `caar.hop/v1`.
  *
- * `hop_signature` is a signature over the JCS encoding of the envelope with
- * that field removed. Verification uses the subject public key inside the
- * issuer-signed CapCert, and the algorithm of that key. `signer_public_key` or
- * `public_key` on the envelope, when present, must equal that subject key and
- * are never the verification key. Absent `alg` means EdDSA. A non-Ed25519
- * subject key requires an explicit `alg`, which must match the CapCert
- * `subject_alg`.
+ *     token     = B64U(claims) "." B64U(signature)
+ *     claims    = RFC 8785 (JCS) bytes of the claims object
+ *     signature = Sign(subject key, "caar.hop/v1" || 0x00 || claims)
+ *
+ * Each part is base64url exactly once. The claims name the signing CapCert
+ * (`cap`), backing CapCerts (`bck`) and the parent hop (`par`) by SHA-256
+ * digest instead of embedding them. The artifacts travel in a
+ * `caar.present/v1` presentation or are already in the verifier's cache.
+ *
+ * The only verification key is the subject key of the issuer-signed CapCert
+ * whose JCS digest equals `cap`. `alg` is required and must equal that key's
+ * algorithm (the CapCert `subject_alg`). There is no default.
  */
 
-import { type KeyObject, createHash, randomBytes, randomUUID } from "node:crypto";
-import { capcertAnchorId, coerceRegistry, requireDistinctAnchors, requireOneSubject } from "./anchor.js";
+import { type KeyObject, createHash, randomBytes } from "node:crypto";
+import { coerceRegistry, requireDistinctAnchors, requireOneSubject } from "./anchor.js";
 import { digestHexOk } from "./binding.js";
 import { canonicalize, jsonDigest } from "./canonical.js";
+import { type CapCert, ROLE_CALLER, certNotAfter, verifyCapcert } from "./capcert.js";
 import {
-  CapCert,
-  ROLE_CALLER,
-  certNotAfter,
-  verifyCapcert,
-} from "./capcert.js";
-import {
+  AlgMismatch,
   AnchorNotAccepted,
   ArgsDigestMismatch,
+  ArtifactUnknown,
   AudienceMismatch,
   CapCertKeyMismatch,
   DownstreamViolation,
@@ -35,6 +37,9 @@ import {
   ToolPoisoned,
 } from "./errors.js";
 import {
+  algorithmOfPublicKey,
+  b64uDecode,
+  b64uEncode,
   bindAlgorithm,
   loadSubjectPublicKey,
   publicKeyB64u,
@@ -42,90 +47,103 @@ import {
   samePublicKey,
   verifyBytes,
 } from "./keys.js";
+import { DEFAULT_FRESHNESS_WINDOW_MS, type AsyncNonceStore, type NonceStore } from "./nonce.js";
 import {
-  DEFAULT_FRESHNESS_WINDOW_MS,
-  type AsyncNonceStore,
-  MemoryNonceStore,
-  NonceCache,
-  type NonceStore,
-} from "./nonce.js";
-import {
-  type Signer,
-  type SyncSigner,
-  asSigner,
-  asSyncSigner,
-  signEncodedAsync,
-  signEncodedSync,
-  signatureClaims,
-} from "./signer.js";
-import { ensureUtc, formatTime, parseTime, utcNow } from "./timeutil.js";
+  type ArtifactStore,
+  KIND_CAPCERT,
+  KIND_HOP,
+  MAX_TOKEN_CHARS,
+  Presentation,
+  type PresentationWire,
+  buildPresentation,
+  capcertDigest,
+  parsePresentation,
+  ref,
+  tokenDigest,
+} from "./present.js";
+import { type Signer, type SyncSigner, asSigner, asSyncSigner, signEncodedAsync, signEncodedSync } from "./signer.js";
+import { ensureUtc, parseTime, utcNow } from "./timeutil.js";
 
-export const HOP_VERSION = "caar.hop/v0" as const;
+export const HOP_VERSION = "caar.hop/v1" as const;
+export const SIGNING_PREFIX: Buffer = Buffer.concat([Buffer.from(HOP_VERSION, "ascii"), Buffer.from([0])]);
 export const MAX_HOP_DEPTH = 4;
+export const MAX_CTX_CHARS = 1024;
+export const CTX_MCP = "mcp:tools/call" as const;
+export const CTX_FUNCTIONS = "fn:call" as const;
 export const DEFAULT_FUTURE_SKEW_MS = 30 * 1000;
 
-const ENVELOPE_KEY_FIELDS = ["signer_public_key", "public_key"] as const;
-const HOP_REQUIRED = new Set([
-  "v",
-  "hop_id",
-  "nonce",
-  "issued_at",
-  "expires_at",
-  "capcert",
-  "audience",
-  "tool_name",
-  "scopes",
-  "args_digest",
-  "tool_digest",
-  "downstream",
-  "parent_hop",
-]);
-const HOP_OPTIONAL = new Set(["signer_public_key", "public_key", "backing_capcerts", "alg"]);
-const HOP_ALLOWED = new Set([...HOP_REQUIRED, ...HOP_OPTIONAL]);
-const NONCE_RE = /^[A-Za-z0-9_-]{22,}$/;
+const REQUIRED = ["v", "alg", "cap", "aud", "ctx", "tool", "scp", "tdg", "adg", "iat", "exp", "jti"];
+const OPTIONAL = ["bck", "dsg", "par"];
+const ALLOWED = new Set([...REQUIRED, ...OPTIONAL]);
+const NONCE_RE = /^[A-Za-z0-9_-]{22,128}$/;
+const CTX_RE = /^[\x21-\x7e]+(?: [\x21-\x7e]+)*$/;
+const METHOD_RE = /^[A-Z]+$/;
+const MAX_TIME = Number.MAX_SAFE_INTEGER;
 
 export interface DownstreamGrant {
-  allowed_tools: string[];
-  allowed_scopes: string[];
+  tools: string[];
+  scopes: string[];
 }
 
-export interface HopEnvelope {
+export interface HopClaims {
   v: typeof HOP_VERSION;
-  hop_id: string;
-  nonce: string;
-  issued_at: string;
-  expires_at: string;
-  capcert: CapCert;
-  audience: string;
-  tool_name: string;
-  scopes: string[];
-  args_digest: string;
-  tool_digest: string;
-  downstream: DownstreamGrant | null;
-  parent_hop: HopEnvelope | null;
-  signer_public_key?: string;
-  public_key?: string;
-  backing_capcerts?: CapCert[];
-  alg?: string;
-  hop_signature: string;
+  alg: string;
+  cap: string;
+  bck?: string[];
+  aud: string;
+  ctx: string;
+  tool: string;
+  scp: string[];
+  tdg: string;
+  adg: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  dsg?: DownstreamGrant;
+  par?: string;
+}
+
+/** A freshly signed hop plus the artifacts a verifier may need. */
+export interface SignedHop {
+  readonly token: string;
+  readonly digest: string;
+  readonly claims: HopClaims;
+  readonly expiresAt: Date;
+  /** Signing, backing and ancestor CapCerts. */
+  readonly capcerts: readonly CapCert[];
+  /** Ancestor tokens, nearest parent first. */
+  readonly hops: readonly string[];
+  presentation(): PresentationWire;
 }
 
 export interface VerifiedHop {
-  readonly hopId: string;
+  readonly token: string;
+  readonly digest: string;
+  readonly jti: string;
+  /** Alias of `jti`. */
   readonly nonce: string;
+  readonly alg: string;
   readonly toolName: string;
   readonly scopes: readonly string[];
   readonly argsDigest: string;
   readonly toolDigest: string;
+  readonly audience: string;
+  readonly ctx: string;
   readonly issuedAt: Date;
   readonly expiresAt: Date;
   readonly subjectPublicKey: string;
   readonly capcert: CapCert;
-  readonly raw: HopEnvelope;
-  readonly audience: string;
+  readonly claims: HopClaims;
+  readonly parent: VerifiedHop | null;
+  readonly capcerts: readonly CapCert[];
+  readonly hops: readonly string[];
+  presentation(): PresentationWire;
 }
 
 export function requestBodyDigest(body: Uint8Array): string {
+  if (!(body instanceof Uint8Array)) {
+    throw new Malformed("request body must be bytes");
+  }
   return createHash("sha256").update(body).digest("hex");
 }
 
@@ -145,464 +163,64 @@ export function argsDigest(argumentsObj: Record<string, unknown> | null | undefi
   return jsonDigest(effective);
 }
 
-export interface SignHopOptions {
-  privateKey: KeyObject | SyncSigner;
-  capcert: CapCert;
-  anchor: unknown;
-  backingCapcerts?: readonly CapCert[] | null;
-  toolName: string;
-  scopes: string[];
-  arguments?: Record<string, unknown> | null;
-  toolDigest: string;
-  audience: string;
-  now?: Date | null;
-  ttlMs?: number;
-  downstream?: DownstreamGrant | null;
-  parentHop?: HopEnvelope | null;
-  hopId?: string | null;
-  nonce?: string | null;
-  maxFutureSkewMs?: number;
-  freshnessWindowMs?: number;
-  includeAlg?: boolean | null;
-  requestBody?: Uint8Array | null;
+export function checkCtx(value: unknown): string {
+  if (typeof value !== "string" || value.length > MAX_CTX_CHARS || !CTX_RE.test(value)) {
+    throw new Malformed("hop ctx must be printable ASCII with single spaces");
+  }
+  return value;
 }
 
-/** Sign a hop with the CapCert subject's private key or `Signer`. */
-export function signHop(options: SignHopOptions): HopEnvelope {
-  const body = hopBody(options);
-  return {
-    ...body,
-    hop_signature: signEncodedSync(asSyncSigner(options.privateKey), canonicalize(body)),
-  };
+/** `ctx` for an HTTP request: `http:<METHOD> <origin-form target>`. */
+export function httpCtx(method: string, target: string): string {
+  if (typeof method !== "string" || !METHOD_RE.test(method)) {
+    throw new Malformed("HTTP method must be an uppercase token");
+  }
+  if (typeof target !== "string" || !target.startsWith("/") || !/^[\x21-\x7e]+$/.test(target)) {
+    throw new Malformed("HTTP target must be an origin-form path without spaces");
+  }
+  return checkCtx(`http:${method} ${target}`);
 }
 
-/** Async `signHop`. The signer may return a Promise from `sign`. */
-export async function signHopAsync(
-  options: SignHopOptions & { privateKey: KeyObject | Signer },
-): Promise<HopEnvelope> {
-  const body = hopBody(options);
-  return {
-    ...body,
-    hop_signature: await signEncodedAsync(asSigner(options.privateKey), canonicalize(body)),
-  };
+export function encodeToken(claims: HopClaims, signature: string): string {
+  return `${b64uEncode(canonicalize(claims))}.${signature}`;
 }
 
-function hopBody(options: SignHopOptions): Omit<HopEnvelope, "hop_signature"> {
-  const {
-    privateKey,
-    capcert,
-    anchor,
-    toolName,
-    scopes,
-    arguments: args = null,
-    toolDigest,
-    audience,
-    now = null,
-    ttlMs = 60 * 1000,
-    downstream = null,
-    parentHop = null,
-    hopId = null,
-    nonce = null,
-    maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
-    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
-    backingCapcerts = null,
-    includeAlg = null,
-    requestBody = null,
-  } = options;
-
-  const signer = asSyncSigner(privateKey);
-  const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
-  const verified = verifyCapcert(capcert, anchor, {
-    now: nowDate,
-    expectedRole: ROLE_CALLER,
-    toolName,
-  });
-  const subject = verified.subject_public_key;
-  if (!samePublicKey(subject, publicKeyB64u(signer))) {
-    throw new CapCertKeyMismatch("hop signing key is not the CapCert subject");
+/** Split and strictly decode a token. Does not verify anything. */
+export function decodeToken(token: unknown): { claims: HopClaims; raw: Buffer; signature: string } {
+  if (typeof token !== "string" || !token || token.length > MAX_TOKEN_CHARS) {
+    throw new Malformed("hop token must be a non-empty string within the size limit");
   }
-  if (!digestHexOk(toolDigest)) {
-    throw new Malformed("tool_digest must be lowercase sha256 hex");
+  const parts = token.split(".");
+  if (parts.length !== 2) {
+    throw new Malformed("hop token must be two base64url segments");
   }
-  if (typeof audience !== "string" || !audience) {
-    throw new Malformed("hop audience must be a non-empty string");
+  const raw = b64uDecode(parts[0], "hop claims");
+  b64uDecode(parts[1], "hop signature");
+  let claims: unknown;
+  try {
+    claims = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+  } catch {
+    throw new Malformed("hop claims are not JSON");
   }
-  const scopeList = stringList(scopes, "scopes");
-  const verifiedBacking = verifyBackingCapcerts(backingCapcerts, {
-    anchor,
-    now: nowDate,
-    toolName,
-    subjectPublicKey: verified.subject_public_key,
-  });
-  if (verifiedBacking.length > 0) {
-    requireDistinctAnchors([
-      verified as unknown as Record<string, unknown>,
-      ...(verifiedBacking as unknown as Record<string, unknown>[]),
-    ]);
+  if (!isPlainObject(claims) || !canonicalize(claims).equals(raw)) {
+    throw new Malformed("hop claims are not RFC 8785 JSON");
   }
-  checkCallerGrant(verified, toolName, scopeList, toolDigest, downstream);
-  const policy = coerceRegistry(anchor).policyFor(toolName);
-  if (policy.kind === "require-all") {
-    const anchorIds = requireDistinctAnchors([
-      verified as unknown as Record<string, unknown>,
-      ...(verifiedBacking as unknown as Record<string, unknown>[]),
-    ]);
-    if (!policy.coverageOk(anchorIds)) {
-      throw new AnchorNotAccepted("call is not backed by every required anchor");
-    }
-    for (const extra of verifiedBacking) {
-      checkCallerGrant(extra, toolName, scopeList, toolDigest, downstream);
-    }
-  }
-
-  const issuedAt = nowDate;
-  let expiresAt = new Date(nowDate.getTime() + ttlMs);
-  const certExpiry = certNotAfter(verified as unknown as Record<string, unknown>);
-  if (expiresAt.getTime() > certExpiry.getTime()) {
-    expiresAt = certExpiry;
-  }
-  if (expiresAt.getTime() <= issuedAt.getTime()) {
-    throw new HopExpired("CapCert expires before the hop can be issued");
-  }
-
-  const resolvedHopId = hopId ?? randomUUID();
-  const resolvedNonce = nonce ?? randomBytes(16).toString("base64url");
-  if (typeof resolvedHopId !== "string" || !resolvedHopId) {
-    throw new Malformed("hop_id must be a non-empty string");
-  }
-  checkNonce(resolvedNonce);
-
-  const normalizedDownstream = downstream !== null ? normalizeDownstream(downstream) : null;
-  if (parentHop !== null) {
-    // Confirm the embedded grant is real before the child signs it.
-    verifyHop(parentHop, {
-      anchor,
-      now: nowDate,
-      nonceCache: new NonceCache({ windowMs: freshnessWindowMs }),
-      recordNonce: false,
-      maxFutureSkewMs,
-      freshnessWindowMs,
-    });
-  }
-
-  const body = {
-    v: HOP_VERSION,
-    hop_id: resolvedHopId,
-    nonce: resolvedNonce,
-    issued_at: formatTime(issuedAt),
-    expires_at: formatTime(expiresAt),
-    capcert: structuredClone(verified),
-    audience,
-    tool_name: toolName,
-    scopes: scopeList,
-    args_digest: requestBody !== null ? requestBodyDigest(requestBody) : argsDigest(args),
-    tool_digest: toolDigest,
-    downstream: normalizedDownstream,
-    parent_hop: parentHop !== null ? structuredClone(parentHop) : null,
-    ...(verifiedBacking.length > 0
-      ? { backing_capcerts: verifiedBacking.map((cert) => structuredClone(cert)) }
-      : {}),
-    ...signatureClaims(signer, { includeAlg }),
-  };
-  return body;
-}
-
-export interface VerifyHopOptions {
-  anchor: unknown;
-  now?: Date | null;
-  nonceCache: NonceStore;
-  recordNonce?: boolean;
-  arguments?: Record<string, unknown> | null;
-  expectedAudience?: string | null;
-  maxFutureSkewMs?: number;
-  freshnessWindowMs?: number;
-  revoked?: ReadonlySet<string> | null;
-}
-
-/** Verify a hop. The CapCert subject key is the only hop verification key. */
-export function verifyHop(hop: unknown, options: VerifyHopOptions): VerifiedHop {
-  return verifyHopInternal(hop, options, 0, undefined);
-}
-
-export interface VerifyHopAsyncOptions extends Omit<VerifyHopOptions, "nonceCache"> {
-  nonceStore: AsyncNonceStore;
-}
-
-/**
- * Verify a hop, then record the nonce on `nonceStore`.
- *
- * Signature checks stay synchronous. The async store is used only for the
- * atomic check-and-record that the sync path performs on `NonceStore`.
- */
-export async function verifyHopAsync(hop: unknown, options: VerifyHopAsyncOptions): Promise<VerifiedHop> {
-  const {
-    nonceStore,
-    recordNonce = true,
-    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
-    ...rest
-  } = options;
-  if (recordNonce) {
-    const storeWindow = nonceStore.windowMs;
-    if (typeof storeWindow === "number" && storeWindow < freshnessWindowMs) {
-      throw new Malformed("nonce store window must be at least the hop freshness_window");
-    }
-  }
-  const verified = verifyHop(hop, {
-    ...rest,
-    nonceCache: new MemoryNonceStore({ windowMs: freshnessWindowMs }),
-    recordNonce: false,
-    freshnessWindowMs,
-  });
-  if (recordNonce) {
-    if (!(await nonceStore.checkAndRecord(verified.nonce, verified.issuedAt))) {
-      throw new ReplayError("nonce was already used");
-    }
-  }
-  return verified;
-}
-
-function verifyHopInternal(
-  hop: unknown,
-  options: VerifyHopOptions,
-  depth: number,
-  seenInput: Set<string> | undefined,
-): VerifiedHop {
-  const {
-    anchor,
-    now = null,
-    nonceCache,
-    recordNonce = true,
-    arguments: args = null,
-    expectedAudience = null,
-    maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
-    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
-    revoked = null,
-  } = options;
-
-  if (depth > MAX_HOP_DEPTH) {
-    throw new Malformed("hop chain is too deep");
-  }
-  if (!isPlainObject(hop)) {
-    throw new Malformed("hop must be an object");
-  }
-  if (expectedAudience !== null && (typeof expectedAudience !== "string" || !expectedAudience)) {
-    throw new Malformed("expected_audience must be a non-empty string");
-  }
-  if (recordNonce) {
-    const storeWindow = nonceCache?.windowMs;
-    if (typeof storeWindow === "number" && storeWindow < freshnessWindowMs) {
-      throw new Malformed("nonce store window must be at least the hop freshness_window");
-    }
-  }
-  const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
-  const signature = hop.hop_signature;
-  if (typeof signature !== "string") {
-    throw new Malformed("hop_signature is missing");
-  }
-  const body: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(hop)) {
-    if (key !== "hop_signature") {
-      body[key] = structuredClone(value);
-    }
-  }
-  checkHopShape(body);
-  const presented = verifyPresentedCallerCerts(body, anchor, nowDate, revoked);
-  const capcert = presented[0]!;
-  const subject = capcert.subject_public_key;
-  rejectUnboundKey(body, subject);
-  const subjectKey = loadSubjectPublicKey(capcert as unknown as Record<string, unknown>);
-  bindAlgorithm(body, subjectKey);
-  verifyBytes(subjectKey, signature, canonicalize(body), "hop");
-
-  const issuedAt = parseTime(body.issued_at, "issued_at");
-  const expiresAt = parseTime(body.expires_at, "expires_at");
-  const certExpiry = certNotAfter(capcert as unknown as Record<string, unknown>);
-  const certStart = parseTime(capcert.not_before, "not_before");
-
-  if (expiresAt.getTime() <= issuedAt.getTime()) {
-    throw new Malformed("hop expires_at must be after issued_at");
-  }
-  if (issuedAt.getTime() < certStart.getTime() || expiresAt.getTime() > certExpiry.getTime()) {
-    throw new Malformed("hop lifetime is outside the CapCert lifetime");
-  }
-  if (issuedAt.getTime() > nowDate.getTime() + maxFutureSkewMs) {
-    throw new HopFuture("hop issued_at is outside the future clock skew");
-  }
-  if (nowDate.getTime() - issuedAt.getTime() > freshnessWindowMs) {
-    throw new HopStale("hop issued_at is outside the freshness window");
-  }
-  if (nowDate.getTime() >= expiresAt.getTime()) {
-    throw new HopExpired("hop is expired");
-  }
-  if (expectedAudience !== null && body.audience !== expectedAudience) {
-    throw new AudienceMismatch("hop audience does not match the verifying server");
-  }
-  const scopes = [...(body.scopes as string[])];
-  for (const presentedCert of presented) {
-    checkCallerGrant(
-      presentedCert,
-      body.tool_name as string,
-      scopes,
-      body.tool_digest as string,
-      body.downstream as DownstreamGrant | null,
-    );
-  }
-
-  const seen = new Set(seenInput);
-  const hopId = body.hop_id as string;
-  if (seen.has(hopId)) {
-    throw new Malformed("hop chain repeats hop_id");
-  }
-  seen.add(hopId);
-
-  if (body.parent_hop !== null) {
-    const parent = verifyHopInternal(
-      body.parent_hop,
-      {
-        anchor,
-        now: nowDate,
-        nonceCache,
-        recordNonce: false,
-        maxFutureSkewMs,
-        freshnessWindowMs,
-        revoked,
-      },
-      depth + 1,
-      seen,
-    );
-    checkDownstream(parent, body, expiresAt);
-  }
-
-  if (args !== null && !sameDigest(body.args_digest, argsDigest(args))) {
-    throw new ArgsDigestMismatch("arguments do not match the signed args_digest");
-  }
-
-  if (recordNonce) {
-    if (!nonceCache.checkAndRecord(body.nonce as string, issuedAt)) {
-      throw new ReplayError("nonce was already used");
-    }
-  }
-
-  return Object.freeze({
-    hopId,
-    nonce: body.nonce as string,
-    toolName: body.tool_name as string,
-    scopes: Object.freeze(scopes),
-    argsDigest: body.args_digest as string,
-    toolDigest: body.tool_digest as string,
-    issuedAt,
-    expiresAt,
-    subjectPublicKey: subject,
-    capcert,
-    raw: hop as unknown as HopEnvelope,
-    audience: body.audience as string,
-  });
-}
-
-function rejectUnboundKey(body: Record<string, unknown>, subject: string): void {
-  for (const field of ENVELOPE_KEY_FIELDS) {
-    if (!(field in body)) {
-      continue;
-    }
-    const claimed = body[field];
-    if (typeof claimed !== "string" || !samePublicKey(claimed, subject)) {
-      throw new CapCertKeyMismatch(
-        `${field} does not match the CapCert subject public key; ` +
-          "hop_signature is not checked against an envelope key",
-      );
-    }
-  }
-}
-
-function arraysEqual(left: unknown[], right: string[]): boolean {
-  return left.length === right.length && left.every((item, idx) => item === right[idx]);
-}
-
-function checkHopShape(body: Record<string, unknown>): void {
-  const keys = Object.keys(body);
-  const unknown = keys.filter((k) => !HOP_ALLOWED.has(k)).sort();
-  if (unknown.length > 0) {
-    throw new Malformed(`hop has unknown fields: ${unknown.join(", ")}`);
-  }
-  const keySet = new Set(keys);
-  const missing = [...HOP_REQUIRED].filter((k) => !keySet.has(k)).sort();
-  if (missing.length > 0) {
-    throw new Malformed(`hop is missing required fields: ${missing.join(", ")}`);
-  }
-  if (body.v !== HOP_VERSION) {
-    throw new Malformed("unsupported hop version");
-  }
-  if (Object.prototype.hasOwnProperty.call(body, "alg") && typeof body.alg !== "string") {
-    throw new Malformed("alg must be a string");
-  }
-  for (const field of ["hop_id", "nonce", "audience", "tool_name"] as const) {
-    const val = body[field];
-    if (typeof val !== "string" || !val) {
-      throw new Malformed(`hop ${field} must be a non-empty string`);
-    }
-  }
-  checkNonce(body.nonce as string);
-  if (!digestHexOk(body.args_digest) || !digestHexOk(body.tool_digest)) {
-    throw new Malformed("hop digests must be lowercase sha256 hex");
-  }
-  const scopes = body.scopes;
-  const sortedScopes = stringList(scopes, "scopes");
-  if (!Array.isArray(scopes) || !arraysEqual(scopes, sortedScopes)) {
-    throw new Malformed("hop scopes must be sorted unique strings");
-  }
-  if (!isPlainObject(body.capcert)) {
-    throw new Malformed("hop capcert must be an object");
-  }
-  if (Object.prototype.hasOwnProperty.call(body, "backing_capcerts")) {
-    const extras = body.backing_capcerts;
-    if (!Array.isArray(extras) || extras.length === 0 || !extras.every((item) => isPlainObject(item))) {
-      throw new Malformed("backing_capcerts must be a non-empty list of CapCerts");
-    }
-  }
-  if (body.downstream !== null) {
-    const norm = normalizeDownstream(body.downstream);
-    const raw = body.downstream as Record<string, unknown>;
-    if (
-      !arraysEqual(raw.allowed_tools as unknown[], norm.allowed_tools) ||
-      !arraysEqual(raw.allowed_scopes as unknown[], norm.allowed_scopes)
-    ) {
-      throw new Malformed("hop downstream must be sorted unique string lists");
-    }
-  }
-  if (body.parent_hop !== null && !isPlainObject(body.parent_hop)) {
-    throw new Malformed("parent_hop must be an object or null");
-  }
-}
-
-function checkNonce(nonce: string): void {
-  if (!NONCE_RE.test(nonce)) {
-    throw new Malformed("nonce must be at least 128 bits of unpadded base64url");
-  }
-}
-
-function normalizeDownstream(value: unknown): DownstreamGrant {
-  if (!isPlainObject(value)) {
-    throw new Malformed("downstream must be an object");
-  }
-  const keys = Object.keys(value).sort();
-  if (keys.length !== 2 || keys[0] !== "allowed_scopes" || keys[1] !== "allowed_tools") {
-    throw new Malformed("downstream has unknown fields");
-  }
-  return {
-    allowed_tools: stringList(value.allowed_tools, "downstream.allowed_tools"),
-    allowed_scopes: stringList(value.allowed_scopes, "downstream.allowed_scopes"),
-  };
+  checkShape(claims);
+  return { claims: claims as unknown as HopClaims, raw, signature: parts[1]! };
 }
 
 function stringList(values: unknown, what: string): string[] {
   if (!Array.isArray(values) || !values.every((item) => typeof item === "string" && item.length > 0)) {
     throw new Malformed(`${what} must be a list of non-empty strings`);
   }
-  const unique = new Set(values);
-  if (unique.size !== values.length) {
+  if (new Set(values).size !== values.length) {
     throw new Malformed(`${what} contains duplicates`);
   }
-  return [...values].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return [...(values as string[])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function sameList(left: unknown, right: string[]): boolean {
+  return Array.isArray(left) && left.length === right.length && left.every((item, i) => item === right[i]);
 }
 
 function isSubset(items: readonly string[], allowed: readonly string[]): boolean {
@@ -610,101 +228,592 @@ function isSubset(items: readonly string[], allowed: readonly string[]): boolean
   return items.every((item) => allowedSet.has(item));
 }
 
-function verifyBackingCapcerts(
-  backing: readonly CapCert[] | null,
-  options: {
-    anchor: unknown;
-    now: Date;
-    toolName: string;
-    subjectPublicKey: string;
-    revoked?: ReadonlySet<string> | null;
-  },
-): CapCert[] {
-  if (backing === null) {
-    return [];
+function normalizeDownstream(value: unknown): DownstreamGrant {
+  if (!isPlainObject(value)) {
+    throw new Malformed("downstream grant must be {tools, scopes}");
   }
-  if (!Array.isArray(backing)) {
-    throw new Malformed("backing_capcerts must be a non-empty list of CapCerts");
+  const keys = Object.keys(value).sort();
+  if (keys.length !== 2 || keys[0] !== "scopes" || keys[1] !== "tools") {
+    throw new Malformed("downstream grant must be {tools, scopes}");
   }
-  const verified: CapCert[] = [];
-  for (const cert of backing) {
-    const extra = verifyCapcert(cert, options.anchor, {
-      now: options.now,
-      revoked: options.revoked ?? null,
-      expectedRole: ROLE_CALLER,
-      toolName: options.toolName,
-    });
-    if (extra.subject_public_key !== options.subjectPublicKey) {
+  return { tools: stringList(value.tools, "dsg.tools"), scopes: stringList(value.scopes, "dsg.scopes") };
+}
+
+/** Accept `{tools, scopes}` or the CapCert spelling `{allowed_tools, allowed_scopes}`. */
+function coerceDownstream(value: unknown): DownstreamGrant {
+  if (isPlainObject(value) && "allowed_tools" in value && "allowed_scopes" in value && Object.keys(value).length === 2) {
+    return normalizeDownstream({ tools: value.allowed_tools, scopes: value.allowed_scopes });
+  }
+  return normalizeDownstream(value);
+}
+
+function checkNonce(nonce: unknown): void {
+  if (typeof nonce !== "string" || !NONCE_RE.test(nonce)) {
+    throw new Malformed("jti must be 22 to 128 base64url characters (at least 128 bits)");
+  }
+}
+
+function checkShape(claims: Record<string, unknown>): void {
+  const keys = Object.keys(claims);
+  const unknown = keys.filter((key) => !ALLOWED.has(key)).sort();
+  if (unknown.length > 0) {
+    throw new Malformed(`hop has unknown claims: ${unknown.join(", ")}`);
+  }
+  const missing = REQUIRED.filter((key) => !Object.prototype.hasOwnProperty.call(claims, key)).sort();
+  if (missing.length > 0) {
+    throw new Malformed(`hop is missing required claims: ${missing.join(", ")}`);
+  }
+  if (claims.v !== HOP_VERSION) {
+    throw new Malformed("unsupported hop version");
+  }
+  for (const name of ["alg", "aud", "tool"]) {
+    if (typeof claims[name] !== "string" || !claims[name]) {
+      throw new Malformed(`hop ${name} must be a non-empty string`);
+    }
+  }
+  checkCtx(claims.ctx);
+  checkNonce(claims.jti);
+  for (const name of ["cap", "tdg", "adg"]) {
+    if (!digestHexOk(claims[name])) {
+      throw new Malformed(`hop ${name} must be lowercase sha256 hex`);
+    }
+  }
+  if (!sameList(claims.scp, stringList(claims.scp, "scp"))) {
+    throw new Malformed("hop scp must be sorted unique strings");
+  }
+  for (const name of ["iat", "exp"]) {
+    const value = claims[name];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > MAX_TIME) {
+      throw new Malformed(`hop ${name} must be a positive integer of seconds`);
+    }
+  }
+  if ((claims.exp as number) <= (claims.iat as number)) {
+    throw new Malformed("hop exp must be after iat");
+  }
+  if ("bck" in claims) {
+    const backing = claims.bck;
+    if (!Array.isArray(backing) || backing.length === 0 || !backing.every((item) => digestHexOk(item))) {
+      throw new Malformed("hop bck must be a non-empty list of sha256 hex");
+    }
+    const sorted = [...new Set(backing as string[])].sort();
+    if (!sameList(backing, sorted) || (backing as unknown[]).includes(claims.cap)) {
+      throw new Malformed("hop bck must be sorted, unique and distinct from cap");
+    }
+  }
+  if ("dsg" in claims) {
+    const norm = normalizeDownstream(claims.dsg);
+    const raw = claims.dsg as Record<string, unknown>;
+    if (!sameList(raw.tools, norm.tools) || !sameList(raw.scopes, norm.scopes)) {
+      throw new Malformed("hop dsg must hold sorted unique tools and scopes");
+    }
+  }
+  if ("par" in claims && !digestHexOk(claims.par)) {
+    throw new Malformed("hop par must be lowercase sha256 hex");
+  }
+}
+
+function epochSeconds(date: Date): number {
+  return Math.floor(date.getTime() / 1000);
+}
+
+// ----------------------------------------------------------------- signing
+
+export interface SignHopOptions {
+  privateKey: KeyObject | SyncSigner;
+  capcert: CapCert;
+  anchor: unknown;
+  backingCapcerts?: readonly CapCert[] | null;
+  toolName: string;
+  scopes: string[];
+  toolDigest: string;
+  audience: string;
+  ctx: string;
+  arguments?: Record<string, unknown> | null;
+  requestBody?: Uint8Array | null;
+  now?: Date | null;
+  ttlMs?: number;
+  downstream?: DownstreamGrant | { allowed_tools: string[]; allowed_scopes: string[] } | null;
+  parent?: SignedHop | VerifiedHop | null;
+  nonce?: string | null;
+  maxFutureSkewMs?: number;
+  freshnessWindowMs?: number;
+}
+
+/** Sign a v1 hop with the CapCert subject's private key or sync `Signer`. */
+export function signHop(options: SignHopOptions): SignedHop {
+  const { claims, own } = prepare(options, asSyncSigner(options.privateKey));
+  const signature = signEncodedSync(asSyncSigner(options.privateKey), Buffer.concat([SIGNING_PREFIX, canonicalize(claims)]));
+  return finish(claims, signature, own, options.parent ?? null);
+}
+
+/** Async `signHop`. The signer may return a Promise from `sign` (KMS, HSM). */
+export async function signHopAsync(
+  options: Omit<SignHopOptions, "privateKey"> & { privateKey: KeyObject | Signer },
+): Promise<SignedHop> {
+  const signer = asSigner(options.privateKey);
+  const { claims, own } = prepare(options as SignHopOptions, signer);
+  const signature = await signEncodedAsync(signer, Buffer.concat([SIGNING_PREFIX, canonicalize(claims)]));
+  return finish(claims, signature, own, options.parent ?? null);
+}
+
+function makeSigned(
+  token: string,
+  claims: HopClaims,
+  capcerts: CapCert[],
+  hops: string[],
+): SignedHop {
+  return Object.freeze({
+    token,
+    digest: tokenDigest(token),
+    claims,
+    expiresAt: new Date(claims.exp * 1000),
+    capcerts: Object.freeze(capcerts),
+    hops: Object.freeze(hops),
+    presentation: () => buildPresentation(capcerts, hops),
+  });
+}
+
+function finish(
+  claims: HopClaims,
+  signature: string,
+  own: CapCert[],
+  parent: SignedHop | VerifiedHop | null,
+): SignedHop {
+  const certs = [...own];
+  let hops: string[] = [];
+  if (parent !== null) {
+    certs.push(...parent.capcerts);
+    hops = [parent.token, ...parent.hops];
+  }
+  return makeSigned(encodeToken(claims, signature), claims, certs, hops);
+}
+
+function prepare(options: SignHopOptions, signer: Signer): { claims: HopClaims; own: CapCert[] } {
+  const {
+    capcert,
+    anchor,
+    toolName,
+    scopes,
+    arguments: args = null,
+    toolDigest,
+    audience,
+    ctx,
+    now = null,
+    ttlMs = 60 * 1000,
+    downstream = null,
+    parent = null,
+    nonce = null,
+    maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
+    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+    backingCapcerts = null,
+    requestBody = null,
+  } = options;
+  const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
+  if (typeof toolName !== "string" || !toolName) {
+    throw new Malformed("toolName must be a non-empty string");
+  }
+  const verified = verifyCapcert(capcert, anchor, { now: nowDate, expectedRole: ROLE_CALLER, toolName });
+  if (!samePublicKey(verified.subject_public_key, publicKeyB64u(signer))) {
+    throw new CapCertKeyMismatch("hop signing key is not the CapCert subject");
+  }
+  const subjectAlg = algorithmOfPublicKey(loadSubjectPublicKey(verified as unknown as Record<string, unknown>));
+  if (signer.alg !== subjectAlg) {
+    throw new AlgMismatch(`signer alg '${signer.alg}' is not the CapCert subject_alg '${subjectAlg}'`);
+  }
+  if (!digestHexOk(toolDigest)) {
+    throw new Malformed("tool_digest must be lowercase sha256 hex");
+  }
+  if (typeof audience !== "string" || !audience) {
+    throw new Malformed("hop audience must be a non-empty string");
+  }
+  checkCtx(ctx);
+  if (args !== null && requestBody !== null) {
+    throw new Malformed("pass arguments or requestBody, not both");
+  }
+  const scopeList = stringList(scopes, "scopes");
+  const grant = downstream !== null ? coerceDownstream(downstream) : null;
+  const verifiedBacking: CapCert[] = [];
+  for (const cert of backingCapcerts ?? []) {
+    const extra = verifyCapcert(cert, anchor, { now: nowDate, expectedRole: ROLE_CALLER, toolName });
+    if (extra.subject_public_key !== verified.subject_public_key) {
       throw new CapCertKeyMismatch("backing CapCerts must share the caller subject key");
     }
-    verified.push(extra);
+    verifiedBacking.push(extra);
   }
-  if (verified.length > 0) {
-    const ids = verified.map((extra) => capcertAnchorId(extra as unknown as Record<string, unknown>));
-    if (new Set(ids).size !== ids.length) {
-      throw new Malformed("CapCerts repeat an anchor");
+  let granting: CapCert[] = [verified, ...verifiedBacking];
+  if (verifiedBacking.length > 0) {
+    requireDistinctAnchors(granting as unknown as Record<string, unknown>[]);
+  }
+  const policy = coerceRegistry(anchor).policyFor(toolName);
+  if (policy.kind === "require-all") {
+    if (!policy.coverageOk(requireDistinctAnchors(granting as unknown as Record<string, unknown>[]))) {
+      throw new AnchorNotAccepted("call is not backed by every required anchor");
     }
+  } else {
+    granting = [verified];
   }
+  for (const cert of granting) {
+    checkCallerGrant(cert, toolName, scopeList, toolDigest, grant);
+  }
+  const iat = epochSeconds(nowDate);
+  const exp = Math.min(
+    epochSeconds(new Date(nowDate.getTime() + ttlMs)),
+    epochSeconds(certNotAfter(verified as unknown as Record<string, unknown>)),
+  );
+  if (exp <= iat) {
+    throw new HopExpired("CapCert expires before the hop can be issued");
+  }
+  const claims: HopClaims = {
+    v: HOP_VERSION,
+    alg: subjectAlg,
+    cap: capcertDigest(verified),
+    aud: audience,
+    ctx,
+    tool: toolName,
+    scp: scopeList,
+    tdg: toolDigest,
+    adg: requestBody !== null ? requestBodyDigest(requestBody) : argsDigest(args),
+    iat,
+    exp,
+    jti: nonce ?? randomBytes(16).toString("base64url"),
+  };
+  if (verifiedBacking.length > 0) {
+    claims.bck = [...new Set(verifiedBacking.map((cert) => capcertDigest(cert)))].sort();
+  }
+  if (grant !== null) {
+    claims.dsg = grant;
+  }
+  if (parent !== null) {
+    // Confirm the parent grant is real, and allows this child, before signing.
+    const resolver = new Resolver(parsePresentation(parent.presentation()), null, nowDate);
+    const parentVerified = verifyMember(parent.token, {
+      resolver,
+      anchor,
+      now: nowDate,
+      revoked: null,
+      maxFutureSkewMs,
+      freshnessWindowMs,
+      depth: 1,
+      seen: new Set([claims.jti]),
+    });
+    claims.par = parentVerified.digest;
+    checkDownstream(parentVerified, claims);
+  }
+  checkShape(claims as unknown as Record<string, unknown>);
+  return { claims, own: [verified, ...verifiedBacking] };
+}
+
+// ------------------------------------------------------------ verification
+
+class Resolver {
+  constructor(
+    readonly presentation: Presentation,
+    readonly cache: ArtifactStore | null,
+    readonly now: Date,
+  ) {}
+
+  capcert(digest: string): CapCert | null {
+    return this.presentation.capcert(digest) ?? this.cache?.getCapcert(digest, this.now) ?? null;
+  }
+
+  hop(digest: string): string | null {
+    return this.presentation.hop(digest) ?? this.cache?.getHop(digest, this.now) ?? null;
+  }
+}
+
+export interface VerifyHopOptions {
+  anchor: unknown;
+  nonceCache: NonceStore;
+  expectedAudience: string;
+  expectedCtx: string;
+  arguments?: Record<string, unknown> | null;
+  body?: Uint8Array | null;
+  presentation?: PresentationWire | Presentation | null;
+  cache?: ArtifactStore | null;
+  now?: Date | null;
+  recordNonce?: boolean;
+  maxFutureSkewMs?: number;
+  freshnessWindowMs?: number;
+  revoked?: ReadonlySet<string> | null;
+}
+
+/**
+ * Verify a v1 hop token and bind it to this request.
+ *
+ * Exactly one of `arguments` (JCS digest) or `body` (SHA-256 of raw bytes) is
+ * required, and so are `expectedAudience` and `expectedCtx`. A missing
+ * artifact throws `ArtifactUnknown` before any nonce is consumed. On success
+ * the nonce is recorded and the CapCerts and parent tokens are cached.
+ */
+export function verifyHop(token: unknown, options: VerifyHopOptions): VerifiedHop {
+  const { nonceCache, recordNonce = true, freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS } = options;
+  checkStoreWindow(recordNonce, nonceCache?.windowMs, freshnessWindowMs);
+  const { verified, nowDate } = verifyTop(token, options);
+  if (recordNonce && !nonceCache.checkAndRecord(verified.jti, verified.issuedAt)) {
+    throw new ReplayError("jti was already used");
+  }
+  remember(options.cache ?? null, verified, nowDate);
   return verified;
 }
 
-function verifyPresentedCallerCerts(
-  body: Record<string, unknown>,
-  anchor: unknown,
-  now: Date,
-  revoked: ReadonlySet<string> | null,
-): CapCert[] {
-  const toolName = body.tool_name as string;
-  const extras = (body.backing_capcerts as unknown[] | undefined) ?? [];
+export interface VerifyHopAsyncOptions extends Omit<VerifyHopOptions, "nonceCache"> {
+  nonceStore: AsyncNonceStore;
+}
+
+/** `verifyHop` with an async nonce store. Signature checks stay synchronous. */
+export async function verifyHopAsync(token: unknown, options: VerifyHopAsyncOptions): Promise<VerifiedHop> {
+  const { nonceStore, recordNonce = true, freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS } = options;
+  checkStoreWindow(recordNonce, nonceStore.windowMs, freshnessWindowMs);
+  const { verified, nowDate } = verifyTop(token, options);
+  if (recordNonce && !(await nonceStore.checkAndRecord(verified.jti, verified.issuedAt))) {
+    throw new ReplayError("jti was already used");
+  }
+  remember(options.cache ?? null, verified, nowDate);
+  return verified;
+}
+
+function checkStoreWindow(recordNonce: boolean, storeWindow: number | undefined, freshnessWindowMs: number): void {
+  if (recordNonce && typeof storeWindow === "number" && storeWindow < freshnessWindowMs) {
+    throw new Malformed("nonce store window must be at least the hop freshness_window");
+  }
+}
+
+function verifyTop(
+  token: unknown,
+  options: Omit<VerifyHopOptions, "nonceCache">,
+): { verified: VerifiedHop; nowDate: Date } {
+  const {
+    anchor,
+    expectedAudience,
+    expectedCtx,
+    arguments: args = null,
+    body = null,
+    presentation = null,
+    cache = null,
+    now = null,
+    maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
+    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+    revoked = null,
+  } = options;
+  if (typeof expectedAudience !== "string" || !expectedAudience) {
+    throw new Malformed("expectedAudience must be a non-empty string");
+  }
+  checkCtx(expectedCtx);
+  if ((args === null) === (body === null)) {
+    throw new Malformed("pass exactly one of arguments or body");
+  }
+  const expectedArgs = body !== null ? requestBodyDigest(body) : argsDigest(args);
+  const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
+  const resolver = new Resolver(parsePresentation(presentation), cache, nowDate);
+  const verified = verifyMember(token, {
+    resolver,
+    anchor,
+    now: nowDate,
+    revoked,
+    maxFutureSkewMs,
+    freshnessWindowMs,
+    depth: 0,
+    seen: new Set(),
+  });
+  if (verified.audience !== expectedAudience) {
+    throw new AudienceMismatch("hop aud does not match the verifying server");
+  }
+  if (verified.ctx !== expectedCtx) {
+    throw new AudienceMismatch("hop ctx does not match this request");
+  }
+  if (!sameDigest(verified.argsDigest, expectedArgs)) {
+    throw new ArgsDigestMismatch("request does not match the signed adg");
+  }
+  return { verified, nowDate };
+}
+
+function remember(cache: ArtifactStore | null, verified: VerifiedHop, now: Date): void {
+  if (cache === null) {
+    return;
+  }
+  for (const cert of verified.capcerts) {
+    cache.putCapcert(cert, { expiresAt: certNotAfter(cert as unknown as Record<string, unknown>), now });
+  }
+  for (let node = verified.parent; node !== null; node = node.parent) {
+    cache.putHop(node.token, { expiresAt: node.expiresAt, now });
+  }
+}
+
+interface MemberOptions {
+  resolver: Resolver;
+  anchor: unknown;
+  now: Date;
+  revoked: ReadonlySet<string> | null;
+  maxFutureSkewMs: number;
+  freshnessWindowMs: number;
+  depth: number;
+  seen: ReadonlySet<string>;
+}
+
+function verifyMember(token: unknown, options: MemberOptions): VerifiedHop {
+  const { resolver, anchor, now, revoked, maxFutureSkewMs, freshnessWindowMs, depth } = options;
+  if (depth > MAX_HOP_DEPTH) {
+    throw new Malformed("hop chain is too deep");
+  }
+  const { claims, raw, signature } = decodeToken(token);
+  const refs = [claims.cap, ...(claims.bck ?? [])];
+  const found = refs.map((digest) => resolver.capcert(digest));
+  const missing = refs.filter((_, i) => found[i] === null).map((digest) => ref(KIND_CAPCERT, digest));
+  if (missing.length > 0) {
+    throw new ArtifactUnknown("hop references CapCerts the verifier does not hold", missing);
+  }
+  const certs = found as CapCert[];
+  const toolName = claims.tool;
+  const verifiedCerts = certs.map((cert) =>
+    verifyCapcert(cert, anchor, { now, revoked, expectedRole: ROLE_CALLER, toolName }),
+  );
+  const primary = verifiedCerts[0]!;
+  if (verifiedCerts.length > 1) {
+    requireOneSubject(verifiedCerts as unknown as Record<string, unknown>[]);
+    requireDistinctAnchors(verifiedCerts as unknown as Record<string, unknown>[]);
+  }
   const policy = coerceRegistry(anchor).policyFor(toolName);
+  let granting: CapCert[] = [primary];
   if (policy.kind === "require-all") {
-    const verified = [body.capcert, ...extras].map((cert) =>
-      verifyCapcert(cert, anchor, {
-        now,
-        revoked,
-        expectedRole: ROLE_CALLER,
-        toolName,
-      }),
-    );
-    requireOneSubject(verified as unknown as Record<string, unknown>[]);
-    const anchorIds = requireDistinctAnchors(verified as unknown as Record<string, unknown>[]);
-    if (!policy.coverageOk(anchorIds)) {
+    if (!policy.coverageOk(requireDistinctAnchors(verifiedCerts as unknown as Record<string, unknown>[]))) {
       throw new AnchorNotAccepted("call is not backed by every required anchor");
     }
-    return verified;
+    granting = verifiedCerts;
   }
-  const primary = verifyCapcert(body.capcert, anchor, {
-    now,
-    revoked,
-    expectedRole: ROLE_CALLER,
-    toolName,
-  });
-  const verifiedExtras: CapCert[] = [];
-  for (const cert of extras) {
-    const extra = verifyCapcert(cert, anchor, {
-      now,
-      revoked,
-      expectedRole: ROLE_CALLER,
-      toolName,
-    });
-    if (extra.subject_public_key !== primary.subject_public_key) {
-      throw new CapCertKeyMismatch("backing CapCerts must share the caller subject key");
+  const subjectKey = loadSubjectPublicKey(primary as unknown as Record<string, unknown>);
+  bindAlgorithm({ alg: claims.alg }, subjectKey);
+  verifyBytes(subjectKey, signature, Buffer.concat([SIGNING_PREFIX, raw]), "hop");
+  const issuedAt = new Date(claims.iat * 1000);
+  const expiresAt = new Date(claims.exp * 1000);
+  const certStart = Math.floor(parseTime(primary.not_before, "not_before").getTime() / 1000) * 1000;
+  const certEnd = certNotAfter(primary as unknown as Record<string, unknown>).getTime();
+  if (issuedAt.getTime() < certStart || expiresAt.getTime() > certEnd) {
+    throw new Malformed("hop lifetime is outside the CapCert lifetime");
+  }
+  if (issuedAt.getTime() > now.getTime() + maxFutureSkewMs) {
+    throw new HopFuture("hop iat is outside the future clock skew");
+  }
+  if (now.getTime() - issuedAt.getTime() > freshnessWindowMs) {
+    throw new HopStale("hop iat is outside the freshness window");
+  }
+  if (now.getTime() >= expiresAt.getTime()) {
+    throw new HopExpired("hop is expired");
+  }
+  for (const cert of granting) {
+    checkCallerGrant(cert, toolName, claims.scp, claims.tdg, claims.dsg ?? null);
+  }
+  if (options.seen.has(claims.jti)) {
+    throw new Malformed("hop chain repeats a jti");
+  }
+  const seen = new Set(options.seen);
+  seen.add(claims.jti);
+  let parent: VerifiedHop | null = null;
+  const chainCerts = [...certs];
+  let chainHops: string[] = [];
+  if (claims.par !== undefined) {
+    const parentToken = resolver.hop(claims.par);
+    if (parentToken === null) {
+      throw new ArtifactUnknown("hop references a parent hop the verifier does not hold", [ref(KIND_HOP, claims.par)]);
     }
-    verifiedExtras.push(extra);
+    parent = verifyMember(parentToken, { ...options, depth: depth + 1, seen });
+    checkDownstream(parent, claims);
+    chainCerts.push(...parent.capcerts);
+    chainHops = [parent.token, ...parent.hops];
   }
-  if (verifiedExtras.length > 0) {
-    requireDistinctAnchors([
-      primary as unknown as Record<string, unknown>,
-      ...(verifiedExtras as unknown as Record<string, unknown>[]),
-    ]);
-  }
-  return [primary];
+  return Object.freeze({
+    token: token as string,
+    digest: tokenDigest(token),
+    jti: claims.jti,
+    nonce: claims.jti,
+    alg: claims.alg,
+    toolName,
+    scopes: Object.freeze([...claims.scp]),
+    argsDigest: claims.adg,
+    toolDigest: claims.tdg,
+    audience: claims.aud,
+    ctx: claims.ctx,
+    issuedAt,
+    expiresAt,
+    subjectPublicKey: primary.subject_public_key,
+    capcert: primary,
+    claims,
+    parent,
+    capcerts: Object.freeze(chainCerts),
+    hops: Object.freeze(chainHops),
+    presentation: () => buildPresentation(chainCerts, chainHops),
+  });
 }
+
+export interface AcceptPresentationOptions {
+  anchor: unknown;
+  cache: ArtifactStore;
+  now?: Date | null;
+  revoked?: ReadonlySet<string> | null;
+  maxFutureSkewMs?: number;
+  freshnessWindowMs?: number;
+}
+
+/**
+ * Verify every artifact in `presentation` and cache it (preflight).
+ *
+ * All or nothing. CapCerts must verify as caller CapCerts under `anchor`. Hop
+ * tokens must verify but are not audience- or request-bound and consume no
+ * nonce; they can only ever be used as a parent.
+ */
+export function acceptPresentation(
+  presentation: PresentationWire | Presentation,
+  options: AcceptPresentationOptions,
+): { accepted: string[] } {
+  const {
+    anchor,
+    cache,
+    now = null,
+    revoked = null,
+    maxFutureSkewMs = DEFAULT_FUTURE_SKEW_MS,
+    freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS,
+  } = options;
+  if (!cache || typeof cache.putCapcert !== "function" || typeof cache.putHop !== "function") {
+    throw new Malformed("cache must be an ArtifactStore");
+  }
+  const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
+  const parsed = parsePresentation(presentation);
+  const certs: CapCert[] = [];
+  for (const digest of parsed.capcerts.keys()) {
+    certs.push(verifyCapcert(parsed.capcert(digest), anchor, { now: nowDate, revoked, expectedRole: ROLE_CALLER }));
+  }
+  const resolver = new Resolver(parsed, cache, nowDate);
+  const hops = [...parsed.hops.values()].map((token) =>
+    verifyMember(token, {
+      resolver,
+      anchor,
+      now: nowDate,
+      revoked,
+      maxFutureSkewMs,
+      freshnessWindowMs,
+      depth: 1,
+      seen: new Set(),
+    }),
+  );
+  const accepted: string[] = [];
+  for (const cert of certs) {
+    if (cache.putCapcert(cert, { expiresAt: certNotAfter(cert as unknown as Record<string, unknown>), now: nowDate })) {
+      accepted.push(ref(KIND_CAPCERT, capcertDigest(cert)));
+    }
+  }
+  for (const hop of hops) {
+    if (cache.putHop(hop.token, { expiresAt: hop.expiresAt, now: nowDate })) {
+      accepted.push(ref(KIND_HOP, hop.digest));
+    }
+  }
+  return { accepted };
+}
+
+// ------------------------------------------------------------------ grants
 
 function checkCallerGrant(
   capcert: CapCert,
   toolName: string,
-  scopes: string[],
+  scopes: readonly string[],
   toolDigest: string,
   downstream: DownstreamGrant | null,
 ): void {
@@ -721,37 +830,34 @@ function checkCallerGrant(
   if (downstream === null) {
     return;
   }
-  const grant = normalizeDownstream(downstream);
-  if (!isSubset(grant.allowed_tools, capcert.allowed_tools)) {
+  if (!isSubset(downstream.tools, capcert.allowed_tools)) {
     throw new DownstreamViolation("downstream tools widen the CapCert");
   }
-  if (!isSubset(grant.allowed_scopes, capcert.allowed_scopes)) {
+  if (!isSubset(downstream.scopes, capcert.allowed_scopes)) {
     throw new DownstreamViolation("downstream scopes widen the CapCert");
   }
 }
 
-function checkDownstream(parent: VerifiedHop, child: Record<string, unknown>, childExpiry: Date): void {
-  const grant = parent.raw.downstream;
-  if (!isPlainObject(grant)) {
+function checkDownstream(parent: VerifiedHop, child: HopClaims): void {
+  const grant = parent.claims.dsg;
+  if (grant === undefined) {
     throw new DownstreamViolation("parent hop grants no downstream call");
   }
-  const allowedTools = grant.allowed_tools as string[];
-  const allowedScopes = grant.allowed_scopes as string[];
-  if (!allowedTools.includes(child.tool_name as string)) {
+  if (!grant.tools.includes(child.tool)) {
     throw new DownstreamViolation("child tool is outside the parent downstream grant");
   }
-  if (!isSubset(child.scopes as string[], allowedScopes)) {
+  if (!isSubset(child.scp, grant.scopes)) {
     throw new DownstreamViolation("child scopes widen the parent downstream grant");
   }
-  if (isPlainObject(child.downstream)) {
-    if (!isSubset(child.downstream.allowed_tools as string[], allowedTools)) {
+  if (child.dsg !== undefined) {
+    if (!isSubset(child.dsg.tools, grant.tools)) {
       throw new DownstreamViolation("child downstream tools widen the parent grant");
     }
-    if (!isSubset(child.downstream.allowed_scopes as string[], allowedScopes)) {
+    if (!isSubset(child.dsg.scopes, grant.scopes)) {
       throw new DownstreamViolation("child downstream scopes widen the parent grant");
     }
   }
-  if (childExpiry.getTime() > parent.expiresAt.getTime()) {
+  if (child.exp > parent.claims.exp) {
     throw new DownstreamViolation("child hop outlives the parent grant");
   }
 }

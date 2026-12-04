@@ -1,6 +1,6 @@
 # CAAR-MCP design
 
-v0.2 is the MCP attestation slice: CapCert, signed hops, and receipts, carried in MCP `_meta.caar`, plus a durable nonce file, a hop freshness window, an encrypted issuer key, and cert revocation. v0.3 adds the same checks for plain function calling, including a tool-list check before a model sees the definitions. The function-calling wire format is below and in `docs/FUNCTIONS.md`.
+0.6.0 replaces the v0 hop with the compact `caar.hop/v1` token below (a breaking change; see "Hop v1" at the end). v0.2 was the MCP attestation slice: CapCert, signed hops, and receipts, carried in MCP `_meta.caar`, plus a durable nonce file, a hop freshness window, an encrypted issuer key, and cert revocation. v0.3 adds the same checks for plain function calling, including a tool-list check before a model sees the definitions. The function-calling wire format is below and in `docs/FUNCTIONS.md`.
 
 The v3 technical specification and the MCP implementation guide were the named inputs. Those PDFs were not mounted in the environment that built this tree, so this file is not a section-numbered redline of the draft. It records the wire format that is actually signed, and the places v0 refuses to copy the failure modes the review called out or to include the rest of the v3 runtime.
 
@@ -50,31 +50,67 @@ sha256(JCS({
 }))
 ```
 
-Hop (`caar.hop/v0`), signed by the CapCert subject:
+Hop (`caar.hop/v1`), a compact token signed by the CapCert subject. It replaces the v0 JSON envelope outright (0.6.0; there is no v0 acceptance path):
 
-* the full CapCert, so the signature covers which cert was presented
-* `tool_name`, `scopes`, `args_digest` (sha256 of JCS arguments), `tool_digest`
-* `audience`: required target server `subject_id` (non-empty string; missing or empty is `malformed`). `CaarClientMiddleware.build_meta` and `FunctionCaller.sign_call` set `audience = server["subject_id"]`; `caar_server_middleware` and `FunctionVerifier.dispatch` verify `expected_audience = server["subject_id"]` on the leaf hop (`audience_mismatch` on mismatch).
-* `nonce` (at least 128 bits), `issued_at` (inside the signed bytes), `expires_at` (cannot outlive the cert)
-* `issued_at` older than 300 seconds is `stale`. `issued_at` more than 30 seconds ahead of the verifier is `future`. `hop_expired` is still the hop's own `expires_at`. The v0 `hop_not_yet_valid` code is unused for this check.
-* `downstream`: `{allowed_tools, allowed_scopes}` or null
-* `parent_hop`: an earlier hop used as an attenuation, or null
-* `hop_signature`
-* `backing_capcerts`: optional list of additional caller CapCerts. Omitted when empty. A `require-all` policy needs one certificate from every required anchor; each must share the signing subject's key and grant the call. `accept-ten-only` and `accept-any-of` still authorize the hop from `capcert` alone.
-* Optional `alg`. It must match the subject key and the CapCert `subject_alg`. There is no hop key id.
-* Unknown top-level fields are rejected with `malformed` (except `signer_public_key` / `public_key`, whose mismatch still raises `capcert_key_mismatch`).
+```text
+token        = B64U(claims_bytes) "." B64U(sig)
+claims_bytes = JCS(claims)                       # must be exactly canonical
+sig          = Sign(subject key, "caar.hop/v1" || 0x00 || claims_bytes)
+token digest = lowercase hex SHA-256 of the token's ASCII bytes
+```
 
-Receipt (`caar.receipt/v0`), signed by the server subject key:
+`B64U` is unpadded base64url, strict: no `=`, no `+`/`/`, no whitespace, and decode(encode(x)) must round-trip. The token is at most 32768 characters and has exactly one `.`. The claims must be the exact RFC 8785 bytes of the decoded object, so re-ordered keys, whitespace, and duplicate keys are `malformed` even under a valid signature. The `caar.hop/v1\0` prefix is domain separation: CapCerts, receipts, manifests, and the issuer's `X-CAAR-PoP` all sign JSON that starts with `{`, so no other CAAR signature can be replayed as a hop and the reverse.
 
-* hop id, nonce, tool name, tool digest, args digest
-* digest of the tool result content, excluding `_meta`
-* `server_cert_id`, `issued_at`, `status`
-* Optional `alg` and `server_key_id`. `server_key_id` is the receipt signer's key id and is not a verification key. Manifests use `signer_key_id` for that hint. Unknown top-level fields are `malformed`.
+| Claim | | Meaning |
+|---|---|---|
+| `v` | required | `"caar.hop/v1"` |
+| `alg` | required | Signature algorithm. Must equal the algorithm of the CapCert subject key (`subject_alg`). No default. |
+| `cap` | required | SHA-256 hex of JCS(signing CapCert): the cert is referenced by digest, not embedded |
+| `bck` | optional | Backing CapCerts by digest, for `require-all` anchor policies. Sorted, unique, non-empty, never containing `cap`. |
+| `aud` | required | Target server `subject_id` |
+| `ctx` | required | Request context: `mcp:tools/call`, `fn:call`, or `http:<METHOD> <target>` (upper-case method, origin-form target with query). Printable ASCII, single spaces, ≤ 1024 chars. |
+| `tool`, `scp`, `tdg` | required | Tool name, sorted unique scopes, tool binding digest |
+| `adg` | required | SHA-256 hex of JCS(arguments) (MCP, function calls) or of the raw HTTP body |
+| `iat`, `exp` | required | Integer Unix seconds. `iat < exp`, both inside the CapCert window. |
+| `jti` | required | 22–128 base64url characters (≥ 128 bits). The replay nonce; replaces v0 `hop_id` and `nonce`. |
+| `dsg` | optional | Downstream grant `{tools, scopes}`, sorted unique. Absent means no child call. |
+| `par` | optional | Parent hop by token digest |
+
+Unknown claims are `malformed`. There is no key, no key id, and no CapCert in the token: the verification key is the `subject_public_key` of the CapCert whose JCS digest is `cap`.
+
+Presentation (`caar.present/v1`), unsigned, carries the artifacts a cold verifier needs:
+
+```text
+{"v": "caar.present/v1", "capcerts": [CapCert...], "hops": [parent token...]}
+```
+
+At most 16 CapCerts (64 KiB each) and 8 hop tokens; unknown fields are `malformed`. Entries are looked up only by the digest the verifier computes, so a presentation can supply bytes but cannot choose what a digest means; a look-alike or modified CapCert simply does not answer for `cap`. Carriers: MCP `params._meta.caar.present`, the function-call `present` field, or HTTP `X-CAAR-Present: B64U(JCS(presentation))` when it fits the header budget (7680 bytes by default). A presentation that does not fit is sent once to a preflight endpoint (`accept_presentation`), which verifies every artifact all-or-nothing and caches the result; the following calls carry only the token.
+
+Artifact cache (`ArtifactCache` / `ArtifactStore`). Separate LRU tables for CapCerts and hop tokens, keyed by the computed digest. An entry stores canonical bytes and is re-parsed on every read, so a caller cannot mutate it. Bounds: 1024 entries, 64 KiB per artifact, 1 hour, and never past the CapCert `not_after` or the hop `exp`. An artifact enters the cache only after the whole hop verified. Cache hits are re-verified on every use, including the anchor, revocation list, and lifetime, so the cache saves bytes on the wire and is never a trust decision.
+
+Verification order (`verify_hop` / `verifyHop`). Callers pass `expected_audience`, `expected_ctx`, and exactly one of `arguments` or `body`.
+
+1. Strict token decode, canonical-claims check, claim shape.
+2. Resolve `cap` and `bck` from the presentation, then the cache. Anything missing is `artifact_unknown` with `missing: ["capcert:<hex>" | "hop:<hex>"]`, raised before any signature work and before a nonce is consumed.
+3. Verify each CapCert under the trust anchor (role `caller`, tool, revocation, epoch, lifetime) and the anchor policy.
+4. `alg` must equal the subject key's algorithm (`alg_mismatch`, `unsupported_alg`); then the signature over the prefixed claims.
+5. Lifetime inside the CapCert window, `future` (30 s skew), `stale` (300 s freshness), `hop_expired`.
+6. Caller grant: tool, scopes, `tdg` pin.
+7. Parent (`par`), recursively, at most `MAX_HOP_DEPTH` = 4 parents. A parent is checked as evidence: same steps, no `aud`/`ctx`/`adg` and no nonce. The child must fit the parent's `dsg`, must not outlive it, and must not repeat any `jti` in the chain.
+8. Leaf only: `aud`, `ctx`, and `adg` against this request.
+9. Record `jti` in the nonce store (`replay` on a duplicate), then cache the CapCerts and parent tokens that verified.
+
+Receipt (`caar.receipt/v1`), signed by the server subject key:
+
+* `hop`: the token digest of the hop that authorized the call (replaces v0 `hop_id` and `nonce`)
+* `tool_name`, `tool_digest`, `args_digest`, `result_digest` (the result content, excluding `_meta`)
+* `server_cert_id`, `issued_at`, `status`, optional `alg` and `server_key_id`. Unknown fields are `malformed`. `verify_receipt` takes the token, the `SignedHop`, or the `VerifiedHop` and checks the digest and the copied fields.
 
 MCP:
 
-* request `params._meta.caar = {v: caar.mcp/v0, hop}`
+* request `params._meta.caar = {v: "caar.mcp/v1", hop: <token>, present?: <presentation>}`; unknown fields are `malformed`
 * result `_meta.caar = {v, receipt, server_capcert}`
+* a refusal carries `data.caar_code`, plus `data.missing` for `artifact_unknown`
 
 The client checks the returned CapCert against the cert it was configured with (JCS digest equality) and checks the receipt under that cert's subject key. A key carried on the receipt is not consulted.
 
@@ -82,15 +118,15 @@ The client checks the returned CapCert against the cert it was configured with (
 
 1. **JCS, not `sort_keys`.** `json.dumps(..., sort_keys=True)` sorts by Unicode code point and does not use the ECMAScript number format. RFC 8785 sorts object keys by UTF-16 code units. The test vector is RFC 8785 section 3.3, plus a key above U+FFFF where `sort_keys` and JCS disagree. Implementation is `rfc8785` 0.1.4 (Trail of Bits).
 
-2. **Hop verification key is the CapCert subject.** `signer_public_key` and `public_key` on the envelope, if present, must equal that subject or verification fails with `capcert_key_mismatch`. They are never passed to verify. The hop `alg` must match that subject key and the CapCert `subject_alg`.
+2. **Hop verification key is the CapCert subject.** The v1 token carries no key: the verifier loads `subject_public_key` from the CapCert whose JCS digest is `cap`, and a token claim such as `public_key` is an unknown claim (`malformed`). The hop `alg` is required and must match that subject key and the CapCert `subject_alg`.
 
 3. **Issuer key is the trust anchor.** CapCert verify uses the party's registered key selected by `issuer_key_id`, or the single registered key when that field is absent. The registered key's `alg` is authoritative. If the document echoes `issuer_public_key`, that echo must equal the selected key. A self-signed cert that names the attacker's key is rejected. A bare `TrustAnchor` is the one-party `ten` backend. Extra rotation keys are `TrustAnchor.keys`. See below.
 
 4. **One tool digest.** Description, schema, and code are not three unsigned fields. Tampering any one of them changes the digest the server cert pins, and the middleware refuses the call before the tool runs.
 
-5. **Time and replay.** `not_before <= now < not_after` for the cert. The hop must fall inside the cert window, inside the 300 second freshness window, and inside 30 seconds of future skew, and `now < hop.expires_at`. The leaf hop's nonce is recorded only after hop authentication, freshness, audience, caller grant, delegation, and `args_digest` checks pass (before server policy and live digest checks). `verify_hop` rejects a nonce store whose `.window` is shorter than `freshness_window` (`malformed`). `NonceStore.check_and_record(nonce, issued_at)` returns false on a duplicate. `SqliteNonceStore` uses WAL, `idx_nonces_issued_at` index, `BEGIN IMMEDIATE`, `busy_timeout=5000`, a lock-guarded reusable connection, and `INSERT` against a primary key, so concurrent threads or processes cannot both observe success, and a new process on the same file still rejects the nonce. Entries older than the freshness window are deleted. `MemoryNonceStore` / `NonceCache` is still process-local. `AsyncNonceStore` is the same contract with `async def check_and_record` (Python) or a Promise (TypeScript). `AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` implement it. The SQLite one runs the sync store on a worker thread in Python (`asyncio.to_thread`) and serializes callers on the event loop in TypeScript. `verify_hop_async` uses it. The sync stores and `verify_hop` are unchanged. `SyncNonceStoreAdapter` wraps a sync store for the async path. Embedded parent hops are evidence and do not consume a nonce.
+5. **Time and replay.** `not_before <= now < not_after` for the cert. The hop must fall inside the cert window, inside the 300 second freshness window, and inside 30 seconds of future skew, and `now < hop.expires_at`. The leaf hop's `jti` is recorded only after hop authentication, freshness, caller grant, delegation, `aud`, `ctx`, and `adg` checks pass (before server policy and live digest checks); an `artifact_unknown` miss never consumes it. `verify_hop` rejects a nonce store whose `.window` is shorter than `freshness_window` (`malformed`). `NonceStore.check_and_record(nonce, issued_at)` returns false on a duplicate. `SqliteNonceStore` uses WAL, `idx_nonces_issued_at` index, `BEGIN IMMEDIATE`, `busy_timeout=5000`, a lock-guarded reusable connection, and `INSERT` against a primary key, so concurrent threads or processes cannot both observe success, and a new process on the same file still rejects the nonce. Entries older than the freshness window are deleted. `MemoryNonceStore` / `NonceCache` is still process-local. `AsyncNonceStore` is the same contract with `async def check_and_record` (Python) or a Promise (TypeScript). `AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` implement it. The SQLite one runs the sync store on a worker thread in Python (`asyncio.to_thread`) and serializes callers on the event loop in TypeScript. `verify_hop_async` uses it. The sync stores and `verify_hop` are unchanged. `SyncNonceStoreAdapter` wraps a sync store for the async path. Parent hops (by `par` digest) are evidence and do not consume a nonce.
 
-6. **Downstream is attenuation.** A child tool and its scopes must be subsets of the parent `downstream` grant, and a child `downstream` must be a subset of that grant. A child must not outlive the parent. Missing `downstream` means no child call.
+6. **Downstream is attenuation.** A child tool and its scopes must be subsets of the parent `dsg` grant, and a child `dsg` must be a subset of that grant. A child must not outlive the parent. Missing `dsg` means no child call. A chain is at most 4 parents deep and may not repeat a `jti`.
 
 7. **Epoch is exact.** `cert.epoch` must equal `anchor.epoch`. There is no epoch gossip.
 
@@ -146,7 +182,7 @@ Scope strings are not hierarchical. The draft's sample code, where a signature w
 
 ## Function calling (v0.4)
 
-Function calling reuses the v0.2 documents. It does not add a CapCert, hop, or receipt version. `caar.functions/v0` is the outer call. `caar.tool-manifest/v0` is the signed fingerprint a service publishes for a gateway. Provider JSON is not signed as a blob; the signed bytes are still RFC 8785 of the hop, the CapCert, the binding document, the manifest, and the result document.
+Function calling reuses the CapCert, hop, and receipt documents above. `caar.functions/v1` is the outer call. `caar.tool-manifest/v0` is the signed fingerprint a service publishes for a gateway. Provider JSON is not signed as a blob; the signed bytes are still RFC 8785 of the hop, the CapCert, the binding document, the manifest, and the result document.
 
 CapCert fields keep their names:
 
@@ -170,14 +206,14 @@ Model output is parsed, not trusted. OpenAI `function.arguments` is a JSON strin
 Request:
 
 ```text
-{v: caar.functions/v0, name, arguments, hop}
+{v: caar.functions/v1, name, arguments, hop: <token>, present?: <presentation>}
 ```
 
-`hop` is `caar.hop/v0`. `tool_name` is the function name. `audience` is set to the target server CapCert's `subject_id` and verified on dispatch (`audience_mismatch`). `tool_digest` is the server cert's pin, not a digest the caller recomputes from a swapped function. The signature is the caller CapCert subject key. Freshness, replay (`NonceStore`, including `SqliteNonceStore`), role, audience, and scope checks are the hop checks. The verifier then requires the registered function's scopes, recomputes the live binding digest, and binds arguments with `inspect.signature(fn).bind(**arguments)` (bad parameter names/missing args fail cleanly with `malformed` rather than an unhandled 500). Mismatch with the CapCert pin, or with the published manifest when one exists, is `tool_poisoned` and the callable is not invoked. That is what catches a code swap after a clean listing or after publication.
+`hop` is a `caar.hop/v1` token with `ctx = "fn:call"`. `present` is optional once the verifier's cache holds the CapCert (`FunctionCaller(present=False)`). `tool` is the function name. `audience` is set to the target server CapCert's `subject_id` and verified on dispatch (`audience_mismatch`). `tool_digest` is the server cert's pin, not a digest the caller recomputes from a swapped function. The signature is the caller CapCert subject key. Freshness, replay (`NonceStore`, including `SqliteNonceStore`), role, audience, and scope checks are the hop checks. The verifier then requires the registered function's scopes, recomputes the live binding digest, and binds arguments with `inspect.signature(fn).bind(**arguments)` (bad parameter names/missing args fail cleanly with `malformed` rather than an unhandled 500). Mismatch with the CapCert pin, or with the published manifest when one exists, is `tool_poisoned` and the callable is not invoked. That is what catches a code swap after a clean listing or after publication.
 
-Response on success: `{v, ok: true, name, result, is_error, receipt, server_capcert}`. The receipt is `caar.receipt/v0`. `result_digest` covers `caar.result/v0` with the return value in `structured_content.result` and a text block. `verify_response` binds that digest to the result and binds `args_digest` to the arguments on the signed request. The receipt key is the pinned server subject, not a key carried on the receipt.
+Response on success: `{v, ok: true, name, result, is_error, receipt, server_capcert}`. The receipt is `caar.receipt/v1`. `result_digest` covers `caar.result/v0` with the return value in `structured_content.result` and a text block. `verify_response` binds that digest to the result and binds `args_digest` to the arguments on the signed request. The receipt key is the pinned server subject, not a key carried on the receipt.
 
-`FunctionVerifier.handle_request` returns that object, or `{v, ok: false, caar_code, message}`, and does not raise `CaarError`. `POST /call` and `GET /manifest` on `function_http_server` (stdlib) and `function_asgi_app` (including clean `http.disconnect` handling) speak JSON. The HTTP body is not the signed bytes. The server does not terminate TLS.
+`FunctionVerifier.handle_request` returns that object, or `{v, ok: false, caar_code, message}` (plus `missing` for `artifact_unknown`), and does not raise `CaarError`. `POST /call` and `GET /manifest` on `function_http_server` (stdlib) and `function_asgi_app` (including clean `http.disconnect` handling) speak JSON. The HTTP body is not the signed bytes. The server does not terminate TLS.
 
 Hop and receipt codes add `audience_mismatch` and `role_violation` alongside `tool_poisoned`, `scope_violation`, `replay`, `stale`, `future`, `hop_signature_invalid`, `args_digest_mismatch`, `receipt_invalid`, `malformed`. The manifest adds `unknown_tool`, `manifest_signature_invalid`, `manifest_expired`, and `manifest_not_yet_valid`. Issuer, revocation, and certificate lifetime keep the CapCert codes.
 
@@ -187,7 +223,7 @@ Limits that are specific to this path: `FunctionRegistry` supports synchronous c
 
 The issuer service signs the CapCert document above. It does not add a version. Every certificate it issues sets `anchor` to `ten`, `issuer_id` and `issuer_party_id` to the configured party, `epoch` to the configured epoch, `alg` (including explicit `EdDSA`), `subject_alg`, and `issuer_key_id`. The signature is `issueCapcertAsync` under the active key. Only that key signs. Other published keys remain on `GET /v1/trust` so TEN can still verify certificates from the previous key.
 
-`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem` when the key has a single SPKI, `epoch`, `revoked`). `public_key_pem` is present for Ed25519, P-256, and ML-DSA-65. The composite `ML-DSA-65-Ed25519` key omits it. `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature. Demo mode may publish an ephemeral `ML-DSA-65` or `ML-DSA-65-Ed25519` issuer when `CAAR_ISSUER_DEMO_ALG` is set. Production ignores that variable and still loads `CAAR_ISSUER_KEYS`. Subject keys stay Ed25519 or P-256.
+`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem` when the key has a single SPKI, `epoch`, `revoked`). `public_key_pem` is present for Ed25519, P-256, and ML-DSA-65. The composite `ML-DSA-65-Ed25519` key omits it. `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature. Demo mode may publish an ephemeral `ML-DSA-65` or `ML-DSA-65-Ed25519` issuer when `CAAR_ISSUER_DEMO_ALG` is set. Production ignores that variable and still loads `CAAR_ISSUER_KEYS`. Subject keys are Ed25519 or P-256 unless the operator sets `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1`, which also accepts `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subjects. A PQ subject must declare `subject_alg` (its key is never typed by length), client policies may then pin PQ keys, and the `X-CAAR-PoP` length cap follows the declared alg (512 characters classical; 4412, 4498, and 10475 for the three PQ algs). `SLH-DSA-SHA2-128f` is not offered: its 17 KB signature fits neither the PoP nor the hop header.
 
 `GET /v1/revocations` is `{ "v": "caar.revocations/v0", "revoked": ["<cert_id>"] }`, the same object `loadRevocationList` reads. `verifyCapcert(..., { revoked })` is what enforces it. The issuer does not push revocations.
 
@@ -204,6 +240,97 @@ EdDSA stays the default and the zero-dependency demo baseline. Nothing in the de
 * Python: ML-DSA-65 and ML-DSA-65-Ed25519 use `cryptography` (already a dependency; ML-DSA ships in its OpenSSL 3.5+ wheels from 48.0). SLH-DSA needs the optional extra `caar-mcp[slh-dsa]` (`pqcrypto`).
 * TypeScript: `node:crypto` only, no npm dependency. Requires Node 24.7 or later. On Node 22 every PQ `alg` fails closed with `unsupported_alg`.
 * Priority is the issuer (trust-anchor) key. CapCerts live 24 hours and hops 300 seconds, so a subject key has to be broken while it is live; an issuer key signs every CapCert and is long-lived. Recommended order: issuer on ML-DSA-65-Ed25519 with Ed25519 subjects, then PQ receipts where long-term non-repudiation matters, then PQ subjects once transport limits allow.
-* Size. `X-CAAR-Hop` is base64url of the JCS hop, which embeds the CapCert, so each signature and key is base64url-encoded twice. Measured: EdDSA everywhere 1.5 KB; ML-DSA-65 issuer with Ed25519 subject 7.3 KB; ML-DSA-65 issuer and subject 16.6 KB; SLH-DSA-SHA2-128s issuer 15.4 KB; SLH-DSA-SHA2-128f issuer 31.8 KB. A chain of `parent_hop`s multiplies this (depth 4 with ML-DSA-65 everywhere is 66 KB). Default limits are 8 KB per header line in Nginx (`large_client_header_buffers 4 8k`) and 16 KB for all headers in Node.js (`--max-http-header-size`). Only the "PQ issuer, Ed25519 subject, no chain" case fits all defaults. SLH-DSA does not fit in `X-CAAR-Hop` without raising limits. MCP `_meta.caar` carries the hop in the request body and is not subject to header limits. The same concern applies to the issuer's `X-CAAR-PoP` header if subject keys move to PQ.
+* Size. In v0, `X-CAAR-Hop` was base64url of a JCS hop that embedded the CapCert, so keys and signatures were encoded twice and a chain multiplied the size (ML-DSA-65 issuer and subject: 16.6 KB at depth 1, 66 KB at depth 4). v1 replaces that format; see "Hop v1" below for the measured table. The token carries one subject signature and references CapCerts and parents by digest, so `X-CAAR-Hop` does not grow with depth: 636–733 bytes for Ed25519 subjects, about 5.0–5.2 KB for ML-DSA-65 and the hybrid, about 11 KB for SLH-DSA-SHA2-128s, which stays over the 8 KB Nginx line and is supported only on the body carriers (MCP `_meta`, function calls).
 
 The design note `docs/pq/POST-QUANTUM.md` (PDF alongside) has the threat model, measurements, interop evidence and the rollout plan.
+
+## Hop v1 (0.6.0): design, security, sizes, migration
+
+### Problem
+
+The v0 hop was a JSON envelope that embedded the full CapCert and, for delegation, the full parent hop, and `X-CAAR-Hop` was base64url of the whole thing. Every key and signature was base64url-encoded twice, and every chain level repeated the parent's certificate and signature. With post-quantum subjects this broke the transport limits: an ML-DSA-65 subject was 10.8 KB at depth 1 and 43 KB at depth 4, against 8 KB per header line in Nginx and 16 KB of total headers in Node.js. Nobody depends on v0 yet, so v1 replaces it outright instead of carrying two formats.
+
+### Options evaluated
+
+| Option | Decision | Why |
+|---|---|---|
+| CapCert by digest, delivered in a presentation (header, `_meta`, body) with a verifier cache | **Adopted** | Removes the largest and most repeated item from every call. Delivery stays inside the request (no new round trip), and a warm verifier needs only the token. |
+| CapCert by digest, fetched from the issuer (`GET /capcerts/<digest>`) | Rejected | Adds an online dependency and a round trip on a cold path, tells the issuer who is calling whom, and does not help for parent hops, which the issuer never sees. It would also put fetch-URL handling into the verifier. |
+| Parent hop by digest (`par`) | **Adopted** | The token size no longer depends on chain depth; parents travel once in the presentation and are cached like CapCerts. |
+| Single base64url layer (JWS-like `claims.sig`) | **Adopted** | Each byte is encoded once. JCS claims keep one canonical form, so the digest of a token is well defined. |
+| Signature separate from the claims | **Adopted** | The signature is over the claims bytes, not over JSON with a field removed. The signed bytes are exactly what was sent. |
+| Short claim names | **Adopted** | About 150 bytes per hop; cheap and still readable. |
+| Digests in base64url instead of hex | Not adopted (decision below) | Would save about 84 bytes per token. Hex matches every other CAAR digest and the tool-binding pins. |
+| New CapCert encoding | Not adopted | The CapCert travels once per verifier now, so its size no longer matters on the hot path. Its format and signing rules are unchanged (`caar.capcert/v0`). |
+| Change `X-CAAR-PoP` | Not adopted | It signs a JSON body starting with `{`; the hop prefix already separates the two. Only the PoP length cap changed, per alg. |
+
+### What changed on the wire (breaking)
+
+* `caar.hop/v0` (JSON envelope) → `caar.hop/v1` (token). `hop_id` and `nonce` → `jti`. `issued_at`/`expires_at` → integer `iat`/`exp`. `capcert` (embedded) → `cap` (digest). `backing_capcerts` → `bck` (digests). `parent_hop` (embedded) → `par` (digest). `downstream` → `dsg` `{tools, scopes}` (signers still accept the `allowed_tools`/`allowed_scopes` spelling). `alg` is required. New `ctx`. `signer_key_id`, `signer_public_key`, `public_key` are gone.
+* `caar.mcp/v0` → `caar.mcp/v1`: `_meta.caar = {v, hop: <token>, present?}`.
+* `caar.functions/v0` → `caar.functions/v1`: `{v, name, arguments, hop: <token>, present?}`; error responses add `missing`.
+* `caar.receipt/v0` → `caar.receipt/v1`: `hop_id`/`nonce` → `hop` (token digest).
+* New `caar.present/v1`, `X-CAAR-Present`, `ArtifactCache`, `accept_presentation`, and the `artifact_unknown` code.
+* HTTP: `sign_request_hop` / `signRequestHop` take `method` and `target`; `verify_request_hop` takes `method`, `target`, `present_header`, and `cache`. `encode_hop_header` / `encodeHopHeader` and `HopEnvelope` are removed (the token is the header).
+* Unchanged: CapCert, tool binding, tool manifest, result document, revocation list, trust document, and all signature algorithms and encodings.
+* Package 0.6.0 (Python, TypeScript; the issuer reports `caar: "0.6.0"`). The issuer adds `CAAR_ISSUER_ALLOW_PQ_SUBJECTS`, `/demo/present`, `x_caar_present_bytes`, and `pq_subjects`.
+
+Migration is a redeploy of both ends at 0.6.0; there is no mixed-version window. A v0 hop is refused as `malformed`. Code changes: pass `ctx` when signing (`CTX_MCP`, `CTX_FUNCTIONS`, or `http_ctx(method, target)`), pass `expected_ctx` when verifying, send `hop.token` plus `hop.presentation()` instead of the hop object, give long-lived verifiers an `ArtifactCache` (middleware and `FunctionVerifier` create one by default), and read `receipt["hop"]` instead of `hop_id`/`nonce`.
+
+### Security analysis
+
+* **Binding to the CapCert.** `cap` is SHA-256 of JCS(CapCert) and is inside the signed claims. The verifier computes the digest of every candidate itself and looks it up only by that value; a presentation cannot label a certificate. The verification key comes from that certificate after it verifies under the trust anchor, so swapping `cap` to another valid cert fails the signature (the other cert's subject did not sign), and re-signing needs that subject's private key. A look-alike certificate (re-signed with widened scopes, or edited) has a different digest and simply does not answer.
+* **Binding to the parent.** `par` is SHA-256 of the parent token's ASCII bytes, signed by the child. A different valid hop by the same intermediary has a different digest and does not satisfy it. Attenuation (tools, scopes, `dsg`, and `exp` not after the parent's) is checked against the parent the child actually signed. Depth is capped at 4 parents and a `jti` may not repeat in a chain.
+* **Binding to the request.** `aud` (server subject), `ctx` (MCP call, function call, or HTTP method and target), `tool`, `scp`, `tdg`, and `adg` (arguments or raw body) are signed and checked on the leaf. A token captured for one server, endpoint, or body fails elsewhere with `audience_mismatch` or `args_digest_mismatch`.
+* **Domain separation.** The signed bytes start with `caar.hop/v1\0`. No other CAAR document or the issuer PoP starts that way, so a signature cannot be moved between document types, and a future `v2` cannot be confused with v1.
+* **Nonce and replay.** `jti` has at least 128 bits and is recorded only after every hop check passes, including `aud`/`ctx`/`adg`. A cold-cache miss (`artifact_unknown`) is raised before signature work and before the nonce store is touched, so a client can retry with `present` using the same token. The store must cover the 300 s freshness window. Parents are evidence and do not consume nonces.
+* **Expiry.** `iat`/`exp` are integers, `exp > iat`, both inside the CapCert window, `future` at 30 s skew, `stale` after 300 s, `hop_expired` at `exp`. A child cannot outlive its parent. Cache entries end at the earliest of the cache TTL, the CapCert `not_after`, or the hop `exp`.
+* **Algorithm downgrade.** `alg` is required. It must equal the algorithm of the subject key, which comes from the issuer-signed `subject_alg` (never from the token or from key length for 32-byte keys). A mismatch is `alg_mismatch` before any primitive runs; `none` and aliases are `unsupported_alg`. A hybrid subject cannot be verified as bare Ed25519.
+* **Encoding malleability.** Strict unpadded base64url, a single `.`, a 32768-character cap, exact JCS claims (no reordering, whitespace, or duplicate keys), and an allow-list of claims. Two different strings never verify as the same hop, so the token digest is a stable identifier for receipts and parent links.
+* **Cache poisoning.** The cache is keyed by the computed digest, stores canonical bytes, returns a fresh parse, is filled only after the whole hop verified, and is re-verified on every use (anchor, revocation, lifetime). An attacker can at most fill the LRU with valid artifacts, which costs only cache misses (`artifact_unknown`), not trust. Size limits: 16 CapCerts of 64 KiB and 8 hops per presentation; 1024 entries and 64 KiB per artifact in the cache.
+* **No arbitrary fetch.** Nothing in a token or presentation is a URL, and the verifier never fetches an artifact. The only sources are the request itself and the local cache (or the preflight endpoint that the same server exposes).
+* **No extra round trips on the hot path.** Warm: one request carrying the token. Cold: the same request carries `X-CAAR-Present` or `_meta.caar.present`. Only a presentation too large for a header (deep chains or PQ issuers over HTTP) needs a one-time preflight per verifier.
+* **Revocation.** Because cache hits are re-verified, revoking a CapCert takes effect on the next call even when the cert is cached.
+* **Residual risks.** (1) Presentations are unsigned and visible: they reveal the caller's certificates to the server, as v0 did. (2) A parent's `aud` is not bound to the child's subject; the child's own CapCert and the parent's `dsg` limit what it can do (decision below). (3) Per-process caches mean each replica sees one cold call per client; a shared cache must keep the same keyed-by-computed-digest and re-verify rules. (4) SLH-DSA-SHA2-128s subjects (about 11 KB tokens) do not fit an 8 KB header line.
+
+### Sizes (measured)
+
+`v1 X-CAAR-Hop line` includes the header name. `Warm total` adds 400 bytes of other headers. `Presentation, cold` is the `X-CAAR-Present` value. A cold presentation goes in the header when the hop line, present line, and other headers fit 16 KB and each line fits 7680 bytes; otherwise it goes to the preflight (or MCP `_meta` / the function body, which have no header limit). "Hybrid" is `ML-DSA-65-Ed25519`. v0 is the old `X-CAAR-Hop` for the same case, measured on the v0 tree.
+
+| Issuer | Subject | Depth | v0 `X-CAAR-Hop` | v1 `X-CAAR-Hop` line (warm) | ≤ 8 KB line | v1 warm total ≤ 16 KB | v1 presentation, cold | Cold carrier | Cold total ≤ 16 KB |
+|---|---|---:|---:|---:|:-:|:-:|---:|---|:-:|
+| Ed25519 | Ed25519 | 1 | 1531 | 636 | yes | yes | 835 | header | yes |
+| Ed25519 | Ed25519 | 2 | 3144 | 733 | yes | yes | 2575 | header | yes |
+| Ed25519 | Ed25519 | 4 | 6371 | 733 | yes | yes | 6292 | header | yes |
+| Ed25519 | ML-DSA-65 | 1 | 10771 | 4967 | yes | yes | 4283 | header | yes |
+| Ed25519 | ML-DSA-65 | 2 | 21624 | 5065 | yes | yes | 15247 | preflight | n/a (body) |
+| Ed25519 | ML-DSA-65 | 4 | 43331 | 5065 | yes | yes | 37410 | preflight | n/a (body) |
+| Ed25519 | Hybrid | 1 | 10964 | 5064 | yes | yes | 4351 | header | yes |
+| Ed25519 | Hybrid | 2 | 22011 | 5161 | yes | yes | 15511 | preflight | n/a (body) |
+| Ed25519 | Hybrid | 4 | 44104 | 5161 | yes | yes | 38068 | preflight | n/a (body) |
+| Ed25519 | SLH-128s | 1 | 15463 | 11041 | **no** | yes | 880 | header | yes |
+| Ed25519 | SLH-128s | 2 | 31008 | 11138 | **no** | yes | 16539 | preflight | n/a (body) |
+| Ed25519 | SLH-128s | 4 | 62099 | 11138 | **no** | yes | 48094 | preflight | n/a (body) |
+| Hybrid | Ed25519 | 1 | 7448 | 636 | yes | yes | 6752 | header | yes |
+| Hybrid | Ed25519 | 2 | 14979 | 733 | yes | yes | 14410 | preflight | n/a (body) |
+| Hybrid | Ed25519 | 4 | 30040 | 733 | yes | yes | 29962 | preflight | n/a (body) |
+| Hybrid | ML-DSA-65 | 1 | 16688 | 4967 | yes | yes | 10200 | preflight | n/a (body) |
+| Hybrid | ML-DSA-65 | 2 | 33459 | 5065 | yes | yes | 27082 | preflight | n/a (body) |
+| Hybrid | ML-DSA-65 | 4 | 67000 | 5065 | yes | yes | 61079 | preflight | n/a (body) |
+| Hybrid | Hybrid | 1 | 16882 | 5064 | yes | yes | 10268 | preflight | n/a (body) |
+| Hybrid | Hybrid | 2 | 33846 | 5161 | yes | yes | 27346 | preflight | n/a (body) |
+| Hybrid | Hybrid | 4 | 67774 | 5161 | yes | yes | 61738 | preflight | n/a (body) |
+| Hybrid | SLH-128s | 1 | 21380 | 11041 | **no** | yes | 6798 | preflight | n/a (body) |
+| Hybrid | SLH-128s | 2 | 42843 | 11138 | **no** | yes | 28374 | preflight | n/a (body) |
+| Hybrid | SLH-128s | 4 | 85768 | 11138 | **no** | yes | 71763 | preflight | n/a (body) |
+
+Notes: the v1 token is constant across depth (depth 2 and 4 add only the `par` claim, about 100 bytes), while v0 grew linearly. Every v1 hot path fits 16 KB; every case except SLH-DSA-SHA2-128s subjects fits an 8 KB line. Signing cost (median, Python, this machine): Ed25519 0.03 ms, ES256 0.03 ms, ML-DSA-65 0.53 ms, hybrid 0.80 ms, SLH-DSA-SHA2-128s 236 ms, SLH-DSA-SHA2-128f 11 ms; verification is 0.08–0.82 ms for all. Data: `python examples/pq_sizes.py --json out.json`.
+
+### Decisions left open
+
+1. **Parent `aud` to child subject.** v1 does not require a parent's `aud` to equal the child signer's `subject_id`. Requiring it would stop a hop minted for one intermediary from being used as a parent by another intermediary holding its own valid CapCert, at the cost of one more rule for fan-out designs.
+2. **SLH-DSA subjects over HTTP headers.** About 11 KB per token. Options: body carriers only (current), or document raising `large_client_header_buffers`.
+3. **Shared artifact cache** for multi-replica servers (Redis-like), with the same rules.
+4. **Presentation privacy.** Presentations reveal the caller's CapCerts to the server and to any TLS-terminating proxy, as v0 did.
+5. **Hex vs base64url digests** in the token (about 84 bytes per hop).
+6. **CapCert format** stays `caar.capcert/v0`; a compact CapCert would only shrink the one-time presentation.

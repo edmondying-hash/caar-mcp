@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   AudienceMismatch,
+  CTX_MCP,
   CapCertKeyMismatch,
+  HopSignatureInvalid,
   FUNCTIONS_VERSION,
   FunctionCaller,
   FunctionRegistry,
@@ -28,8 +30,9 @@ import {
   verifyToolManifest,
 } from "../src/index.js";
 import { Clock, NOW, SCHEMA, ledgerBalance, resign, window } from "./helpers.js";
+import { forge } from "./hopkit.js";
 
-describe("v0.4.0 Security hardening", () => {
+describe("Security hardening", () => {
   it("enforces required audience on hops and checks expectedAudience on leaf hop only", () => {
     const issuer = generatePrivateKey();
     const anchor = new TrustAnchor("caar-root", publicKeyOf(issuer), 1);
@@ -78,6 +81,7 @@ describe("v0.4.0 Security hardening", () => {
         arguments: { account: "acct-100" },
         toolDigest: digest,
         audience: "",
+        ctx: CTX_MCP,
         now: NOW,
       }),
     ).toThrow(Malformed);
@@ -91,6 +95,7 @@ describe("v0.4.0 Security hardening", () => {
       arguments: { account: "acct-100" },
       toolDigest: digest,
       audience: "server-a",
+      ctx: CTX_MCP,
       downstream: { allowed_tools: ["ledger_balance"], allowed_scopes: ["ledger.read"] },
       now: NOW,
     });
@@ -103,40 +108,30 @@ describe("v0.4.0 Security hardening", () => {
       arguments: { account: "acct-100" },
       toolDigest: digest,
       audience: "server-b",
-      parentHop: parent,
+      ctx: CTX_MCP,
+      parent,
       now: NOW,
     });
 
-    const verified = verifyHop(child, {
+    const bind = {
       anchor,
       now: NOW,
-      nonceCache: new NonceCache(),
-      expectedAudience: "server-b",
-    });
+      expectedCtx: CTX_MCP,
+      arguments: { account: "acct-100" },
+      presentation: child.presentation(),
+    };
+    const verified = verifyHop(child.token, { ...bind, nonceCache: new NonceCache(), expectedAudience: "server-b" });
     expect(verified.audience).toBe("server-b");
 
     expect(() =>
-      verifyHop(child, {
-        anchor,
-        now: NOW,
-        nonceCache: new NonceCache(),
-        expectedAudience: "server-a",
-      }),
+      verifyHop(child.token, { ...bind, nonceCache: new NonceCache(), expectedAudience: "server-a" }),
     ).toThrow(AudienceMismatch);
 
     // Hand-crafted signed hop missing audience fails closed as Malformed
-    const stripped: Record<string, unknown> = { ...child };
-    delete stripped.audience;
-    delete stripped.hop_signature;
-    const noAudHop = resign(stripped, childKey, "hop_signature");
-    expect(() =>
-      verifyHop(noAudHop, {
-        anchor,
-        now: NOW,
-        nonceCache: new NonceCache(),
-        expectedAudience: "server-b",
-      }),
-    ).toThrow(Malformed);
+    const noAudHop = forge(child.token, childKey, { aud: undefined });
+    expect(() => verifyHop(noAudHop, { ...bind, nonceCache: new NonceCache(), expectedAudience: "server-b" })).toThrow(
+      Malformed,
+    );
   });
 
   it("enforces required role separation across hops, verifiers, callers, and manifests", () => {
@@ -194,6 +189,7 @@ describe("v0.4.0 Security hardening", () => {
         arguments: { account: "acct-100" },
         toolDigest: digest,
         audience: "ledger-server",
+        ctx: CTX_MCP,
         now: clock.now(),
       }),
     ).toThrow(RoleViolation);
@@ -319,20 +315,26 @@ describe("v0.4.0 Security hardening", () => {
       arguments: { account: "acct-100" },
       toolDigest: digest,
       audience: "ledger-server",
+      ctx: CTX_MCP,
       now: NOW,
     });
-    const extraHop = resign(hop as unknown as Record<string, unknown>, callerKey, "hop_signature", {
-      unexpected_field: 123,
-    });
-    expect(() => verifyHop(extraHop, { anchor, now: NOW, nonceCache: new NonceCache() })).toThrow(
-      Malformed,
-    );
+    const bind = {
+      anchor,
+      now: NOW,
+      expectedAudience: "ledger-server",
+      expectedCtx: CTX_MCP,
+      arguments: { account: "acct-100" },
+      presentation: hop.presentation(),
+    };
+    const extraHop = forge(hop.token, callerKey, { unexpected_field: 123 });
+    expect(() => verifyHop(extraHop, { ...bind, nonceCache: new NonceCache() })).toThrow(Malformed);
 
-    const badKeyHop = resign(hop as unknown as Record<string, unknown>, callerKey, "hop_signature", {
-      public_key: publicKeyB64u(attacker),
-    });
-    expect(() => verifyHop(badKeyHop, { anchor, now: NOW, nonceCache: new NonceCache() })).toThrow(
-      CapCertKeyMismatch,
+    // v1 carries no key in the hop; a smuggled key claim is an unknown field.
+    const badKeyHop = forge(hop.token, callerKey, { public_key: publicKeyB64u(attacker) });
+    expect(() => verifyHop(badKeyHop, { ...bind, nonceCache: new NonceCache() })).toThrow(Malformed);
+    // The attacker signing with its own key fails against the CapCert subject.
+    expect(() => verifyHop(forge(hop.token, attacker), { ...bind, nonceCache: new NonceCache() })).toThrow(
+      HopSignatureInvalid,
     );
   });
 
@@ -468,6 +470,6 @@ describe("v0.4.0 Security hardening", () => {
     // Internal TypeError propagates untouched (not masked as malformed)
     const boomReq = caller.signCall("buggy_tool", { account: "boom" }, ["ledger.read"]);
     expect(() => verifier.handleRequest(boomReq)).toThrow(TypeError);
-    expect(FUNCTIONS_VERSION).toBe("caar.functions/v0");
+    expect(FUNCTIONS_VERSION).toBe("caar.functions/v1");
   });
 });

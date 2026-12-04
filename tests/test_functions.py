@@ -46,6 +46,8 @@ from caar_mcp.functions import (
 )
 from caar_mcp.receipt import result_digest_from_wire
 from tests.conftest import NOW, Clock, resign, window
+from tests.hopkit import forge
+from caar_mcp import CTX_FUNCTIONS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SCHEMA = {
@@ -168,10 +170,10 @@ class World:
         )
 
 
-def test_package_version_is_0_5_0() -> None:
+def test_package_version_is_0_6_0() -> None:
     import caar_mcp
 
-    assert caar_mcp.__version__ == "0.5.0"
+    assert caar_mcp.__version__ == "0.6.0"
 
 
 def test_registry_digest_matches_tool_binding_digest() -> None:
@@ -430,9 +432,16 @@ def test_unknown_function_is_refused() -> None:
         arguments={},
         tool_digest=fake,
         audience="ledger-server",
+        ctx=CTX_FUNCTIONS,
         now=world.clock(),
     )
-    request = {"v": FUNCTIONS_VERSION, "name": "admin_wipe", "arguments": {}, "hop": hop}
+    request = {
+        "v": FUNCTIONS_VERSION,
+        "name": "admin_wipe",
+        "arguments": {},
+        "hop": hop.token,
+        "present": hop.presentation(),
+    }
     with pytest.raises(ScopeViolation) as raised:
         verifier.dispatch(request)
     assert raised.value.code == "scope_violation"
@@ -509,7 +518,7 @@ def test_forged_caller_key_is_refused() -> None:
     world = World()
     request = world.call()
     attacker = generate_private_key()
-    request["hop"] = resign(request["hop"], attacker, "hop_signature")
+    request["hop"] = forge(request["hop"], attacker)
     with pytest.raises(HopSignatureInvalid) as raised:
         world.verifier.dispatch(request)
     assert raised.value.code == "hop_signature_invalid"
@@ -613,7 +622,7 @@ def test_remote_asgi_round_trip() -> None:
 def test_handle_request_returns_caar_code_without_running() -> None:
     world = World()
     request = world.call()
-    request["hop"] = resign(request["hop"], generate_private_key(), "hop_signature")
+    request["hop"] = forge(request["hop"], generate_private_key())
     body = world.verifier.handle_request(request)
     assert body["ok"] is False
     assert body["caar_code"] == "hop_signature_invalid"

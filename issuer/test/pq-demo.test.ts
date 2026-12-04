@@ -9,7 +9,9 @@ import {
   TenTrustBackend,
   TrustAnchorRegistry,
   canonicalize,
-  encodeHopHeader,
+  CTX_MCP,
+  ALG_SLHDSA_SHA2_128S,
+  DEFAULT_HEADER_BUDGET,
   generatePqSigner,
   generatePrivateKey,
   loadPublicKey,
@@ -35,7 +37,7 @@ function capture(): { logger: ReturnType<typeof createLogger>; lines: string[] }
   return { logger: createLogger((line) => lines.push(line)), lines };
 }
 
-async function startDemo(alg: string, demoTools = false): Promise<{
+async function startDemo(alg: string, demoTools = false, extraEnv: Record<string, string> = {}): Promise<{
   url: string;
   lines: string[];
   close(): Promise<void>;
@@ -49,6 +51,7 @@ async function startDemo(alg: string, demoTools = false): Promise<{
       CAAR_ISSUER_STORE: "memory",
       CAAR_ISSUER_DEMO_ALG: alg,
       ...(demoTools ? { CAAR_ISSUER_DEMO_TOOLS: "1" } : {}),
+      ...extraEnv,
     },
     logger,
   );
@@ -185,17 +188,19 @@ describe.skipIf(!pq)("post-quantum demo issuer", () => {
           arguments: { account: "acct-100" },
           toolDigest: "ab".repeat(32),
           audience: "ledger",
+          ctx: CTX_MCP,
           now,
           ttlMs: 60_000,
-          includeAlg: true,
         });
-        const header = encodeHopHeader(hop);
-        expect(header.length).toBeLessThan(NGINX_HEADER_LIMIT);
-        const verified = verifyHop(hop, {
+        expect(hop.token.length).toBeLessThan(NGINX_HEADER_LIMIT);
+        const verified = verifyHop(hop.token, {
           anchor,
           now,
           nonceCache: new MemoryNonceStore(),
           expectedAudience: "ledger",
+          expectedCtx: CTX_MCP,
+          arguments: { account: "acct-100" },
+          presentation: hop.presentation(),
         });
         expect(verified.toolName).toBe("book.top");
         if (alg === ALG_MLDSA65) {
@@ -221,7 +226,7 @@ describe.skipIf(!pq)("post-quantum demo issuer", () => {
       }
       const named = await postIssue(demo.url, apiKey, subject, { subject_alg: ALG_MLDSA65 });
       expect(named.status).toBe(400);
-      expect(named.json.message).toMatch(/subject_alg must be EdDSA or ES256/);
+      expect(named.json.message).toMatch(/post-quantum subject keys are not enabled/);
 
       const policy = await fetch(`${demo.url}/v1/admin/clients`, {
         method: "POST",
@@ -248,6 +253,132 @@ describe.skipIf(!pq)("post-quantum demo issuer", () => {
       expect(policy.status).toBe(400);
       const policyBody = (await policy.json()) as { message?: string };
       expect(policyBody.message).toMatch(/Ed25519 or P-256/);
+    } finally {
+      await demo.close();
+    }
+  });
+});
+
+describe.skipIf(!pq)("CAAR_ISSUER_ALLOW_PQ_SUBJECTS", () => {
+  const PQ_ENV = { CAAR_ISSUER_ALLOW_PQ_SUBJECTS: "1" };
+
+  for (const subjectAlg of [ALG_MLDSA65, ALG_MLDSA65_ED25519, ALG_SLHDSA_SHA2_128S] as const) {
+    it.skipIf(!pqSupported(subjectAlg))(`issues a ${subjectAlg} subject when enabled and the hop verifies`, async () => {
+      const demo = await startDemo(ALG_EDDSA, false, PQ_ENV);
+      try {
+        const version = (await (await fetch(`${demo.url}/version`)).json()) as { pq_subjects: boolean };
+        expect(version.pq_subjects).toBe(true);
+        const subject = generatePqSigner(subjectAlg);
+        const pin = publicKeyB64u(subject.publicKey());
+        const apiKey = await adminCreate(demo.url, "pq-caller", {
+          rules: [
+            {
+              subject_id: "adapter-1",
+              subject_public_keys: [pin],
+              roles: ["caller"],
+              scopes: ["trade.read"],
+              tools: ["book.top"],
+              max_ttl_seconds: 900,
+            },
+          ],
+        });
+        // The alg must be declared; it is never inferred from the key length.
+        const undeclared = await postIssue(demo.url, apiKey, subject, {});
+        expect(undeclared.status).toBe(subjectAlg === ALG_SLHDSA_SHA2_128S ? 401 : 400);
+        const issued = await postIssue(demo.url, apiKey, subject, { subject_alg: subjectAlg });
+        expect(issued.status, JSON.stringify(issued.json)).toBe(201);
+        const cert = issued.json.capcert as unknown as CapCert;
+        expect(cert.subject_alg).toBe(subjectAlg);
+        expect(cert.subject_public_key).toBe(pin);
+
+        const trust = (await (await fetch(`${demo.url}/v1/trust`)).json()) as TrustBody;
+        const anchor = new TrustAnchorRegistry([
+          new TenTrustBackend(null, {
+            parties: trust.keys.map(
+              (key) => new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, { alg: key.alg, keyId: key.key_id }),
+            ),
+          }),
+        ]);
+        const now = new Date();
+        const hop = signHop({
+          privateKey: subject,
+          capcert: cert,
+          anchor,
+          toolName: "book.top",
+          scopes: ["trade.read"],
+          arguments: { account: "acct-100" },
+          toolDigest: "ab".repeat(32),
+          audience: "ledger",
+          ctx: CTX_MCP,
+          now,
+        });
+        const verified = verifyHop(hop.token, {
+          anchor,
+          now,
+          nonceCache: new MemoryNonceStore(),
+          expectedAudience: "ledger",
+          expectedCtx: CTX_MCP,
+          arguments: { account: "acct-100" },
+          presentation: hop.presentation(),
+        });
+        expect(verified.alg).toBe(subjectAlg);
+        // ML-DSA subjects fit one header line; SLH-DSA-SHA2-128s needs a body carrier.
+        if (subjectAlg === ALG_SLHDSA_SHA2_128S) {
+          expect(hop.token.length).toBeGreaterThan(DEFAULT_HEADER_BUDGET);
+        } else {
+          expect(hop.token.length).toBeLessThan(DEFAULT_HEADER_BUDGET);
+        }
+      } finally {
+        await demo.close();
+      }
+    });
+  }
+
+  it("still refuses a PQ key under a classical subject_alg and an oversize PoP", async () => {
+    const demo = await startDemo(ALG_EDDSA, false, PQ_ENV);
+    try {
+      const subject = generatePqSigner(ALG_MLDSA65);
+      const apiKey = await adminCreate(demo.url, "pq-caller", {
+        rules: [
+          {
+            subject_id: "adapter-1",
+            subject_public_keys: [publicKeyB64u(subject.publicKey())],
+            roles: ["caller"],
+            scopes: ["trade.read"],
+            tools: ["book.top"],
+            max_ttl_seconds: 900,
+          },
+        ],
+      });
+      const asEd = await postIssue(demo.url, apiKey, subject, { subject_alg: ALG_EDDSA });
+      expect(asEd.status).toBe(400);
+      const unknown = await postIssue(demo.url, apiKey, subject, { subject_alg: "SLH-DSA-SHA2-128f" });
+      expect(unknown.status).toBe(400);
+      expect(unknown.json.message).toMatch(/subject_alg must be/);
+      const classical = generatePrivateKey();
+      const classicalKey = await adminCreate(demo.url, "classical", callerPolicy(classical));
+      const big = generatePqSigner(ALG_MLDSA65);
+      // A classical subject cannot carry a PQ-sized PoP header.
+      const raw = Buffer.from(
+        JSON.stringify({
+          subject_id: "adapter-1",
+          role: "caller",
+          allowed_scopes: ["trade.read"],
+          allowed_tools: ["book.top"],
+          ttl_seconds: 300,
+          subject_public_key: publicKeyB64u(classical),
+        }),
+      );
+      const response = await fetch(`${demo.url}/v1/capcerts`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${classicalKey}`,
+          "x-caar-pop": Buffer.from(big.signSync(raw)).toString("base64url"),
+        },
+        body: raw,
+      });
+      expect(response.status).toBe(401);
     } finally {
       await demo.close();
     }

@@ -21,7 +21,7 @@ from caar_mcp import (
     MemoryNonceStore,
     TrustAnchor,
     decode_hop_header,
-    encode_hop_header,
+    encode_present_header,
     generate_private_key,
     issue_capcert,
     public_key_b64u,
@@ -63,6 +63,8 @@ from caar_mcp.pq import (
 )
 from caar_mcp.signer import MLDSA65Ed25519Signer, MLDSA65Signer, SLHDSASigner, as_signer
 from tests.conftest import NOW, resign, window
+from tests.hopkit import forge
+from caar_mcp import capcert_digest
 
 VECTORS = json.loads((Path(__file__).parent / "fixtures" / "pq_vectors.json").read_text())
 needs_slh = pytest.mark.skipif(not slhdsa_available(), reason="optional slh-dsa extra not installed")
@@ -101,7 +103,7 @@ def _cert(issuer: object, subject_pub: str, *, subject_alg: str | None = None, r
     )
 
 
-def _hop(caller: object, cert: dict, anchor: object) -> dict:
+def _hop(caller: object, cert: dict, anchor: object):
     return sign_request_hop(
         private_key=caller,
         capcert=cert,
@@ -111,14 +113,20 @@ def _hop(caller: object, cert: dict, anchor: object) -> dict:
         body=b'{"account":"acct-100"}',
         tool_digest=DIGEST,
         audience="ledger",
+        method="POST",
+        target="/call",
         now=NOW,
     )
 
 
-def _verify_header(header: str, anchor: object):
+def _verify_header(hop, anchor: object, token: str | None = None):
+    """Verify ``token`` (default: the hop's own) with the hop's presentation as a header."""
     return verify_request_hop(
-        header,
+        token or hop.token,
+        present_header=encode_present_header(hop.presentation()),
         body=b'{"account":"acct-100"}',
+        method="POST",
+        target="/call",
         anchor=anchor,
         nonce_cache=MemoryNonceStore(now=lambda: NOW),
         expected_audience="ledger",
@@ -291,9 +299,10 @@ def test_capcert_and_hop_round_trip(which: str) -> None:
             assert cert["alg"] == alg
         if which != "issuer":
             assert cert["subject_alg"] == caller.alg
-        header = encode_hop_header(_hop(caller, cert, anchor))
-        assert decode_hop_header(header)["capcert"]["cert_id"] == cert["cert_id"]
-        assert _verify_header(header, anchor).tool_name == "ledger_balance"
+        hop = _hop(caller, cert, anchor)
+        assert decode_hop_header(hop.token)["cap"] == capcert_digest(cert)
+        assert decode_hop_header(hop.token)["alg"] == as_signer(caller).alg
+        assert _verify_header(hop, anchor).tool_name == "ledger_balance"
 
 
 def _fresh(alg: str) -> object:
@@ -311,11 +320,28 @@ def test_hop_alg_must_match_subject_key() -> None:
     cert = _cert(issuer, public_key_b64u(caller))
     assert cert["subject_alg"] == ALG_MLDSA65
     hop = _hop(caller, cert, anchor)
-    assert hop["alg"] == ALG_MLDSA65
+    assert decode_hop_header(hop.token)["alg"] == ALG_MLDSA65
     # Claiming a different alg over the same key fails before any primitive runs.
-    tampered = resign(hop, caller._private_key, "hop_signature", alg=ALG_MLDSA65_ED25519)  # noqa: SLF001
-    with pytest.raises(Exception):
-        _verify_header(encode_hop_header(tampered), anchor)
+    for alg in (ALG_MLDSA65_ED25519, "EdDSA", "ES256"):
+        tampered = forge(hop.token, caller._private_key, alg=alg)  # noqa: SLF001
+        with pytest.raises(AlgMismatch):
+            _verify_header(hop, anchor, tampered)
+    # A signer whose alg is not the CapCert subject_alg cannot sign at all.
+    class Liar:
+        alg = ALG_MLDSA65_ED25519
+        key_id = None
+
+        def public_key(self):
+            return caller.public_key()
+
+        def sign_sync(self, payload: bytes) -> bytes:  # pragma: no cover - never reached
+            raise AssertionError("must refuse before signing")
+
+        async def sign(self, payload: bytes) -> bytes:  # pragma: no cover
+            raise AssertionError("must refuse before signing")
+
+    with pytest.raises(AlgMismatch):
+        _hop(Liar(), cert, anchor)
 
 
 # ------------------------------------------------------- SLH-DSA typing
@@ -342,8 +368,28 @@ def test_slh_subject_without_subject_alg_fails_closed() -> None:
     caller = SLHDSASigner(alg=ALG_SLHDSA_SHA2_128F)
     cert = _cert(issuer, public_key_b64u(caller))  # subject_alg omitted: read as EdDSA
     assert "subject_alg" not in cert
+    # The signer refuses (its alg is SLH-DSA, the cert says EdDSA) ...
     with pytest.raises(AlgMismatch):
-        _verify_header(encode_hop_header(_hop(caller, cert, anchor)), anchor)
+        _hop(caller, cert, anchor)
+    # ... and a hand-built token claiming EdDSA over the SLH key fails closed too.
+    good_cert = _cert(issuer, public_key_b64u(caller), subject_alg=ALG_SLHDSA_SHA2_128F)
+    good = _hop(caller, good_cert, anchor)
+    lying = forge(good.token, caller, alg="EdDSA", cap=capcert_digest(cert))
+    from caar_mcp import build_presentation
+
+    # Read as EdDSA (the cert's word), the SLH-DSA signature cannot verify: fail closed.
+    with pytest.raises(HopSignatureInvalid):
+        verify_request_hop(
+            lying,
+            present_header=encode_present_header(build_presentation([cert])),
+            body=b'{"account":"acct-100"}',
+            method="POST",
+            target="/call",
+            anchor=anchor,
+            nonce_cache=MemoryNonceStore(now=lambda: NOW),
+            expected_audience="ledger",
+            now=NOW,
+        )
 
 
 @needs_slh
@@ -429,7 +475,7 @@ def test_receipt_and_server_cert_with_ml_dsa() -> None:
     server_cert = _cert(issuer, public_key_b64u(server), role=ROLE_SERVER)
     verify_capcert(server_cert, anchor, NOW, expected_role=ROLE_SERVER)
     hop = _hop(caller, cert, anchor)
-    verified = verify_hop(hop, anchor=anchor, now=NOW, nonce_cache=MemoryNonceStore(now=lambda: NOW), expected_audience="ledger")
+    verified = _verify_header(hop, anchor)
     result = {"content": [{"type": "text", "text": "1280.00"}], "isError": False}
     receipt = sign_receipt(
         private_key=server,

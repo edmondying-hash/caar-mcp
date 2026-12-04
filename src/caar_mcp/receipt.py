@@ -1,7 +1,9 @@
 """Receipts signed by the server CapCert subject key.
 
-The signature covers the hop id, nonce, tool digest, argument digest, and a
-digest of the tool result. It does not cover ``_meta``, so attaching the
+The signature covers the SHA-256 digest of the exact hop token that authorized
+the call (``hop``), the tool name, tool digest, argument digest, and a digest of
+the tool result. Binding the whole token also binds its ``aud``, ``ctx``,
+``jti``, CapCert digest and parent digest. It does not cover ``_meta``, so attaching the
 receipt cannot change the bytes it signs. Absent ``alg`` means EdDSA.
 ``server_key_id`` is the receipt signer's key id. It is a hint, not a verification key.
 """
@@ -14,7 +16,9 @@ from typing import Any
 
 from caar_mcp.canonical import canonicalize, json_digest
 from caar_mcp.errors import Malformed, ReceiptInvalid
-from caar_mcp.hop import VerifiedHop
+from caar_mcp.hop import SignedHop, VerifiedHop, decode_token
+from caar_mcp.binding import digest_hex_ok
+from caar_mcp.present import token_digest
 from caar_mcp.keys import (
     bind_algorithm,
     load_public_key,
@@ -28,14 +32,13 @@ from caar_mcp.keys import (
 from caar_mcp.signer import as_signer, signature_claims
 from caar_mcp.timeutil import ensure_utc, format_time, parse_time, utc_now
 
-RECEIPT_VERSION = "caar.receipt/v0"
+RECEIPT_VERSION = "caar.receipt/v1"
 RESULT_VERSION = "caar.result/v0"
 _RECEIPT_REQUIRED = frozenset(
     {
         "v",
         "receipt_id",
-        "hop_id",
-        "nonce",
+        "hop",
         "tool_name",
         "tool_digest",
         "args_digest",
@@ -170,8 +173,7 @@ def _receipt_body(
     body: dict[str, Any] = {
         "v": RECEIPT_VERSION,
         "receipt_id": str(uuid.uuid4()),
-        "hop_id": hop.hop_id,
-        "nonce": hop.nonce,
+        "hop": hop.digest,
         "tool_name": hop.tool_name,
         "tool_digest": hop.tool_digest,
         "args_digest": hop.args_digest,
@@ -196,7 +198,7 @@ def verify_receipt(
     *,
     server_subject_public_key: str,
     server_cert_id: str,
-    hop: dict[str, Any],
+    hop: SignedHop | VerifiedHop | str,
     result_digest: str,
     server_subject_alg: str | None = None,
     now: datetime | None = None,
@@ -228,9 +230,12 @@ def verify_receipt(
     # SLH-DSA server key; other algorithms are typed by length.
     server_key = load_public_key(server_subject_public_key, alg=server_subject_alg)
     bind_algorithm(body, server_key)
-    for field in ("receipt_id", "hop_id", "nonce", "tool_name", "server_cert_id", "status"):
+    for field in ("receipt_id", "tool_name", "server_cert_id", "status"):
         if not isinstance(body.get(field), str) or not body[field]:
             raise Malformed(f"receipt {field} must be a non-empty string")
+    for field in ("hop", "tool_digest", "args_digest", "result_digest"):
+        if not digest_hex_ok(body.get(field)):
+            raise Malformed(f"receipt {field} must be lowercase sha256 hex")
     if body["status"] not in ("ok", "error"):
         raise Malformed("receipt status must be ok or error")
     verify_bytes(
@@ -241,13 +246,17 @@ def verify_receipt(
     )
     if body["server_cert_id"] != server_cert_id:
         raise ReceiptInvalid("receipt server_cert_id does not match the pinned CapCert")
-    if body["hop_id"] != hop.get("hop_id") or body["nonce"] != hop.get("nonce"):
+    token = hop if isinstance(hop, str) else getattr(hop, "token", None)
+    if not isinstance(token, str):
+        raise Malformed("hop must be a token, SignedHop or VerifiedHop")
+    claims = decode_token(token)[0]
+    if not same_digest(body["hop"], token_digest(token)):
         raise ReceiptInvalid("receipt is not bound to this hop")
-    if body["tool_name"] != hop.get("tool_name"):
+    if body["tool_name"] != claims["tool"]:
         raise ReceiptInvalid("receipt tool_name does not match the hop")
-    if not same_digest(body["tool_digest"], hop.get("tool_digest", "")):
+    if not same_digest(body["tool_digest"], claims["tdg"]):
         raise ReceiptInvalid("receipt tool_digest does not match the hop")
-    if not same_digest(body["args_digest"], hop.get("args_digest", "")):
+    if not same_digest(body["args_digest"], claims["adg"]):
         raise ReceiptInvalid("receipt args_digest does not match the hop")
     if not same_digest(body["result_digest"], result_digest):
         raise ReceiptInvalid("receipt result_digest does not match the tool result")

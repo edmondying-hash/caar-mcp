@@ -29,7 +29,11 @@ import {
   signHop,
   verifyCapcert,
   verifyHop,
+  CTX_MCP,
+  DEFAULT_HEADER_BUDGET,
+  publicKeyOf,
 } from "../src/index.js";
+import type { PresentationWire, SignedHop } from "../src/index.js";
 import { SUPPORTED_ALGS, b64uDecode, b64uEncode, signBytes, verifyBytes } from "../src/keys.js";
 import { AlgMismatch, CapCertSignatureInvalid, HopSignatureInvalid, Malformed, UnsupportedAlg } from "../src/errors.js";
 import { NOW, window } from "./helpers.js";
@@ -68,8 +72,18 @@ function hop(caller: unknown, capcert: ReturnType<typeof cert>, anchor: unknown)
     arguments: { account: "acct-100" },
     toolDigest: DIGEST,
     audience: "ledger",
+    ctx: CTX_MCP,
     now: NOW,
   });
+}
+
+function bind(h: SignedHop) {
+  return {
+    expectedAudience: "ledger",
+    expectedCtx: CTX_MCP,
+    arguments: { account: "acct-100" },
+    presentation: h.presentation(),
+  };
 }
 
 function runPython(script: string, input?: unknown): string {
@@ -151,7 +165,11 @@ describe.skipIf(!pq)("ML-DSA-65 and composite (Node OpenSSL 3.5+)", () => {
       expect(c.subject_alg).toBe(alg);
       verifyCapcert(c, anchor, { now: NOW });
       const h = hop(caller, c, anchor);
-      expect(verifyHop(h, { anchor, now: NOW, nonceCache: new MemoryNonceStore() }).toolName).toBe("ledger_balance");
+      const v = verifyHop(h.token, { ...bind(h), anchor, now: NOW, nonceCache: new MemoryNonceStore() });
+      expect(v.toolName).toBe("ledger_balance");
+      expect(v.alg).toBe(alg);
+      // The token carries only the signature; the PQ subject key stays in the CapCert.
+      expect(h.token.length).toBeLessThan(DEFAULT_HEADER_BUDGET);
     }
   });
 
@@ -183,14 +201,24 @@ for cls in (MLDSA65Signer, MLDSA65Ed25519Signer):
         not_after=NOW + timedelta(hours=1), allowed_tools=["ledger_balance"], allowed_scopes=["ledger.read"],
         role=ROLE_CALLER, tool_digests={"ledger_balance": "ab" * 32})
     hop = sign_hop(private_key=caller, capcert=cert, anchor=anchor, tool_name="ledger_balance",
-        scopes=["ledger.read"], arguments={"account": "acct-100"}, tool_digest="ab" * 32, audience="ledger", now=NOW)
-    res.append({"issuer": public_key_b64u(issuer), "alg": cls.alg, "hop": hop})
+        scopes=["ledger.read"], arguments={"account": "acct-100"}, tool_digest="ab" * 32, audience="ledger",
+        ctx="mcp:tools/call", now=NOW)
+    res.append({"issuer": public_key_b64u(issuer), "alg": cls.alg, "hop": hop.token, "present": hop.presentation()})
 print(json.dumps(res))
 `);
-    const bundles = JSON.parse(out) as { issuer: string; alg: string; hop: Record<string, unknown> }[];
+    const bundles = JSON.parse(out) as { issuer: string; alg: string; hop: string; present: PresentationWire }[];
     for (const b of bundles) {
       const anchor = new TrustAnchor("caar-root", loadPublicKey(b.issuer, b.alg), 1);
-      const verified = verifyHop(b.hop, { anchor, now: NOW, nonceCache: new MemoryNonceStore() });
+      const verified = verifyHop(b.hop, {
+        anchor,
+        now: NOW,
+        nonceCache: new MemoryNonceStore(),
+        expectedAudience: "ledger",
+        expectedCtx: CTX_MCP,
+        arguments: { account: "acct-100" },
+        presentation: b.present,
+      });
+      expect(verified.alg).toBe(b.alg);
       expect(verified.toolName).toBe("ledger_balance");
     }
     // TypeScript issues; Python verifies.
@@ -208,10 +236,12 @@ from caar_mcp.hop import verify_hop
 from caar_mcp.keys import load_public_key
 data = json.load(sys.stdin)
 anchor = TrustAnchor("caar-root", load_public_key(data["issuer"], alg="ML-DSA-65-Ed25519"), epoch=1)
-v = verify_hop(data["hop"], anchor=anchor, now=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc), nonce_cache=NonceCache())
+v = verify_hop(data["hop"], anchor=anchor, now=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc), nonce_cache=NonceCache(),
+    expected_audience="ledger", expected_ctx="mcp:tools/call", arguments={"account": "acct-100"},
+    presentation=data["present"])
 print(v.tool_name)
 `,
-      { issuer: issuer.publicKeyB64u(), hop: h },
+      { issuer: issuer.publicKeyB64u(), hop: h.token, present: h.presentation() },
     );
     expect(py).toBe("ledger_balance");
   });
@@ -254,5 +284,16 @@ describe.skipIf(!slh)("SLH-DSA (Node OpenSSL 3.5+)", () => {
     expect(typed.subject_alg).toBe(ALG_SLHDSA_SHA2_128F);
     const untyped = cert(issuer, caller.publicKeyB64u());
     expect(untyped.subject_alg).toBeUndefined();
+  });
+
+  it("SLH-DSA subject hops verify over a body carrier but exceed the header budget", () => {
+    const issuer = generatePrivateKey();
+    const anchor = new TrustAnchor("caar-root", publicKeyOf(issuer), 1);
+    const caller = new PqSigner(null, null, ALG_SLHDSA_SHA2_128F);
+    const c = cert(issuer, caller.publicKeyB64u(), ALG_SLHDSA_SHA2_128F);
+    const h = hop(caller, c, anchor);
+    const v = verifyHop(h.token, { ...bind(h), anchor, now: NOW, nonceCache: new MemoryNonceStore() });
+    expect(v.alg).toBe(ALG_SLHDSA_SHA2_128F);
+    expect(h.token.length).toBeGreaterThan(DEFAULT_HEADER_BUDGET);
   });
 });

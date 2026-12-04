@@ -1,4 +1,4 @@
-import type { KeyObject } from "node:crypto";
+import { KeyObject } from "node:crypto";
 import {
   Ed25519Signer,
   ES256Signer,
@@ -66,6 +66,7 @@ export async function startFixture(options: {
   store?: Store;
   keys?: KeySet;
   maxTtlSeconds?: number;
+  allowPqSubjects?: boolean;
 } = {}): Promise<Fixture> {
   const { ed, p256, retired } = options.keys ?? makeKeys();
   const activeKeyId = options.activeKeyId ?? "ed-1";
@@ -104,6 +105,7 @@ export async function startFixture(options: {
     demoTools: options.demoTools === true,
     trustProxy: false,
     maxTtlSeconds: options.maxTtlSeconds ?? 86_400,
+    allowPqSubjects: options.allowPqSubjects === true,
     notBeforeSkewSeconds: 60,
     revocationListCap: 100,
     storeKind: "memory",
@@ -199,7 +201,7 @@ export interface IssueResult {
 export async function postIssue(
   url: string,
   apiKey: string,
-  subject: KeyObject,
+  subject: KeyObject | SyncSigner,
   fields: Record<string, unknown>,
   options: { idempotencyKey?: string; pop?: boolean; publicKey?: string } = {},
 ): Promise<IssueResult> {
@@ -210,7 +212,8 @@ export async function postIssue(
     allowed_tools: ["book.top"],
     ttl_seconds: 300,
     ...fields,
-    subject_public_key: options.publicKey ?? publicKeyB64u(subject),
+    subject_public_key:
+      options.publicKey ?? (subject instanceof KeyObject ? publicKeyB64u(subject) : publicKeyB64u(subject.publicKey())),
   };
   const raw = Buffer.from(JSON.stringify(payload));
   const headers: Record<string, string> = {
@@ -218,7 +221,8 @@ export async function postIssue(
     authorization: `Bearer ${apiKey}`,
   };
   if (options.pop !== false) {
-    headers["x-caar-pop"] = signBytes(subject, raw);
+    headers["x-caar-pop"] =
+      subject instanceof KeyObject ? signBytes(subject, raw) : Buffer.from(subject.signSync(raw)).toString("base64url");
   }
   if (options.idempotencyKey !== undefined) {
     headers["idempotency-key"] = options.idempotencyKey;

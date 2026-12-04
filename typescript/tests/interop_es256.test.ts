@@ -20,6 +20,7 @@ import {
   issueFunctionCapcert,
   loadPublicKey,
   publicKeyB64u,
+  CTX_FUNCTIONS,
   signHop,
   signReceipt,
   signToolManifest,
@@ -28,6 +29,7 @@ import {
   verifyReceipt,
   verifyToolManifest,
 } from "../src/index.js";
+import type { PresentationWire } from "../src/index.js";
 import { NOW, SCHEMA, ledgerBalance, window } from "./helpers.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -59,7 +61,7 @@ function pythonAvailable(): boolean {
     env: { ...process.env, PYTHONPATH: PY_SRC },
     encoding: "utf-8",
   });
-  return res.status === 0 && res.stdout.trim() === "0.5.0";
+  return res.status === 0 && res.stdout.trim() === "0.6.0";
 }
 
 const PY_SIGN = `
@@ -108,9 +110,13 @@ hop = sign_hop(
     private_key=caller, capcert=caller_cert, anchor=anchor, tool_name="ledger_balance",
     scopes=["ledger.read"], arguments={"account": "acct-100"},
     tool_digest=caller_cert["tool_digests"]["ledger_balance"], audience="py-ledger",
-    now=now, include_alg=True,
+    ctx="fn:call", now=now,
 )
-verified = verify_hop(hop, anchor=anchor, now=now, nonce_cache=__import__("caar_mcp").MemoryNonceStore(now=lambda: now), record_nonce=False)
+verified = verify_hop(
+    hop.token, anchor=anchor, now=now, nonce_cache=__import__("caar_mcp").MemoryNonceStore(now=lambda: now),
+    record_nonce=False, arguments={"account": "acct-100"}, expected_audience="py-ledger",
+    expected_ctx="fn:call", presentation=hop.presentation(),
+)
 result = {"content": [{"type": "text", "text": "1280.00"}], "isError": False}
 receipt = sign_receipt(
     private_key=server, server_subject_public_key=server_cert["subject_public_key"],
@@ -129,7 +135,8 @@ print(json.dumps({
     "server_cert": server_cert,
     "caller_cert": caller_cert,
     "manifest": manifest,
-    "hop": hop,
+    "hop": hop.token,
+    "present": hop.presentation(),
     "receipt": receipt,
     "result_digest": result_digest_from_wire(result),
     "ed_issuer_pub": public_key_b64u(ed),
@@ -144,7 +151,8 @@ describe.runIf(pythonAvailable())("ES256 and alg/key-id interop", () => {
       server_cert: Parameters<typeof verifyCapcert>[0];
       caller_cert: Parameters<typeof verifyCapcert>[0];
       manifest: Parameters<typeof verifyToolManifest>[0];
-      hop: Parameters<typeof verifyHop>[0];
+      hop: string;
+      present: PresentationWire;
       receipt: Parameters<typeof verifyReceipt>[0];
       result_digest: string;
       ed_issuer_pub: string;
@@ -161,12 +169,15 @@ describe.runIf(pythonAvailable())("ES256 and alg/key-id interop", () => {
       nonceCache: new MemoryNonceStore({ now: () => NOW }),
       arguments: { account: "acct-100" },
       expectedAudience: "py-ledger",
+      expectedCtx: CTX_FUNCTIONS,
+      presentation: bundle.present,
     });
+    expect(hop.alg).toBe("ES256");
     expect(hop.toolName).toBe("ledger_balance");
     verifyReceipt(bundle.receipt, {
       serverSubjectPublicKey: server.subject_public_key,
       serverCertId: server.cert_id,
-      hop: bundle.hop as never,
+      hop: bundle.hop,
       resultDigest: bundle.result_digest,
       now: NOW,
     });
@@ -230,15 +241,18 @@ describe.runIf(pythonAvailable())("ES256 and alg/key-id interop", () => {
       arguments: { account: "acct-100" },
       toolDigest: callerCert.tool_digests.ledger_balance,
       audience: "ts-ledger",
+      ctx: CTX_FUNCTIONS,
       now: NOW,
-      includeAlg: true,
     });
-    const verified = verifyHop(hop, {
+    const verified = verifyHop(hop.token, {
       anchor,
       now: NOW,
       nonceCache: new MemoryNonceStore({ now: () => NOW }),
       recordNonce: false,
       arguments: { account: "acct-100" },
+      expectedAudience: "ts-ledger",
+      expectedCtx: CTX_FUNCTIONS,
+      presentation: hop.presentation(),
     });
     const result = { content: [{ type: "text", text: "1280.00" }], isError: false };
     const receipt = signReceipt({
@@ -283,6 +297,7 @@ verify_capcert(bundle["caller_cert"], anchor, now, expected_role=ROLE_CALLER)
 hop = verify_hop(
     bundle["hop"], anchor=anchor, now=now, nonce_cache=MemoryNonceStore(now=lambda: now),
     arguments={"account": "acct-100"}, expected_audience="ts-ledger",
+    expected_ctx="fn:call", presentation=bundle["present"],
 )
 verify_receipt(
     bundle["receipt"], server_subject_public_key=server["subject_public_key"],
@@ -306,7 +321,8 @@ print(json.dumps({
           server_cert: serverCert,
           caller_cert: callerCert,
           manifest,
-          hop,
+          hop: hop.token,
+          present: hop.presentation(),
           receipt,
           result_digest: receipt.result_digest,
           ed_issuer_pub: publicKeyB64u(edKey),

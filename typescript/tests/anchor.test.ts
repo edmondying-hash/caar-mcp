@@ -51,7 +51,12 @@ import {
   verifyCapcert,
   verifyHop,
   verifyPublishedToolList,
+  ArtifactUnknown,
+  CTX_MCP,
+  buildPresentation,
+  capcertDigest,
 } from "../src/index.js";
+import { claimsOf, forge } from "./hopkit.js";
 import { Clock, NOW, SCHEMA, callCounts, ledgerBalance, resetCalls, resign, window } from "./helpers.js";
 
 function grant(
@@ -266,30 +271,37 @@ describe("trust-anchor backends", () => {
         arguments: { account: "acct-100" },
         toolDigest: digest,
         audience: "ledger-server",
+        ctx: CTX_MCP,
         now: NOW,
         backingCapcerts: backing,
       });
     expect(() => sign(null)).toThrow(AnchorNotAccepted);
     const hop = sign([chainCert]);
-    expect(hop.backing_capcerts).toBeDefined();
-    const verified = verifyHop(hop, {
+    expect(claimsOf(hop.token).bck).toEqual([capcertDigest(chainCert)]);
+    const bind = {
       anchor: registry,
       now: NOW,
-      nonceCache: new MemoryNonceStore({ now: () => NOW }),
       recordNonce: false,
-    });
+      expectedAudience: "ledger-server",
+      expectedCtx: CTX_MCP,
+      arguments: { account: "acct-100" },
+      presentation: hop.presentation(),
+    };
+    const verified = verifyHop(hop.token, { ...bind, nonceCache: new MemoryNonceStore({ now: () => NOW }) });
     expect(verified.toolName).toBe("ledger_balance");
-    const stripped = { ...hop } as Record<string, unknown>;
-    delete stripped.backing_capcerts;
-    const resigned = resign(stripped, caller, "hop_signature");
+    // Dropping bck and re-signing with the subject key leaves only the TEN cert: refused.
+    const stripped = forge(hop.token, caller, { bck: undefined });
     expect(() =>
-      verifyHop(resigned, {
-        anchor: registry,
-        now: NOW,
-        nonceCache: new MemoryNonceStore({ now: () => NOW }),
-        recordNonce: false,
-      }),
+      verifyHop(stripped, { ...bind, nonceCache: new MemoryNonceStore({ now: () => NOW }) }),
     ).toThrow(AnchorNotAccepted);
+    // Without the backing cert in the presentation, the reference is unknown.
+    expect(() =>
+      verifyHop(hop.token, {
+        ...bind,
+        presentation: buildPresentation([tenCert]),
+        nonceCache: new MemoryNonceStore({ now: () => NOW }),
+      }),
+    ).toThrow(ArtifactUnknown);
   });
 
   it("binds a TEN CapCert to the party that owns the signing key", () => {

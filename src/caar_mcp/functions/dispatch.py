@@ -1,11 +1,11 @@
 """Signed function calls.
 
 A model returns a function name and JSON arguments. This module does not
-treat that output as authority. The caller runtime signs a ``caar.hop/v0``
-envelope over the parsed arguments. ``FunctionVerifier`` checks that hop
+treat that output as authority. The caller runtime signs a ``caar.hop/v1``
+token over the parsed arguments (``ctx = "fn:call"``). ``FunctionVerifier`` checks that hop
 under the caller CapCert, then checks freshness, replay, scope, and the live
 function digest, and only then calls the registered function. The response
-carries a ``caar.receipt/v0`` signed by the server subject key.
+carries a ``caar.receipt/v1`` signed by the server subject key.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from caar_mcp.capcert import (
     verify_capcert,
 )
 from caar_mcp.errors import (
+    ArtifactUnknown,
     CaarError,
     CapCertKeyMismatch,
     Malformed,
@@ -45,19 +46,22 @@ from caar_mcp.functions.manifest import (
 )
 from caar_mcp.functions.registry import FunctionRegistry
 from caar_mcp.hop import (
+    CTX_FUNCTIONS,
     DEFAULT_FUTURE_SKEW,
     VerifiedHop,
     args_digest,
+    decode_token,
     sign_hop,
     verify_hop,
 )
+from caar_mcp.present import ArtifactCache
 from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
 from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, NonceCache, NonceStore
 from caar_mcp.receipt import result_digest_from_wire, sign_receipt, verify_receipt
 from caar_mcp.signer import as_signer
 from caar_mcp.timeutil import utc_now
 
-FUNCTIONS_VERSION = "caar.functions/v0"
+FUNCTIONS_VERSION = "caar.functions/v1"
 NowFn = Callable[[], datetime]
 
 
@@ -131,8 +135,10 @@ class FunctionCaller:
         revoked: set[str] | None = None,
         backing_capcerts: list[dict[str, Any]] | None = None,
         server_backing_capcerts: list[dict[str, Any]] | None = None,
+        present: bool = True,
     ) -> None:
         as_signer(private_key)
+        self._present = bool(present)
         coerce_registry(anchor)
         self._private_key = private_key
         self._capcert = capcert
@@ -202,16 +208,20 @@ class FunctionCaller:
             now=now,
             ttl=self._hop_ttl,
             audience=server["subject_id"],
+            ctx=CTX_FUNCTIONS,
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
             backing_capcerts=self._backing or None,
         )
-        return {
+        request: dict[str, Any] = {
             "v": FUNCTIONS_VERSION,
             "name": name,
             "arguments": arguments,
-            "hop": hop,
+            "hop": hop.token,
         }
+        if self._present:
+            request["present"] = hop.presentation()
+        return request
 
     def sign_model_call(self, model_call: dict[str, Any], *, scopes: list[str]) -> dict[str, Any]:
         """Parse an OpenAI or Anthropic tool call, then :meth:`sign_call`."""
@@ -242,9 +252,9 @@ class FunctionCaller:
                     raise ReceiptInvalid("server backing CapCerts do not match the pinned certs")
         hop = request.get("hop") if isinstance(request, dict) else None
         arguments = request.get("arguments") if isinstance(request, dict) else None
-        if not isinstance(hop, dict) or not isinstance(arguments, dict):
+        if not isinstance(hop, str) or not isinstance(arguments, dict):
             raise Malformed("function request is missing the signed hop or arguments")
-        if response.get("name") != hop.get("tool_name"):
+        if response.get("name") != decode_token(hop)[0]["tool"]:
             raise ReceiptInvalid("function name does not match the hop")
         is_error = response.get("is_error")
         if not isinstance(is_error, bool):
@@ -294,6 +304,7 @@ class FunctionVerifier:
         freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
         revoked: set[str] | None = None,
         server_backing_capcerts: list[dict[str, Any]] | None = None,
+        artifact_cache: ArtifactCache | None = None,
     ) -> None:
         if not isinstance(registry, FunctionRegistry):
             raise Malformed("registry must be a FunctionRegistry")
@@ -305,6 +316,7 @@ class FunctionVerifier:
         self.server_capcert = server_capcert
         self.server_backing_capcerts = list(server_backing_capcerts or [])
         self.nonce_store = nonce_store if nonce_store is not None else NonceCache()
+        self.artifact_cache = artifact_cache if artifact_cache is not None else ArtifactCache()
         self._now = now or utc_now
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
@@ -332,7 +344,7 @@ class FunctionVerifier:
         code, missing scope) has already consumed that nonce. The function does
         not run.
         """
-        name, arguments, hop = _request_parts(request)
+        name, arguments, hop, present = _request_parts(request)
         now = self._now()
         verified = verify_hop(
             hop,
@@ -340,6 +352,9 @@ class FunctionVerifier:
             now=now,
             nonce_cache=self.nonce_store,
             arguments=arguments,
+            presentation=present,
+            cache=self.artifact_cache,
+            expected_ctx=CTX_FUNCTIONS,
             expected_audience=self._server_subject_id,
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
@@ -398,12 +413,15 @@ class FunctionVerifier:
                 raise Malformed("function request must be an object")
             return self.dispatch(request)
         except CaarError as exc:
-            return {
+            refused: dict[str, Any] = {
                 "v": FUNCTIONS_VERSION,
                 "ok": False,
                 "caar_code": exc.code,
                 "message": str(exc),
             }
+            if isinstance(exc, ArtifactUnknown):
+                refused["missing"] = list(exc.missing)
+            return refused
 
     def publish_manifest(
         self,
@@ -528,13 +546,13 @@ class FunctionVerifier:
         return fn
 
 
-def _request_parts(request: object) -> tuple[str, dict[str, Any], dict[str, Any]]:
+def _request_parts(request: object) -> tuple[str, dict[str, Any], str, dict[str, Any] | None]:
     if not isinstance(request, dict):
         raise Malformed("function request must be an object")
     if request.get("v") != FUNCTIONS_VERSION:
         raise Malformed("unsupported function request version")
-    if set(request) != {"v", "name", "arguments", "hop"}:
-        raise Malformed("function request has unknown fields")
+    if not {"v", "name", "arguments", "hop"} <= set(request) <= {"v", "name", "arguments", "hop", "present"}:
+        raise Malformed("function request has unknown or missing fields")
     name = request.get("name")
     arguments = request.get("arguments")
     hop = request.get("hop")
@@ -542,11 +560,14 @@ def _request_parts(request: object) -> tuple[str, dict[str, Any], dict[str, Any]
         raise Malformed("function name must be a non-empty string")
     if not isinstance(arguments, dict) or any(not isinstance(key, str) for key in arguments):
         raise Malformed("function arguments must be a JSON object")
-    if not isinstance(hop, dict):
-        raise Malformed("function hop must be an object")
-    if hop.get("tool_name") != name:
+    if not isinstance(hop, str):
+        raise Malformed("function hop must be a token string")
+    if decode_token(hop)[0]["tool"] != name:
         raise ScopeViolation("function name does not match the signed hop")
-    return name, arguments, hop
+    present = request.get("present")
+    if present is not None and not isinstance(present, dict):
+        raise Malformed("function present must be an object")
+    return name, arguments, hop, present
 
 
 def _require_call(name: object, arguments: object) -> None:

@@ -31,6 +31,7 @@ import {
   verifyHop,
   verifyReceipt,
   verifyToolManifest,
+  CTX_MCP,
 } from "../src/index.js";
 import { P256_ORDER, b64uDecode, b64uEncode } from "../src/keys.js";
 import { NOW, SCHEMA, ledgerBalance, resign, window } from "./helpers.js";
@@ -132,18 +133,21 @@ describe("ES256 wire format", () => {
       arguments: { account: "acct-100" },
       toolDigest: callerCert.tool_digests.ledger_balance,
       audience: "ledger",
+      ctx: CTX_MCP,
       now: NOW,
-      includeAlg: true,
     });
-    expect(hop.alg).toBe("ES256");
+    expect(hop.claims.alg).toBe("ES256");
     expect(callerCert.subject_alg).toBe("ES256");
-    const verified = verifyHop(hop, {
+    const verified = verifyHop(hop.token, {
       anchor,
       now: NOW,
       nonceCache: new MemoryNonceStore({ now: () => NOW }),
       arguments: { account: "acct-100" },
       expectedAudience: "ledger",
+      expectedCtx: CTX_MCP,
+      presentation: hop.presentation(),
     });
+    expect(verified.alg).toBe("ES256");
     const result = { content: [{ type: "text", text: "1280.00" }], isError: false };
     const receipt = signReceipt({
       privateKey: server,
@@ -284,32 +288,30 @@ describe("ES256 wire format", () => {
       arguments: { account: "acct-100" },
       toolDigest: "ab".repeat(32),
       audience: "ledger",
+      ctx: CTX_MCP,
       now: NOW,
-      hopId: "hop-1",
       nonce: "a".repeat(22),
     });
-    verifyHop(hop, {
+    const bind = {
       anchor,
       now: NOW,
-      nonceCache: new MemoryNonceStore({ now: () => NOW }),
       recordNonce: false,
-    });
-    const raw = b64uDecode(hop.hop_signature, "signature");
-    const high = P256_ORDER - BigInt(`0x${raw.subarray(32).toString("hex")}`);
-    const malleable = {
-      ...hop,
-      hop_signature: b64uEncode(
-        Buffer.concat([raw.subarray(0, 32), Buffer.from(high.toString(16).padStart(64, "0"), "hex")]),
-      ),
+      expectedAudience: "ledger",
+      expectedCtx: CTX_MCP,
+      arguments: { account: "acct-100" },
+      presentation: hop.presentation(),
     };
-    expect(() =>
-      verifyHop(malleable, {
-        anchor,
-        now: NOW,
-        nonceCache: new MemoryNonceStore({ now: () => NOW }),
-        recordNonce: false,
-      }),
-    ).toThrow(HopSignatureInvalid);
+    verifyHop(hop.token, { ...bind, nonceCache: new MemoryNonceStore({ now: () => NOW }) });
+    const [head, sig] = hop.token.split(".");
+    const raw = b64uDecode(sig, "signature");
+    expect(raw).toHaveLength(64);
+    const high = P256_ORDER - BigInt(`0x${raw.subarray(32).toString("hex")}`);
+    const malleable = `${head}.${b64uEncode(
+      Buffer.concat([raw.subarray(0, 32), Buffer.from(high.toString(16).padStart(64, "0"), "hex")]),
+    )}`;
+    expect(() => verifyHop(malleable, { ...bind, nonceCache: new MemoryNonceStore({ now: () => NOW }) })).toThrow(
+      HopSignatureInvalid,
+    );
   });
 
   it("still verifies an EdDSA object with no alg", () => {

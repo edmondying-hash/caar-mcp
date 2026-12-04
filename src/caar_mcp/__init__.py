@@ -27,8 +27,32 @@ from caar_mcp.capcert import (
     load_revocation_list,
     verify_capcert,
 )
-from caar_mcp.errors import AlgMismatch, UnknownKeyId, UnsupportedAlg
-from caar_mcp.hop import VerifiedHop, args_digest, sign_hop, sign_hop_async, verify_hop, verify_hop_async
+from caar_mcp.errors import AlgMismatch, ArtifactUnknown, UnknownKeyId, UnsupportedAlg
+from caar_mcp.hop import (
+    CTX_FUNCTIONS,
+    CTX_MCP,
+    HOP_VERSION,
+    SignedHop,
+    VerifiedHop,
+    accept_presentation,
+    args_digest,
+    decode_token,
+    http_ctx,
+    sign_hop,
+    sign_hop_async,
+    verify_hop,
+    verify_hop_async,
+)
+from caar_mcp.present import (
+    PRESENT_HEADER,
+    PRESENT_VERSION,
+    ArtifactCache,
+    build_presentation,
+    capcert_digest,
+    decode_present_header,
+    encode_present_header,
+    token_digest,
+)
 from caar_mcp.keys import (
     ALG_EDDSA,
     ALG_ES256,
@@ -63,7 +87,7 @@ from caar_mcp.signer import ES256Signer, Ed25519Signer, MLDSA65Ed25519Signer, ML
 from caar_mcp.transport import (
     HOP_HEADER,
     decode_hop_header,
-    encode_hop_header,
+    request_headers,
     sign_request_hop,
     verify_request_hop,
     verify_request_hop_async,
@@ -130,12 +154,28 @@ __all__ = [
     "UnsupportedAlg",
     "VALID_ROLES",
     "VerifiedHop",
+    "SignedHop",
+    "ArtifactCache",
+    "ArtifactUnknown",
+    "CTX_FUNCTIONS",
+    "CTX_MCP",
+    "HOP_VERSION",
+    "PRESENT_HEADER",
+    "PRESENT_VERSION",
+    "accept_presentation",
+    "build_presentation",
+    "capcert_digest",
+    "decode_present_header",
+    "decode_token",
+    "encode_present_header",
+    "http_ctx",
+    "request_headers",
+    "token_digest",
     "args_digest",
     "attested_function",
     "caar_server_middleware",
     "canonicalize",
     "decode_hop_header",
-    "encode_hop_header",
     "generate_es256_private_key",
     "generate_private_key",
     "issue_capcert",
@@ -168,4 +208,4 @@ __all__ = [
     "write_issuer_keypair",
 ]
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

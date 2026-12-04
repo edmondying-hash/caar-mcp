@@ -1,6 +1,6 @@
 # CAAR-MCP (TypeScript)
 
-Wire-compatible TypeScript implementation of **CAAR-MCP v0.5.0** (CapCert, signed hops, receipts, MCP middleware, plain LLM function calling, `caar.tool-manifest/v0` signed manifests, pluggable trust-anchor backends, Ed25519 and ES256 signers, and async nonce stores).
+Wire-compatible TypeScript implementation of **CAAR-MCP 0.6.0** (CapCert, compact `caar.hop/v1` hop tokens with by-digest CapCert and parent references, `ArtifactCache`, receipts, MCP middleware, plain LLM function calling, `caar.tool-manifest/v0` signed manifests, pluggable trust-anchor backends, Ed25519 and ES256 signers, and async nonce stores).
 
 Optional post-quantum algorithms (`ML-DSA-65`, `ML-DSA-65-Ed25519`, `SLH-DSA-SHA2-128s`, `SLH-DSA-SHA2-128f`) use `node:crypto` only and need Node 24.7 or later; on older Node they fail closed with `unsupported_alg`. See `PqSigner`, `pqSupported()` and [../docs/pq/POST-QUANTUM.md](../docs/pq/POST-QUANTUM.md).
 
@@ -39,9 +39,9 @@ Every wire document matches the Python implementation, including `anchor`, `issu
 
 ### Algorithms
 
-`Signer` is `{ keyId: string; alg: "EdDSA" | "ES256"; sign(bytes: Uint8Array): Promise<Uint8Array> }`. An empty `keyId` is omitted from the document. Absent `alg` means EdDSA. A P-256 key requires explicit `ES256`. The public key is the 65-byte uncompressed point `0x04 || X || Y`. The signature is 64-byte JOSE `r || s` with low-S. `issuer_key_id` selects one registered key of the issuing party. `subject_alg` names the subject key. Receipts use `server_key_id`. Manifests use `signer_key_id`. Hops carry `alg` only.
+`Signer` is `{ keyId: string; alg: "EdDSA" | "ES256"; sign(bytes: Uint8Array): Promise<Uint8Array> }`. An empty `keyId` is omitted from the document. Absent `alg` means EdDSA. A P-256 key requires explicit `ES256`. The public key is the 65-byte uncompressed point `0x04 || X || Y`. The signature is 64-byte JOSE `r || s` with low-S. `issuer_key_id` selects one registered key of the issuing party. `subject_alg` names the subject key. Receipts use `server_key_id`. Manifests use `signer_key_id`. Hops carry `alg` only (required in `caar.hop/v1`).
 
-`AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` return Promises from `checkAndRecord`. `verifyHopAsync` uses them. The sync stores are unchanged. `X-CAAR-Hop` is the REST header form (`encodeHopHeader` / `verifyRequestHop`).
+`AsyncMemoryNonceStore` and `AsyncSqliteNonceStore` return Promises from `checkAndRecord`. `verifyHopAsync` uses them. The sync stores are unchanged. `X-CAAR-Hop` is the REST header form: the token itself (`signRequestHop({method, target, ...})`, `requestHeaders(hop, {present})`, `verifyRequestHop(token, {presentHeader, cache, ...})`). `X-CAAR-Present` carries the CapCerts on a cold call; `acceptPresentation` is the preflight for presentations too large for a header.
 
 ### Note on JavaScript Tool Binding
 

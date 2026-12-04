@@ -14,7 +14,10 @@ import {
   issueCapcert,
   publicKeyB64u,
   publicKeyOf,
+  decodeHopHeader,
+  META_VERSION,
 } from "../src/index.js";
+import { forge } from "./hopkit.js";
 import {
   Clock,
   McpHarness,
@@ -22,7 +25,6 @@ import {
   callCounts,
   evilBalance,
   ledgerBalance,
-  resign,
   window,
 } from "./helpers.js";
 
@@ -142,21 +144,16 @@ describe("MCP server & client middleware over @modelcontextprotocol/sdk", () => 
         "args_digest_mismatch",
       );
 
-      // Unbound envelope key refused
+      // A hop re-signed by a key other than the CapCert subject is refused
       const attacker = generatePrivateKey();
-      const forgedHop = resign(
-        meta2.caar.hop as unknown as Record<string, unknown>,
-        attacker,
-        "hop_signature",
-        { signer_public_key: publicKeyB64u(attacker) },
-      );
+      const forgedHop = forge(meta2.caar.hop, attacker);
       await expectCaarMcpError(
         client.callTool({
           name: "ledger_balance",
           arguments: { account: "acct-100" },
-          _meta: { caar: { v: "caar.mcp/v0", hop: forgedHop } },
+          _meta: { caar: { v: META_VERSION, hop: forgedHop, present: meta2.caar.present } },
         }),
-        "capcert_key_mismatch",
+        "hop_signature_invalid",
       );
 
       // Missing attestation refused
@@ -290,7 +287,7 @@ describe("MCP server & client middleware over @modelcontextprotocol/sdk", () => 
       arguments: { account: "acct-100" },
       scopes: ["ledger.read"],
     });
-    expect(metaForA.caar.hop.audience).toBe("server-a");
+    expect(decodeHopHeader(metaForA.caar.hop).aud).toBe("server-a");
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "client-1", version: "0.4.0" });
@@ -309,5 +306,74 @@ describe("MCP server & client middleware over @modelcontextprotocol/sdk", () => 
       await client.close();
       await serverB.close();
     }
+  });
+  it("accepts token-only _meta once the server cache is warm and lists what a cold server lacks", async () => {
+    const h = new McpHarness();
+    const bare = h.clientMw.buildMeta({
+      toolName: "ledger_balance",
+      arguments: { account: "acct-100" },
+      scopes: ["ledger.read"],
+      present: false,
+    });
+    expect(Object.keys(bare.caar).sort()).toEqual(["hop", "v"]);
+    await h.withClient(async (client) => {
+      let caught: unknown = null;
+      try {
+        await client.callTool({ name: "ledger_balance", arguments: { account: "acct-100" }, _meta: bare });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(McpError);
+      const data = (caught as McpError).data as { caar_code: string; missing: string[] };
+      expect(data.caar_code).toBe("artifact_unknown");
+      expect(data.missing[0].startsWith("capcert:")).toBe(true);
+      expect(callCounts.balance).toBe(0);
+      await h.clientMw.callTool(client, "ledger_balance", { account: "acct-100" }, { scopes: ["ledger.read"] });
+      const again = h.clientMw.buildMeta({
+        toolName: "ledger_balance",
+        arguments: { account: "acct-100" },
+        scopes: ["ledger.read"],
+        present: false,
+      });
+      const result = await client.callTool({ name: "ledger_balance", arguments: { account: "acct-100" }, _meta: again });
+      h.clientMw.verifyResult(result as never, again.caar.hop);
+    });
+    expect(callCounts.balance).toBe(2);
+  });
+
+  it("refuses unknown _meta.caar fields and object hops", async () => {
+    const h = new McpHarness();
+    const meta = h.clientMw.buildMeta({
+      toolName: "ledger_balance",
+      arguments: { account: "acct-100" },
+      scopes: ["ledger.read"],
+    });
+    await h.withClient(async (client) => {
+      await expectCaarMcpError(
+        client.callTool({
+          name: "ledger_balance",
+          arguments: { account: "acct-100" },
+          _meta: { caar: { ...meta.caar, hop_id: "x" } },
+        }),
+        "malformed",
+      );
+      await expectCaarMcpError(
+        client.callTool({
+          name: "ledger_balance",
+          arguments: { account: "acct-100" },
+          _meta: { caar: { ...meta.caar, hop: decodeHopHeader(meta.caar.hop) } },
+        }),
+        "malformed",
+      );
+      await expectCaarMcpError(
+        client.callTool({
+          name: "ledger_balance",
+          arguments: { account: "acct-100" },
+          _meta: { caar: { ...meta.caar, v: "caar.mcp/v0" } },
+        }),
+        "malformed",
+      );
+    });
+    expect(callCounts.balance).toBe(0);
   });
 });

@@ -1,4 +1,4 @@
-# Function calling (v0.5)
+# Function calling (0.6.0)
 
 Plain LLM function calling, with no MCP session. A process registers Python functions, an issuer pins each function's binding digest in a CapCert, and three checks use that pin:
 
@@ -97,39 +97,44 @@ Anthropic tool use. `input` is already an object.
 
 ## Call wire
 
-Request `caar.functions/v0`. The hop is `caar.hop/v0`, the same envelope MCP uses. `tool_name` is the function name. `audience` is the target server CapCert's `subject_id` (checked by `FunctionVerifier.dispatch`, raising `audience_mismatch` on cross-server replays). `tool_digest` is the CapCert pin, copied from the server cert, not recomputed from a function the caller might have swapped. `args_digest` is SHA-256 of the JCS encoding of `arguments`.
+Request `caar.functions/v1`. The hop is a `caar.hop/v1` token, the same format MCP uses, with `ctx = "fn:call"`. `tool` is the function name. `aud` is the target server CapCert's `subject_id` (checked by `FunctionVerifier.dispatch`, raising `audience_mismatch` on cross-server replays). `tdg` is the CapCert pin, copied from the server cert, not recomputed from a function the caller might have swapped. `adg` is SHA-256 of the JCS encoding of `arguments`. `present` carries the caller CapCert by value; it may be omitted once the verifier has cached it (`FunctionCaller(present=False)`).
 
 ```json
 {
-  "v": "caar.functions/v0",
+  "v": "caar.functions/v1",
   "name": "ledger_balance",
   "arguments": {"account": "acct-100"},
-  "hop": {
-    "v": "caar.hop/v0",
-    "hop_id": "...",
-    "nonce": "...",
-    "issued_at": "2026-11-28T12:00:00Z",
-    "expires_at": "2026-11-28T12:01:00Z",
-    "capcert": {},
-    "tool_name": "ledger_balance",
-    "scopes": ["ledger.read"],
-    "audience": "ledger-server",
-    "args_digest": "<sha256 hex>",
-    "tool_digest": "<sha256 hex>",
-    "downstream": null,
-    "parent_hop": null,
-    "hop_signature": "<base64url>"
-  }
+  "hop": "<base64url claims>.<base64url signature>",
+  "present": {"v": "caar.present/v1", "capcerts": [{}]}
 }
 ```
 
-`hop_signature` covers the RFC 8785 bytes of the hop with that field removed. Verification uses the caller CapCert subject key. Absent `alg` means EdDSA. A P-256 subject requires `alg` and CapCert `subject_alg` of `ES256`. `issuer_key_id` selects one registered key of the issuing party. A `signer_public_key` on the hop is not the verification key.
+The decoded claims of that token:
 
-REST clients send the same hop in the `X-CAAR-Hop` header (base64url of those JCS bytes). `args_digest` is then SHA-256 of the raw request body. `verify_request_hop` checks the header, CapCert chain, nonce, audience, and that body hash without MCP `_meta`.
+```json
+{
+  "adg": "<sha256 hex>",
+  "alg": "EdDSA",
+  "aud": "ledger-server",
+  "cap": "<sha256 hex of JCS(caller CapCert)>",
+  "ctx": "fn:call",
+  "exp": 1795867260,
+  "iat": 1795867200,
+  "jti": "<22+ base64url chars>",
+  "scp": ["ledger.read"],
+  "tdg": "<sha256 hex>",
+  "tool": "ledger_balance",
+  "v": "caar.hop/v1"
+}
+```
+
+The signature covers `"caar.hop/v1" || 0x00 || claims_bytes`, where `claims_bytes` must be the exact RFC 8785 encoding. Verification uses the subject key of the CapCert whose digest is `cap`; the token carries no key. `alg` is required and must match that key (a P-256 subject requires `ES256` and CapCert `subject_alg` `ES256`). `issuer_key_id` selects one registered key of the issuing party.
+
+REST clients send the token in the `X-CAAR-Hop` header with `ctx = "http:<METHOD> <target>"`, plus `X-CAAR-Present` on a cold call. `adg` is then SHA-256 of the raw request body. `verify_request_hop` checks the token, CapCert chain, nonce, audience, method, target, and that body hash without MCP `_meta`.
 
 `FunctionVerifier.dispatch` then:
 
-1. Verifies the hop: strict top-level field allowlist, signature, caller CapCert under the trust anchor (with `expected_role="caller"`), `issued_at` not older than 300 seconds (`stale`) and not more than 30 seconds ahead (`future`), hop expiry, `audience == server["subject_id"]` (`audience_mismatch`), scopes subset of the caller cert, and `arguments` matching `args_digest`. The nonce is recorded here (`replay` on a second use), after verifying `nonce_store.window >= freshness_window`. `SqliteNonceStore` survives a new process on the same file. `NonceCache` does not.
+1. Verifies the hop: strict token encoding and claim allowlist, CapCert by digest from `present` or the verifier's artifact cache (`artifact_unknown` with `missing` otherwise, before the nonce is touched), caller CapCert under the trust anchor (with `expected_role="caller"`), `alg`, signature, `iat` not older than 300 seconds (`stale`) and not more than 30 seconds ahead (`future`), hop expiry, `aud == server["subject_id"]` (`audience_mismatch`), `ctx == "fn:call"`, scopes subset of the caller cert, and `arguments` matching `adg`. The nonce is recorded here (`replay` on a second use), after verifying `nonce_store.window >= freshness_window`. `SqliteNonceStore` survives a new process on the same file. `NonceCache` does not.
 2. Requires the function to be registered. A certified name with no callable is `scope_violation`.
 3. Requires the function's scopes to be present on the hop. A hop that only carries `ledger.write` for a function that requires `ledger.read` is `scope_violation`. The function does not run.
 4. Recomputes the binding digest from the registered name, description, schema, and callable. A mismatch with the server pin, the published manifest (verified with `check_expiry=False` while `server_capcert` stays fully verified), or the hop's `tool_digest` is `tool_poisoned`. This is the code-swap check. It still runs if an earlier listing check saw the original function or if the 1-hour manifest TTL has elapsed.
@@ -139,7 +144,7 @@ A hop that verifies and is then refused has consumed its nonce. Sign a new hop. 
 
 ## Receipt and response
 
-The receipt is `caar.receipt/v0`. `result_digest` is SHA-256 of the JCS encoding of `caar.result/v0`:
+The receipt is `caar.receipt/v1`. It binds the call by `hop`, the SHA-256 of the token, plus `tool_name`, `tool_digest`, and `args_digest`. `result_digest` is SHA-256 of the JCS encoding of `caar.result/v0`:
 
 * `content`: one text block. Strings are used as-is. Any other return value must be an RFC 8785 value; the text is its JCS encoding.
 * `is_error`: false for a normal return.
@@ -150,7 +155,7 @@ Success response:
 
 ```json
 {
-  "v": "caar.functions/v0",
+  "v": "caar.functions/v1",
   "ok": true,
   "name": "ledger_balance",
   "result": "1280.00",
@@ -166,12 +171,14 @@ Success response:
 
 ```json
 {
-  "v": "caar.functions/v0",
+  "v": "caar.functions/v1",
   "ok": false,
   "caar_code": "tool_poisoned",
   "message": "live function does not match the server CapCert binding digest"
 }
 ```
+
+An `artifact_unknown` refusal adds `"missing": ["capcert:<sha256 hex>"]`. Resend with `present`; the `jti` was not spent.
 
 `dispatch` raises instead. Use `dispatch` in process. Use `handle_request` at a boundary.
 

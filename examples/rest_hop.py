@@ -1,7 +1,9 @@
 """REST hop, not MCP.
 
-The hop is the ``X-CAAR-Hop`` header: base64url of the RFC 8785 hop bytes.
-``args_digest`` is SHA-256 of the raw request body.
+The hop is the ``X-CAAR-Hop`` header: the compact v1 token. ``adg`` is SHA-256
+of the raw request body and ``ctx`` binds the method and path. The first call
+also sends ``X-CAAR-Present``; after that the server's ArtifactCache resolves
+the CapCert by digest and the token alone is enough.
 
     PYTHONPATH=src python examples/rest_hop.py
 """
@@ -12,9 +14,11 @@ from datetime import datetime, timedelta, timezone
 
 from caar_mcp import (
     HOP_HEADER,
+    PRESENT_HEADER,
     ROLE_CALLER,
+    ArtifactCache,
     TrustAnchor,
-    encode_hop_header,
+    request_headers,
     generate_private_key,
     issue_capcert,
     public_key_b64u,
@@ -53,19 +57,46 @@ def main() -> None:
         body=body,
         tool_digest="ab" * 32,
         audience="ledger",
+        method="POST",
+        target="/v1/balance",
         now=NOW,
     )
-    header = encode_hop_header(hop)
-    verified = verify_request_hop(
-        header,
-        body=body,
+    cache = ArtifactCache()
+    nonces = MemoryNonceStore(now=lambda: NOW)
+
+    def serve(headers: dict[str, str]):
+        return verify_request_hop(
+            headers[HOP_HEADER],
+            present_header=headers.get(PRESENT_HEADER),
+            body=body,
+            method="POST",
+            target="/v1/balance",
+            anchor=anchor,
+            nonce_cache=nonces,
+            cache=cache,
+            expected_audience="ledger",
+            now=NOW,
+        )
+
+    first = request_headers(hop, present=True)
+    verified = serve(first)
+    print(f"{HOP_HEADER}: {first[HOP_HEADER][:48]}... ({len(first[HOP_HEADER])} bytes)")
+    print(f"{PRESENT_HEADER}: {len(first.get(PRESENT_HEADER, ''))} bytes on the first call")
+    second = sign_request_hop(
+        private_key=caller,
+        capcert=cert,
         anchor=anchor,
-        nonce_cache=MemoryNonceStore(now=lambda: NOW),
-        expected_audience="ledger",
+        tool_name="ledger_balance",
+        scopes=["ledger.read"],
+        body=body,
+        tool_digest="ab" * 32,
+        audience="ledger",
+        method="POST",
+        target="/v1/balance",
         now=NOW,
     )
-    print(f"{HOP_HEADER}: {header[:48]}...")
-    print(f"verified {verified.tool_name} for {len(body)} body bytes")
+    serve(request_headers(second))
+    print(f"verified {verified.tool_name} for {len(body)} body bytes; second call sent only {HOP_HEADER}")
 
 
 if __name__ == "__main__":

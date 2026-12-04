@@ -9,7 +9,7 @@
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
-import { CaarError, verifyBytes, loadPublicKey } from "caar-mcp";
+import { ArtifactUnknown, CaarError, MAX_TOKEN_CHARS, verifyBytes, loadPublicKey } from "caar-mcp";
 import { apiKeyMatches, bearerToken, generateApiKey, hashApiKey } from "./api-key.js";
 import { SERVICE_NAME } from "./config.js";
 import { ConfigError, HttpError, clientErrorBody } from "./http-error.js";
@@ -87,7 +87,13 @@ function mapError(err: unknown): { status: number; body: (requestId: string) => 
     const message = err.message.replace(/[\u0000-\u001f]/g, " ").slice(0, 200);
     return {
       status,
-      body: (requestId) => ({ ok: false, error: err.code, message, request_id: requestId }),
+      body: (requestId) => ({
+        ok: false,
+        error: err.code,
+        message,
+        ...(err instanceof ArtifactUnknown ? { missing: [...err.missing] } : {}),
+        request_id: requestId,
+      }),
     };
   }
   if (err instanceof ConfigError) {
@@ -262,13 +268,26 @@ function singleHeader(req: http.IncomingMessage, name: string): string | undefin
   return value;
 }
 
+/**
+ * Longest base64url `X-CAAR-Pop` per subject alg. Classical signatures are at
+ * most 64 bytes; ML-DSA-65 (3309 B), the hybrid (3373 B) and SLH-DSA-SHA2-128s
+ * (7856 B) need more. The cap follows the declared alg, so a classical subject
+ * still cannot send a large header.
+ */
+const POP_MAX_CHARS: Readonly<Record<string, number>> = {
+  "ML-DSA-65": 4_412,
+  "ML-DSA-65-Ed25519": 4_498,
+  "SLH-DSA-SHA2-128s": 10_475,
+};
+
 function verifyPop(
   subjectPublicKey: string,
   subjectAlg: string | null,
   header: string | undefined,
   body: Buffer,
 ): void {
-  if (header === undefined || header.length === 0 || header.length > 512) {
+  const maxChars = (subjectAlg !== null ? POP_MAX_CHARS[subjectAlg] : undefined) ?? 512;
+  if (header === undefined || header.length === 0 || header.length > maxChars) {
     throw new HttpError(401, "pop_invalid", "subject proof of possession is missing or invalid");
   }
   try {
@@ -335,7 +354,7 @@ async function handle(
     sendJson(res, 200, {
       service: SERVICE_NAME,
       version: runtime.serviceVersion,
-      caar: "0.5.0",
+      caar: "0.6.0",
       mode: runtime.mode,
       party_id: runtime.partyId,
       epoch: runtime.epoch,
@@ -343,13 +362,15 @@ async function handle(
       issuer_alg: runtime.preview.issuerAlg,
       subject_alg: runtime.preview.subjectAlg,
       x_caar_hop_bytes: runtime.preview.xCaarHopBytes,
+      x_caar_present_bytes: runtime.preview.xCaarPresentBytes,
+      pq_subjects: runtime.allowPqSubjects,
     });
     return;
   }
   if (method === "GET" && path === "/") {
     sendJson(res, 200, {
       service: SERVICE_NAME,
-      caar: "0.5.0",
+      caar: "0.6.0",
       mode: runtime.mode,
       endpoints: {
         health: "/health",
@@ -380,7 +401,7 @@ async function handle(
     sendJson(res, 200, { cert_id: certId, revoked: await runtime.store.isRevoked(certId) });
     return;
   }
-  if (path === "/demo" || path === "/demo/manifest" || path === "/demo/call") {
+  if (path === "/demo" || path === "/demo/manifest" || path === "/demo/call" || path === "/demo/present") {
     if (runtime.demo === null) {
       sendJson(res, 404, { ok: false, error: "not_found", message: "not found", request_id: requestId });
       return;
@@ -436,13 +457,24 @@ async function handleDemo(
       note: "Toy tools only. Issuance still uses POST /v1/capcerts. This surface is off unless demo mode is explicit.",
       audience: demo.audience,
       hop_header: demo.hopHeader,
+      present_header: demo.presentHeader,
+      present: "POST /demo/present",
       server_capcert: await demo.serverCapcert(),
       tools: demo.tools,
       call: "POST /demo/call",
       issuer_alg: runtime.preview.issuerAlg,
       subject_alg: runtime.preview.subjectAlg,
       x_caar_hop_bytes: runtime.preview.xCaarHopBytes,
+      x_caar_present_bytes: runtime.preview.xCaarPresentBytes,
     });
+    return;
+  }
+  if (method === "POST" && path === "/demo/present") {
+    assertAllowed(ipWrite.take(ip));
+    requireJson(req);
+    const body = await readBody(req, Math.min(runtime.limits.maxBodyBytes, 131_072));
+    const accepted = demo.present(parseJsonObject(body));
+    sendJson(res, 200, { ok: true, accepted: accepted.accepted, request_id: requestId });
     return;
   }
   if (method === "GET" && path === "/demo/manifest") {
@@ -454,10 +486,11 @@ async function handleDemo(
     requireJson(req);
     const body = await readBody(req, Math.min(runtime.limits.maxBodyBytes, 4_096));
     const header = singleHeader(req, "x-caar-hop");
-    if (header === undefined || header.length === 0 || header.length > 65_536) {
+    if (header === undefined || header.length === 0 || header.length > MAX_TOKEN_CHARS) {
       throw new HttpError(400, "malformed", "X-CAAR-Hop is missing or invalid");
     }
-    const outcome = await demo.call(header, body);
+    const present = singleHeader(req, "x-caar-present");
+    const outcome = await demo.call(header, body, present ?? null);
     sendJson(res, 200, {
       ok: true,
       tool: outcome.tool,
@@ -494,7 +527,7 @@ async function handleIssue(
   }
   let parsed: ReturnType<typeof parseIssueRequest>;
   try {
-    parsed = parseIssueRequest(parseJsonObject(raw));
+    parsed = parseIssueRequest(parseJsonObject(raw), { allowPq: runtime.allowPqSubjects });
   } catch (err) {
     if (err instanceof HttpError) {
       await recordDenial(runtime, requestId, client.clientId, err.code);
@@ -622,7 +655,7 @@ async function handleClients(
   if (typeof clientId !== "string" || !CLIENT_ID_RE.test(clientId) || clientId === "admin" || clientId === "demo") {
     throw new HttpError(400, "malformed", "client_id is invalid");
   }
-  const policy = parseClientPolicy(record.policy, runtime.maxTtlSeconds);
+  const policy = parseClientPolicy(record.policy, runtime.maxTtlSeconds, { allowPq: runtime.allowPqSubjects });
   let apiKey = "";
   let keyHash = "";
   for (let attempt = 0; attempt < 3; attempt += 1) {

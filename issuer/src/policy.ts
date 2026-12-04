@@ -6,7 +6,18 @@
  * are an allow-list unless the operator sets `allow_any_subject_key`.
  */
 
-import { ALG_EDDSA, ALG_ES256, algorithmOfPublicKey, loadPublicKey, publicKeyB64u, type PublicKeyLike } from "caar-mcp";
+import {
+  ALG_EDDSA,
+  ALG_ES256,
+  ALG_MLDSA65,
+  ALG_MLDSA65_ED25519,
+  ALG_SLHDSA_SHA2_128S,
+  algorithmOfPublicKey,
+  loadPublicKey,
+  pqSupported,
+  publicKeyB64u,
+  type PublicKeyLike,
+} from "caar-mcp";
 import { HttpError } from "./http-error.js";
 
 export type CapCertRole = "caller" | "server";
@@ -77,16 +88,65 @@ function uniqueLabels(value: unknown, what: string): string[] {
 }
 
 /**
- * Subject keys stay Ed25519 or P-256. A post-quantum public key is rejected
- * from its algorithm, not accepted under a classical name.
+ * Post-quantum subject algorithms an issuer may enable with
+ * `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1`. SLH-DSA-SHA2-128f is left out on purpose:
+ * its 17 KB signature fits neither an `X-CAAR-Pop` nor an `X-CAAR-Hop` header.
+ */
+export const PQ_SUBJECT_ALGS = [ALG_MLDSA65, ALG_MLDSA65_ED25519, ALG_SLHDSA_SHA2_128S] as const;
+export type PqSubjectAlg = (typeof PQ_SUBJECT_ALGS)[number];
+export type SubjectAlg = "EdDSA" | "ES256" | PqSubjectAlg;
+
+export interface SubjectOptions {
+  /** Accept the algorithms in `PQ_SUBJECT_ALGS`. Off unless the operator opts in. */
+  allowPq?: boolean;
+}
+
+function isPqSubjectAlg(value: string): value is PqSubjectAlg {
+  return (PQ_SUBJECT_ALGS as readonly string[]).includes(value);
+}
+
+/**
+ * Validate a subject key. Ed25519 and P-256 are always allowed. A PQ subject
+ * needs `allowPq` and an explicit `subject_alg`: its key is parsed under that
+ * alg only, never inferred from length, so an SLH-DSA key (32 bytes) cannot
+ * pass as Ed25519 or the reverse.
+ */
+export function requireSubject(
+  value: unknown,
+  declared: string | null,
+  invalidKeyMessage: string,
+  options: SubjectOptions = {},
+): { publicKey: string; alg: SubjectAlg } {
+  if (declared !== null && isPqSubjectAlg(declared)) {
+    if (!options.allowPq) {
+      throw new HttpError(400, "malformed", "post-quantum subject keys are not enabled on this issuer");
+    }
+    if (!pqSupported(declared)) {
+      throw new HttpError(400, "malformed", "this issuer's runtime cannot verify that subject_alg");
+    }
+    let loaded: PublicKeyLike;
+    try {
+      loaded = loadPublicKey(value, declared);
+    } catch {
+      throw new HttpError(400, "malformed", invalidKeyMessage);
+    }
+    return { publicKey: publicKeyB64u(loaded), alg: declared };
+  }
+  return requireClassicalSubject(value, declared, invalidKeyMessage, options);
+}
+
+/**
+ * Classical subject keys: Ed25519 or P-256. A post-quantum public key is
+ * rejected from its algorithm, not accepted under a classical name.
  */
 export function requireClassicalSubject(
   value: unknown,
   declared: string | null,
   invalidKeyMessage: string,
+  options: SubjectOptions = {},
 ): { publicKey: string; alg: "EdDSA" | "ES256" } {
   if (declared !== null && declared !== ALG_EDDSA && declared !== ALG_ES256) {
-    throw new HttpError(400, "malformed", "subject_alg must be EdDSA or ES256");
+    throw new HttpError(400, "malformed", subjectAlgMessage(options));
   }
   let loaded: PublicKeyLike;
   try {
@@ -109,7 +169,32 @@ export function requireClassicalSubject(
   return { publicKey: publicKeyB64u(loaded), alg };
 }
 
-function canonicalKeys(value: unknown): string[] {
+/** A policy pin: classical always; with `allowPq`, also any key one PQ subject alg loads. */
+function canonicalPin(item: unknown, options: SubjectOptions): string {
+  const message = options.allowPq
+    ? "subject_public_keys must be Ed25519, P-256 or enabled post-quantum public keys"
+    : "subject_public_keys must be Ed25519 or P-256 public keys";
+  try {
+    return requireClassicalSubject(item, null, message).publicKey;
+  } catch (err) {
+    if (!options.allowPq) {
+      throw err;
+    }
+  }
+  for (const alg of PQ_SUBJECT_ALGS) {
+    if (!pqSupported(alg)) {
+      continue;
+    }
+    try {
+      return publicKeyB64u(loadPublicKey(item, alg));
+    } catch {
+      // try the next alg
+    }
+  }
+  throw new HttpError(400, "malformed", message);
+}
+
+function canonicalKeys(value: unknown, options: SubjectOptions = {}): string[] {
   if (!Array.isArray(value)) {
     throw new HttpError(400, "malformed", "subject_public_keys must be an array");
   }
@@ -118,11 +203,7 @@ function canonicalKeys(value: unknown): string[] {
   }
   const seen = new Set<string>();
   for (const item of value) {
-    const canonical = requireClassicalSubject(
-      item,
-      null,
-      "subject_public_keys must be Ed25519 or P-256 public keys",
-    ).publicKey;
+    const canonical = canonicalPin(item, options);
     if (seen.has(canonical)) {
       throw new HttpError(400, "malformed", "subject_public_keys contains duplicates");
     }
@@ -131,7 +212,7 @@ function canonicalKeys(value: unknown): string[] {
   return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function parseRule(value: unknown, maxTtlCeiling: number): SubjectRule {
+function parseRule(value: unknown, maxTtlCeiling: number, options: SubjectOptions): SubjectRule {
   if (!isPlainObject(value)) {
     throw new HttpError(400, "malformed", "policy rule must be an object");
   }
@@ -155,7 +236,7 @@ function parseRule(value: unknown, maxTtlCeiling: number): SubjectRule {
   if (value.allow_any_subject_key !== undefined && typeof value.allow_any_subject_key !== "boolean") {
     throw new HttpError(400, "malformed", "allow_any_subject_key must be a boolean");
   }
-  const keys = canonicalKeys(value.subject_public_keys ?? []);
+  const keys = canonicalKeys(value.subject_public_keys ?? [], options);
   if (allowAny && keys.length > 0) {
     throw new HttpError(400, "malformed", "allow_any_subject_key cannot be combined with a key allow-list");
   }
@@ -191,7 +272,16 @@ function parseRule(value: unknown, maxTtlCeiling: number): SubjectRule {
   };
 }
 
-export function parseClientPolicy(value: unknown, maxTtlCeiling: number): ClientPolicy {
+/**
+ * `options.allowPq` lets a rule pin post-quantum subject keys. The admin write
+ * path passes the issuer flag; reading a stored policy back passes true, since
+ * issuance itself is still gated by the flag.
+ */
+export function parseClientPolicy(
+  value: unknown,
+  maxTtlCeiling: number,
+  options: SubjectOptions = {},
+): ClientPolicy {
   if (!isPlainObject(value)) {
     throw new HttpError(400, "malformed", "policy must be an object");
   }
@@ -201,7 +291,7 @@ export function parseClientPolicy(value: unknown, maxTtlCeiling: number): Client
   if (!Array.isArray(value.rules) || value.rules.length === 0 || value.rules.length > 32) {
     throw new HttpError(400, "malformed", "policy rules must be a non-empty list of at most 32");
   }
-  const rules = value.rules.map((rule) => parseRule(rule, maxTtlCeiling));
+  const rules = value.rules.map((rule) => parseRule(rule, maxTtlCeiling, options));
   const seen = new Set<string>();
   for (const rule of rules) {
     for (const role of rule.roles) {
@@ -266,7 +356,13 @@ export interface ParsedIssueRequest {
   issuerKeyId: string | null;
 }
 
-export function parseIssueRequest(value: unknown): ParsedIssueRequest {
+function subjectAlgMessage(options: SubjectOptions): string {
+  return options.allowPq
+    ? `subject_alg must be EdDSA, ES256, ${PQ_SUBJECT_ALGS.join(", ")}`
+    : "subject_alg must be EdDSA or ES256";
+}
+
+export function parseIssueRequest(value: unknown, options: SubjectOptions = {}): ParsedIssueRequest {
   if (!isPlainObject(value)) {
     throw new HttpError(400, "malformed", "request body must be a JSON object");
   }
@@ -291,14 +387,17 @@ export function parseIssueRequest(value: unknown): ParsedIssueRequest {
   let declaredAlg: string | null = null;
   if (value.subject_alg !== undefined) {
     if (typeof value.subject_alg !== "string") {
-      throw new HttpError(400, "malformed", "subject_alg must be EdDSA or ES256");
+      throw new HttpError(400, "malformed", subjectAlgMessage(options));
     }
     declaredAlg = value.subject_alg;
   }
-  const subject = requireClassicalSubject(
+  const subject = requireSubject(
     value.subject_public_key,
     declaredAlg,
-    "subject_public_key must be an Ed25519 or P-256 public key",
+    options.allowPq
+      ? "subject_public_key must be an Ed25519 or P-256 key, or a key of the declared post-quantum subject_alg"
+      : "subject_public_key must be an Ed25519 or P-256 public key",
+    options,
   );
   const subjectPublicKey = subject.publicKey;
   const subjectAlg = declaredAlg;

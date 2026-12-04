@@ -3,7 +3,7 @@
  * manifests for MCP tool calls and plain LLM function calls.
  */
 
-export const VERSION = "0.5.0";
+export const VERSION = "0.6.0";
 
 export {
   BINDING_VERSION,
@@ -73,6 +73,7 @@ export {
   CapCertRevoked,
   CapCertSignatureInvalid,
   DownstreamViolation,
+  ArtifactUnknown,
   HopExpired,
   HopFuture,
   HopNotYetValid,
@@ -95,19 +96,43 @@ export {
 } from "./errors.js";
 
 export {
+  CTX_FUNCTIONS,
+  CTX_MCP,
   DEFAULT_FUTURE_SKEW_MS,
   HOP_VERSION,
   MAX_HOP_DEPTH,
+  SIGNING_PREFIX,
+  acceptPresentation,
   argsDigest,
+  decodeToken,
+  encodeToken,
+  httpCtx,
+  requestBodyDigest,
   signHop,
   signHopAsync,
   verifyHop,
   verifyHopAsync,
 } from "./hop.js";
+export {
+  ArtifactCache,
+  MAX_TOKEN_CHARS,
+  PRESENT_HEADER,
+  PRESENT_VERSION,
+  Presentation,
+  buildPresentation,
+  capcertDigest,
+  decodePresentHeader,
+  encodePresentHeader,
+  parsePresentation,
+  tokenDigest,
+} from "./present.js";
+export type { ArtifactCacheOptions, ArtifactStore, PresentationWire } from "./present.js";
 export type {
   DownstreamGrant,
-  HopEnvelope,
+  AcceptPresentationOptions,
+  HopClaims,
   SignHopOptions,
+  SignedHop,
   VerifiedHop,
   VerifyHopAsyncOptions,
   VerifyHopOptions,
@@ -176,6 +201,7 @@ export {
 export type {
   BuildMetaOptions,
   CaarCallToolHandler,
+  CaarMeta,
   CaarClientMiddlewareOptions,
   CaarServerMiddlewareOptions,
   CallToolOptions,
@@ -222,8 +248,9 @@ export { ensureUtc, formatTime, parseTime, utcNow } from "./timeutil.js";
 
 export {
   HOP_HEADER,
+  DEFAULT_HEADER_BUDGET,
   decodeHopHeader,
-  encodeHopHeader,
+  requestHeaders,
   signRequestHop,
   verifyRequestHop,
   verifyRequestHopAsync,
