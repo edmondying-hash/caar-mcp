@@ -6,7 +6,7 @@ The v3 technical specification and the MCP implementation guide were the named i
 
 ## Wire format
 
-Signatures are over the RFC 8785 (JCS) bytes of the document with the signature field removed. Digests are lowercase SHA-256 hex. Public keys and signatures are unpadded base64url.
+Signatures are over the RFC 8785 (JCS) bytes of the document with the signature field removed. CapCert `tool_digests` pins, tool-binding documents, and manifest hashes are lowercase SHA-256 hex. Hop claims (`cap`, `bck`, `par`, `tdg`, `adg`) and receipt binding (`hop`, `tool_digest`, `args_digest`, `result_digest`) are unpadded base64url SHA-256: 32 bytes, 43 characters, no `=`. Public keys and signatures are unpadded base64url.
 
 `alg` is optional. Absent `alg` means `EdDSA`, so existing Ed25519 documents still verify. `ES256` must be written explicitly. The verifier takes the algorithm from the trusted key and rejects a document whose `alg` disagrees (`alg_mismatch`). Any other value, including `none`, is `unsupported_alg`. `alg` never selects the primitive.
 
@@ -56,7 +56,7 @@ Hop (`caar.hop/v1`), a compact token signed by the CapCert subject. It replaces 
 token        = B64U(claims_bytes) "." B64U(sig)
 claims_bytes = JCS(claims)                       # must be exactly canonical
 sig          = Sign(subject key, "caar.hop/v1" || 0x00 || claims_bytes)
-token digest = lowercase hex SHA-256 of the token's ASCII bytes
+token digest = unpadded base64url SHA-256 of the token's ASCII bytes
 ```
 
 `B64U` is unpadded base64url, strict: no `=`, no `+`/`/`, no whitespace, and decode(encode(x)) must round-trip. The token is at most 32768 characters and has exactly one `.`. The claims must be the exact RFC 8785 bytes of the decoded object, so re-ordered keys, whitespace, and duplicate keys are `malformed` even under a valid signature. The `caar.hop/v1\0` prefix is domain separation: CapCerts, receipts, manifests, and the issuer's `X-CAAR-PoP` all sign JSON that starts with `{`, so no other CAAR signature can be replayed as a hop and the reverse.
@@ -65,16 +65,16 @@ token digest = lowercase hex SHA-256 of the token's ASCII bytes
 |---|---|---|
 | `v` | required | `"caar.hop/v1"` |
 | `alg` | required | Signature algorithm. Must equal the algorithm of the CapCert subject key (`subject_alg`). No default. |
-| `cap` | required | SHA-256 hex of JCS(signing CapCert): the cert is referenced by digest, not embedded |
-| `bck` | optional | Backing CapCerts by digest, for `require-all` anchor policies. Sorted, unique, non-empty, never containing `cap`. |
+| `cap` | required | Unpadded base64url SHA-256 of JCS(signing CapCert): the cert is referenced by digest, not embedded |
+| `bck` | optional | Backing CapCerts by the same unpadded base64url digest, for `require-all` anchor policies. Sorted, unique, non-empty, never containing `cap`. |
 | `aud` | required | Target server `subject_id` |
 | `ctx` | required | Request context: `mcp:tools/call`, `fn:call`, or `http:<METHOD> <target>` (upper-case method, origin-form target with query). Printable ASCII, single spaces, ≤ 1024 chars. |
-| `tool`, `scp`, `tdg` | required | Tool name, sorted unique scopes, tool binding digest |
-| `adg` | required | SHA-256 hex of JCS(arguments) (MCP, function calls) or of the raw HTTP body |
+| `tool`, `scp`, `tdg` | required | Tool name, sorted unique scopes, and the tool-binding digest as unpadded base64url. The CapCert pin stays lowercase hex; `tdg` is those same 32 bytes. |
+| `adg` | required | Unpadded base64url SHA-256 of JCS(arguments) (MCP, function calls) or of the raw HTTP body |
 | `iat`, `exp` | required | Integer Unix seconds. `iat < exp`, both inside the CapCert window. |
 | `jti` | required | 22–128 base64url characters (≥ 128 bits). The replay nonce; replaces v0 `hop_id` and `nonce`. |
 | `dsg` | optional | Downstream grant `{tools, scopes}`, sorted unique. Absent means no child call. |
-| `par` | optional | Parent hop by token digest |
+| `par` | optional | Parent hop by the unpadded base64url token digest |
 
 Unknown claims are `malformed`. There is no key, no key id, and no CapCert in the token: the verification key is the `subject_public_key` of the CapCert whose JCS digest is `cap`.
 
@@ -91,7 +91,7 @@ Artifact cache (`ArtifactCache` / `ArtifactStore`). Separate LRU tables for CapC
 Verification order (`verify_hop` / `verifyHop`). Callers pass `expected_audience`, `expected_ctx`, and exactly one of `arguments` or `body`.
 
 1. Strict token decode, canonical-claims check, claim shape.
-2. Resolve `cap` and `bck` from the presentation, then the cache. Anything missing is `artifact_unknown` with `missing: ["capcert:<hex>" | "hop:<hex>"]`, raised before any signature work and before a nonce is consumed.
+2. Resolve `cap` and `bck` from the presentation, then the cache. Anything missing is `artifact_unknown` with `missing: ["capcert:<base64url>" | "hop:<base64url>"]`, raised before any signature work and before a nonce is consumed.
 3. Verify each CapCert under the trust anchor (role `caller`, tool, revocation, epoch, lifetime) and the anchor policy.
 4. `alg` must equal the subject key's algorithm (`alg_mismatch`, `unsupported_alg`); then the signature over the prefixed claims.
 5. Lifetime inside the CapCert window, `future` (30 s skew), `stale` (300 s freshness), `hop_expired`.
@@ -102,8 +102,8 @@ Verification order (`verify_hop` / `verifyHop`). Callers pass `expected_audience
 
 Receipt (`caar.receipt/v1`), signed by the server subject key:
 
-* `hop`: the token digest of the hop that authorized the call (replaces v0 `hop_id` and `nonce`)
-* `tool_name`, `tool_digest`, `args_digest`, `result_digest` (the result content, excluding `_meta`)
+* `hop`: unpadded base64url SHA-256 of the hop token that authorized the call (replaces v0 `hop_id` and `nonce`)
+* `tool_name`, `tool_digest`, `args_digest`, `result_digest` (the result content, excluding `_meta`). Those three digests use the same unpadded base64url SHA-256 as the hop claims.
 * `server_cert_id`, `issued_at`, `status`, optional `alg` and `server_key_id`. Unknown fields are `malformed`. `verify_receipt` takes the token, the `SignedHop`, or the `VerifiedHop` and checks the digest and the copied fields.
 
 MCP:
@@ -223,7 +223,7 @@ Limits that are specific to this path: `FunctionRegistry` supports synchronous c
 
 The issuer service signs the CapCert document above. It does not add a version. Every certificate it issues sets `anchor` to `ten`, `issuer_id` and `issuer_party_id` to the configured party, `epoch` to the configured epoch, `alg` (including explicit `EdDSA`), `subject_alg`, and `issuer_key_id`. The signature is `issueCapcertAsync` under the active key. Only that key signs. Other published keys remain on `GET /v1/trust` so TEN can still verify certificates from the previous key.
 
-`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem` when the key has a single SPKI, `epoch`, `revoked`). `public_key_pem` is present for Ed25519, P-256, and ML-DSA-65. The composite `ML-DSA-65-Ed25519` key omits it. `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature. Demo mode may publish an ephemeral `ML-DSA-65` or `ML-DSA-65-Ed25519` issuer when `CAAR_ISSUER_DEMO_ALG` is set. Production ignores that variable and still loads `CAAR_ISSUER_KEYS`. Subject keys are Ed25519 or P-256 unless the operator sets `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1`, which also accepts `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subjects. A PQ subject must declare `subject_alg` (its key is never typed by length), client policies may then pin PQ keys, and the `X-CAAR-PoP` length cap follows the declared alg (512 characters classical; 4412, 4498, and 10475 for the three PQ algs). `SLH-DSA-SHA2-128f` is not offered: its 17 KB signature fits neither the PoP nor the hop header.
+`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem` when the key has a single SPKI, `epoch`, `revoked`). `public_key_pem` is present for Ed25519, P-256, and ML-DSA-65. The composite `ML-DSA-65-Ed25519` key omits it. `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature. Demo mode may publish an ephemeral `ML-DSA-65` or `ML-DSA-65-Ed25519` issuer when `CAAR_ISSUER_DEMO_ALG` is set. Production ignores that variable and still loads `CAAR_ISSUER_KEYS`. Subject keys are Ed25519 or P-256. `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` is demo-only: demo mode then also accepts `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subjects. Production mode ignores the variable and logs a warning. A PQ subject must declare `subject_alg` (its key is never typed by length), client policies may then pin PQ keys, and the `X-CAAR-PoP` length cap follows the declared alg (512 characters classical; 4412, 4498, and 10475 for the three PQ algs). `SLH-DSA-SHA2-128f` is not offered: its 17 KB signature fits neither the PoP nor the hop header.
 
 `GET /v1/revocations` is `{ "v": "caar.revocations/v0", "revoked": ["<cert_id>"] }`, the same object `loadRevocationList` reads. `verifyCapcert(..., { revoked })` is what enforces it. The issuer does not push revocations.
 
@@ -240,7 +240,7 @@ EdDSA stays the default and the zero-dependency demo baseline. Nothing in the de
 * Python: ML-DSA-65 and ML-DSA-65-Ed25519 use `cryptography` (already a dependency; ML-DSA ships in its OpenSSL 3.5+ wheels from 48.0). SLH-DSA needs the optional extra `caar-mcp[slh-dsa]` (`pqcrypto`).
 * TypeScript: `node:crypto` only, no npm dependency. Requires Node 24.7 or later. On Node 22 every PQ `alg` fails closed with `unsupported_alg`.
 * Priority is the issuer (trust-anchor) key. CapCerts live 24 hours and hops 300 seconds, so a subject key has to be broken while it is live; an issuer key signs every CapCert and is long-lived. Recommended order: issuer on ML-DSA-65-Ed25519 with Ed25519 subjects, then PQ receipts where long-term non-repudiation matters, then PQ subjects once transport limits allow.
-* Size. In v0, `X-CAAR-Hop` was base64url of a JCS hop that embedded the CapCert, so keys and signatures were encoded twice and a chain multiplied the size (ML-DSA-65 issuer and subject: 16.6 KB at depth 1, 66 KB at depth 4). v1 replaces that format; see "Hop v1" below for the measured table. The token carries one subject signature and references CapCerts and parents by digest, so `X-CAAR-Hop` does not grow with depth: 636–733 bytes for Ed25519 subjects, about 5.0–5.2 KB for ML-DSA-65 and the hybrid, about 11 KB for SLH-DSA-SHA2-128s, which stays over the 8 KB Nginx line and is supported only on the body carriers (MCP `_meta`, function calls).
+* Size. In v0, `X-CAAR-Hop` was base64url of a JCS hop that embedded the CapCert, so keys and signatures were encoded twice and a chain multiplied the size (ML-DSA-65 issuer and subject: 16.6 KB at depth 1, 66 KB at depth 4). v1 replaces that format; see "Hop v1" below for the measured table. The token carries one subject signature and references CapCerts and parents by unpadded base64url SHA-256, so `X-CAAR-Hop` does not grow with depth: 552 bytes at depth 1 and 621 bytes deeper for Ed25519 subjects, about 4.9–5.0 KB for ML-DSA-65 and the hybrid, about 11.0 KB for SLH-DSA-SHA2-128s. SLH-DSA subjects stay over the 8 KB Nginx line. The HTTP header path does not emit or accept them. MCP `_meta` and the function-call body do.
 
 The design note `docs/pq/POST-QUANTUM.md` (PDF alongside) has the threat model, measurements, interop evidence and the rollout plan.
 
@@ -260,7 +260,7 @@ The v0 hop was a JSON envelope that embedded the full CapCert and, for delegatio
 | Single base64url layer (JWS-like `claims.sig`) | **Adopted** | Each byte is encoded once. JCS claims keep one canonical form, so the digest of a token is well defined. |
 | Signature separate from the claims | **Adopted** | The signature is over the claims bytes, not over JSON with a field removed. The signed bytes are exactly what was sent. |
 | Short claim names | **Adopted** | About 150 bytes per hop; cheap and still readable. |
-| Digests in base64url instead of hex | Not adopted (decision below) | Would save about 84 bytes per token. Hex matches every other CAAR digest and the tool-binding pins. |
+| Digests in base64url instead of hex | **Adopted** for hop claims and receipt binding | A depth-1 header line is 84 bytes shorter, and a hop that names a parent is 112 bytes shorter. CapCert `tool_digests` pins and tool-binding hashes stay lowercase hex. `tdg` is those same 32 bytes as unpadded base64url. |
 | New CapCert encoding | Not adopted | The CapCert travels once per verifier now, so its size no longer matters on the hot path. Its format and signing rules are unchanged (`caar.capcert/v0`). |
 | Change `X-CAAR-PoP` | Not adopted | It signs a JSON body starting with `{`; the hop prefix already separates the two. Only the PoP length cap changed, per alg. |
 
@@ -273,14 +273,14 @@ The v0 hop was a JSON envelope that embedded the full CapCert and, for delegatio
 * New `caar.present/v1`, `X-CAAR-Present`, `ArtifactCache`, `accept_presentation`, and the `artifact_unknown` code.
 * HTTP: `sign_request_hop` / `signRequestHop` take `method` and `target`; `verify_request_hop` takes `method`, `target`, `present_header`, and `cache`. `encode_hop_header` / `encodeHopHeader` and `HopEnvelope` are removed (the token is the header).
 * Unchanged: CapCert, tool binding, tool manifest, result document, revocation list, trust document, and all signature algorithms and encodings.
-* Package 0.6.0 (Python, TypeScript; the issuer reports `caar: "0.6.0"`). The issuer adds `CAAR_ISSUER_ALLOW_PQ_SUBJECTS`, `/demo/present`, `x_caar_present_bytes`, and `pq_subjects`.
+* Package 0.6.0 (Python, TypeScript; the issuer reports `caar: "0.6.0"`). The issuer adds `CAAR_ISSUER_ALLOW_PQ_SUBJECTS` (demo mode only; ignored in production), `/demo/present`, `x_caar_present_bytes`, and `pq_subjects`.
 
 Migration is a redeploy of both ends at 0.6.0; there is no mixed-version window. A v0 hop is refused as `malformed`. Code changes: pass `ctx` when signing (`CTX_MCP`, `CTX_FUNCTIONS`, or `http_ctx(method, target)`), pass `expected_ctx` when verifying, send `hop.token` plus `hop.presentation()` instead of the hop object, give long-lived verifiers an `ArtifactCache` (middleware and `FunctionVerifier` create one by default), and read `receipt["hop"]` instead of `hop_id`/`nonce`.
 
 ### Security analysis
 
-* **Binding to the CapCert.** `cap` is SHA-256 of JCS(CapCert) and is inside the signed claims. The verifier computes the digest of every candidate itself and looks it up only by that value; a presentation cannot label a certificate. The verification key comes from that certificate after it verifies under the trust anchor, so swapping `cap` to another valid cert fails the signature (the other cert's subject did not sign), and re-signing needs that subject's private key. A look-alike certificate (re-signed with widened scopes, or edited) has a different digest and simply does not answer.
-* **Binding to the parent.** `par` is SHA-256 of the parent token's ASCII bytes, signed by the child. A different valid hop by the same intermediary has a different digest and does not satisfy it. Attenuation (tools, scopes, `dsg`, and `exp` not after the parent's) is checked against the parent the child actually signed. Depth is capped at 4 parents and a `jti` may not repeat in a chain.
+* **Binding to the CapCert.** `cap` is unpadded base64url SHA-256 of JCS(CapCert) and is inside the signed claims. The verifier computes the digest of every candidate itself and looks it up only by that value; a presentation cannot label a certificate. The verification key comes from that certificate after it verifies under the trust anchor, so swapping `cap` to another valid cert fails the signature (the other cert's subject did not sign), and re-signing needs that subject's private key. A look-alike certificate (re-signed with widened scopes, or edited) has a different digest and simply does not answer.
+* **Binding to the parent.** `par` is unpadded base64url SHA-256 of the parent token's ASCII bytes, signed by the child. A different valid hop by the same intermediary has a different digest and does not satisfy it. Attenuation (tools, scopes, `dsg`, and `exp` not after the parent's) is checked against the parent the child actually signed. Depth is capped at 4 parents and a `jti` may not repeat in a chain.
 * **Binding to the request.** `aud` (server subject), `ctx` (MCP call, function call, or HTTP method and target), `tool`, `scp`, `tdg`, and `adg` (arguments or raw body) are signed and checked on the leaf. A token captured for one server, endpoint, or body fails elsewhere with `audience_mismatch` or `args_digest_mismatch`.
 * **Domain separation.** The signed bytes start with `caar.hop/v1\0`. No other CAAR document or the issuer PoP starts that way, so a signature cannot be moved between document types, and a future `v2` cannot be confused with v1.
 * **Nonce and replay.** `jti` has at least 128 bits and is recorded only after every hop check passes, including `aud`/`ctx`/`adg`. A cold-cache miss (`artifact_unknown`) is raised before signature work and before the nonce store is touched, so a client can retry with `present` using the same token. The store must cover the 300 s freshness window. Parents are evidence and do not consume nonces.
@@ -291,7 +291,7 @@ Migration is a redeploy of both ends at 0.6.0; there is no mixed-version window.
 * **No arbitrary fetch.** Nothing in a token or presentation is a URL, and the verifier never fetches an artifact. The only sources are the request itself and the local cache (or the preflight endpoint that the same server exposes).
 * **No extra round trips on the hot path.** Warm: one request carrying the token. Cold: the same request carries `X-CAAR-Present` or `_meta.caar.present`. Only a presentation too large for a header (deep chains or PQ issuers over HTTP) needs a one-time preflight per verifier.
 * **Revocation.** Because cache hits are re-verified, revoking a CapCert takes effect on the next call even when the cert is cached.
-* **Residual risks.** (1) Presentations are unsigned and visible: they reveal the caller's certificates to the server, as v0 did. (2) A parent's `aud` is not bound to the child's subject; the child's own CapCert and the parent's `dsg` limit what it can do (decision below). (3) Per-process caches mean each replica sees one cold call per client; a shared cache must keep the same keyed-by-computed-digest and re-verify rules. (4) SLH-DSA-SHA2-128s subjects (about 11 KB tokens) do not fit an 8 KB header line.
+* **Residual risks.** (1) Presentations are unsigned and visible: they reveal the caller's certificates to the server, as v0 did. (2) A parent's `aud` is not bound to the child's subject; the child's own CapCert and the parent's `dsg` limit what it can do. Binding them is a future option only and is not implemented. (3) The artifact cache is per process, so each replica sees one cold call per client. A shared multi-replica cache is a future option only; it is not implemented, and any later one must keep computed-digest keys and re-verify on every hit. (4) SLH-DSA subjects (about 11 KB tokens) are body-only. `X-CAAR-Hop` and `X-CAAR-Present` refuse them. MCP `_meta` and the function-call body carry them.
 
 ### Sizes (measured)
 
@@ -299,38 +299,47 @@ Migration is a redeploy of both ends at 0.6.0; there is no mixed-version window.
 
 | Issuer | Subject | Depth | v0 `X-CAAR-Hop` | v1 `X-CAAR-Hop` line (warm) | ≤ 8 KB line | v1 warm total ≤ 16 KB | v1 presentation, cold | Cold carrier | Cold total ≤ 16 KB |
 |---|---|---:|---:|---:|:-:|:-:|---:|---|:-:|
-| Ed25519 | Ed25519 | 1 | 1531 | 636 | yes | yes | 835 | header | yes |
-| Ed25519 | Ed25519 | 2 | 3144 | 733 | yes | yes | 2575 | header | yes |
-| Ed25519 | Ed25519 | 4 | 6371 | 733 | yes | yes | 6292 | header | yes |
-| Ed25519 | ML-DSA-65 | 1 | 10771 | 4967 | yes | yes | 4283 | header | yes |
-| Ed25519 | ML-DSA-65 | 2 | 21624 | 5065 | yes | yes | 15247 | preflight | n/a (body) |
-| Ed25519 | ML-DSA-65 | 4 | 43331 | 5065 | yes | yes | 37410 | preflight | n/a (body) |
-| Ed25519 | Hybrid | 1 | 10964 | 5064 | yes | yes | 4351 | header | yes |
-| Ed25519 | Hybrid | 2 | 22011 | 5161 | yes | yes | 15511 | preflight | n/a (body) |
-| Ed25519 | Hybrid | 4 | 44104 | 5161 | yes | yes | 38068 | preflight | n/a (body) |
-| Ed25519 | SLH-128s | 1 | 15463 | 11041 | **no** | yes | 880 | header | yes |
-| Ed25519 | SLH-128s | 2 | 31008 | 11138 | **no** | yes | 16539 | preflight | n/a (body) |
-| Ed25519 | SLH-128s | 4 | 62099 | 11138 | **no** | yes | 48094 | preflight | n/a (body) |
-| Hybrid | Ed25519 | 1 | 7448 | 636 | yes | yes | 6752 | header | yes |
-| Hybrid | Ed25519 | 2 | 14979 | 733 | yes | yes | 14410 | preflight | n/a (body) |
-| Hybrid | Ed25519 | 4 | 30040 | 733 | yes | yes | 29962 | preflight | n/a (body) |
-| Hybrid | ML-DSA-65 | 1 | 16688 | 4967 | yes | yes | 10200 | preflight | n/a (body) |
-| Hybrid | ML-DSA-65 | 2 | 33459 | 5065 | yes | yes | 27082 | preflight | n/a (body) |
-| Hybrid | ML-DSA-65 | 4 | 67000 | 5065 | yes | yes | 61079 | preflight | n/a (body) |
-| Hybrid | Hybrid | 1 | 16882 | 5064 | yes | yes | 10268 | preflight | n/a (body) |
-| Hybrid | Hybrid | 2 | 33846 | 5161 | yes | yes | 27346 | preflight | n/a (body) |
-| Hybrid | Hybrid | 4 | 67774 | 5161 | yes | yes | 61738 | preflight | n/a (body) |
-| Hybrid | SLH-128s | 1 | 21380 | 11041 | **no** | yes | 6798 | preflight | n/a (body) |
-| Hybrid | SLH-128s | 2 | 42843 | 11138 | **no** | yes | 28374 | preflight | n/a (body) |
-| Hybrid | SLH-128s | 4 | 85768 | 11138 | **no** | yes | 71763 | preflight | n/a (body) |
+| Ed25519 | Ed25519 | 1 | 1531 | 552 | yes | yes | 835 | header | yes |
+| Ed25519 | Ed25519 | 2 | 3144 | 621 | yes | yes | 2463 | header | yes |
+| Ed25519 | Ed25519 | 4 | 6371 | 621 | yes | yes | 5882 | header | yes |
+| Ed25519 | ML-DSA-65 | 1 | 10771 | 4883 | yes | yes | 4283 | header | yes |
+| Ed25519 | ML-DSA-65 | 2 | 21624 | 4953 | yes | yes | 15135 | preflight | n/a (body) |
+| Ed25519 | ML-DSA-65 | 4 | 43331 | 4953 | yes | yes | 36999 | preflight | n/a (body) |
+| Ed25519 | Hybrid | 1 | 10964 | 4980 | yes | yes | 4351 | header | yes |
+| Ed25519 | Hybrid | 2 | 22011 | 5049 | yes | yes | 15399 | preflight | n/a (body) |
+| Ed25519 | Hybrid | 4 | 44104 | 5049 | yes | yes | 37658 | preflight | n/a (body) |
+| Ed25519 | SLH-128s | 1 | 15463 | 10957 | **no** | yes | 880 | header | yes |
+| Ed25519 | SLH-128s | 2 | 31008 | 11026 | **no** | yes | 16427 | preflight | n/a (body) |
+| Ed25519 | SLH-128s | 4 | 62099 | 11026 | **no** | yes | 47683 | preflight | n/a (body) |
+| Hybrid | Ed25519 | 1 | 7448 | 552 | yes | yes | 6752 | header | yes |
+| Hybrid | Ed25519 | 2 | 14979 | 621 | yes | yes | 14298 | preflight | n/a (body) |
+| Hybrid | Ed25519 | 4 | 30040 | 621 | yes | yes | 29551 | preflight | n/a (body) |
+| Hybrid | ML-DSA-65 | 1 | 16688 | 4883 | yes | yes | 10200 | preflight | n/a (body) |
+| Hybrid | ML-DSA-65 | 2 | 33459 | 4953 | yes | yes | 26970 | preflight | n/a (body) |
+| Hybrid | ML-DSA-65 | 4 | 67000 | 4953 | yes | yes | 60668 | preflight | n/a (body) |
+| Hybrid | Hybrid | 1 | 16882 | 4980 | yes | yes | 10268 | preflight | n/a (body) |
+| Hybrid | Hybrid | 2 | 33846 | 5049 | yes | yes | 27234 | preflight | n/a (body) |
+| Hybrid | Hybrid | 4 | 67774 | 5049 | yes | yes | 61327 | preflight | n/a (body) |
+| Hybrid | SLH-128s | 1 | 21380 | 10957 | **no** | yes | 6798 | preflight | n/a (body) |
+| Hybrid | SLH-128s | 2 | 42843 | 11026 | **no** | yes | 28262 | preflight | n/a (body) |
+| Hybrid | SLH-128s | 4 | 85768 | 11026 | **no** | yes | 71352 | preflight | n/a (body) |
 
-Notes: the v1 token is constant across depth (depth 2 and 4 add only the `par` claim, about 100 bytes), while v0 grew linearly. Every v1 hot path fits 16 KB; every case except SLH-DSA-SHA2-128s subjects fits an 8 KB line. Signing cost (median, Python, this machine): Ed25519 0.03 ms, ES256 0.03 ms, ML-DSA-65 0.53 ms, hybrid 0.80 ms, SLH-DSA-SHA2-128s 236 ms, SLH-DSA-SHA2-128f 11 ms; verification is 0.08–0.82 ms for all. Data: `python examples/pq_sizes.py --json out.json`.
+Notes: the v1 header line is 552 bytes at depth 1 and 621 bytes at depth 2 and 4 (the `par` claim, about 70 bytes). v0 grew linearly. Every v1 warm request fits 16 KB. Every subject except SLH-DSA-SHA2-128s fits an 8 KB line, and the HTTP helpers refuse SLH-DSA rather than emitting it. Hop digests in this table are unpadded base64url SHA-256, remeasured with `python examples/pq_sizes.py --json docs/hop-v1/sizes_v1.json`. Signing cost (median, Python, this machine): Ed25519 0.041 ms, ES256 0.038 ms, ML-DSA-65 0.836 ms, hybrid 1.037 ms, SLH-DSA-SHA2-128s 326 ms, SLH-DSA-SHA2-128f 15.4 ms. Verification is 0.09–1.13 ms. The v0 column is the staged baseline and did not change.
 
-### Decisions left open
+### Decisions applied
 
-1. **Parent `aud` to child subject.** v1 does not require a parent's `aud` to equal the child signer's `subject_id`. Requiring it would stop a hop minted for one intermediary from being used as a parent by another intermediary holding its own valid CapCert, at the cost of one more rule for fan-out designs.
-2. **SLH-DSA subjects over HTTP headers.** About 11 KB per token. Options: body carriers only (current), or document raising `large_client_header_buffers`.
-3. **Shared artifact cache** for multi-replica servers (Redis-like), with the same rules.
-4. **Presentation privacy.** Presentations reveal the caller's CapCerts to the server and to any TLS-terminating proxy, as v0 did.
-5. **Hex vs base64url digests** in the token (about 84 bytes per hop).
-6. **CapCert format** stays `caar.capcert/v0`; a compact CapCert would only shrink the one-time presentation.
+1. **`CAAR_ISSUER_ALLOW_PQ_SUBJECTS` is demo-only.** Production mode ignores the variable and logs a warning. Demo mode still certifies `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subjects when the flag is set. `subject_alg` is still required, and the PoP length cap is still per alg.
+2. **SLH-DSA subjects are body-only.** `sign_request_hop` / `signRequestHop`, `request_headers` / `requestHeaders`, and `verify_request_hop` / `verifyRequestHop` refuse an SLH-DSA hop token on `X-CAAR-Hop` and refuse an SLH-DSA hop inside `X-CAAR-Present`. MCP `_meta.caar` and the function-call `present` body are the transport. `verify_hop` / `verifyHop` still accept them there.
+3. **Hop digests are unpadded base64url SHA-256.** That covers the CapCert digest (`cap`, `bck`), parent digests (`par` and the token digest), tool and argument digests in the v1 token (`tdg`, `adg`), and receipt binding (`hop`, `tool_digest`, `args_digest`, `result_digest`). Python and TypeScript use the same encoding. CapCert `tool_digests` pins and `caar.tool-binding/v0` stay lowercase hex; verification compares the 32 bytes.
+
+### Future options only
+
+These are not implemented. They are recorded so a later change does not treat them as part of 0.6.0.
+
+1. **Parent-audience strictness.** v1 does not require a parent's `aud` to equal the child signer's `subject_id`. The child's CapCert and the parent's `dsg` are the limits. A later rule could require that binding and would reject a hop minted for one intermediary when another intermediary uses it as `par`.
+2. **Shared multi-replica artifact cache.** `ArtifactCache` is process-local. A shared store (for example Redis) would have to key entries by the digest the verifier computes, store canonical bytes, and re-verify anchor, revocation, and lifetime on every hit. It must not become a trust decision.
+
+### Not changed
+
+* **Presentation privacy.** Presentations reveal the caller's CapCerts to the server and to any TLS-terminating proxy, as v0 did.
+* **CapCert format** stays `caar.capcert/v0`. A compact CapCert would only shrink the one-time presentation.

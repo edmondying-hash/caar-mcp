@@ -21,6 +21,9 @@ from caar_mcp import (
 from caar_mcp.canonical import canonicalize
 from caar_mcp.hop import SIGNING_PREFIX
 from caar_mcp.keys import b64u_decode, b64u_encode, sign_bytes
+
+# A SHA-256 that is not the ledger pin, in the hop's unpadded base64url encoding.
+ALT_TDG = b64u_encode(bytes.fromhex("cd" * 32))
 from tests.conftest import NOW, ledger_balance, window
 
 AUD = "ledger-server"

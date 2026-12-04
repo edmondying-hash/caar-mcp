@@ -31,6 +31,7 @@ from caar_mcp.errors import (
     ScopeViolation,
     ToolPoisoned,
 )
+from caar_mcp.keys import b64u_encode
 from caar_mcp.functions import (
     FUNCTIONS_VERSION,
     FunctionCaller,
@@ -554,7 +555,7 @@ def test_receipt_binds_argument_and_result_digests() -> None:
         response["receipt"],
         world.server_key,
         "signature",
-        args_digest="ab" * 32,
+        args_digest=b64u_encode(bytes.fromhex("ab" * 32)),
     )
     with pytest.raises(ReceiptInvalid) as raised:
         world.caller.verify_response(swapped_args, request=request)

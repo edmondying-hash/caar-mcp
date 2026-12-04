@@ -1,0 +1,146 @@
+[
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "EdDSA",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 1531
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "EdDSA",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 3144
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "EdDSA",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 6371
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "ML-DSA-65",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 10771
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "ML-DSA-65",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 21624
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "ML-DSA-65",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 43331
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "ML-DSA-65-Ed25519",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 10964
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "ML-DSA-65-Ed25519",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 22011
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "ML-DSA-65-Ed25519",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 44104
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "SLH-DSA-SHA2-128s",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 15463
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "SLH-DSA-SHA2-128s",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 31008
+ },
+ {
+  "issuer_alg": "EdDSA",
+  "subject_alg": "SLH-DSA-SHA2-128s",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 62099
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "EdDSA",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 7448
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "EdDSA",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 14979
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "EdDSA",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 30040
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "ML-DSA-65",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 16688
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "ML-DSA-65",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 33459
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "ML-DSA-65",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 67000
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "ML-DSA-65-Ed25519",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 16882
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "ML-DSA-65-Ed25519",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 33846
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "ML-DSA-65-Ed25519",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 67774
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "SLH-DSA-SHA2-128s",
+  "chain_depth": 1,
+  "x_caar_hop_bytes": 21380
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "SLH-DSA-SHA2-128s",
+  "chain_depth": 2,
+  "x_caar_hop_bytes": 42843
+ },
+ {
+  "issuer_alg": "ML-DSA-65-Ed25519",
+  "subject_alg": "SLH-DSA-SHA2-128s",
+  "chain_depth": 4,
+  "x_caar_hop_bytes": 85768
+ }
+]

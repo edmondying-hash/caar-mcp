@@ -29,7 +29,7 @@ from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
-from caar_mcp.canonical import canonicalize, sha256_hex
+from caar_mcp.canonical import canonicalize, sha256_b64u
 from caar_mcp.errors import Malformed
 from caar_mcp.keys import b64u_decode, b64u_encode
 from caar_mcp.timeutil import ensure_utc
@@ -48,17 +48,17 @@ KIND_HOP = "hop"
 
 
 def capcert_digest(cert: dict[str, Any]) -> str:
-    """SHA-256 hex of the JCS bytes of the whole CapCert, signature included."""
+    """Unpadded base64url SHA-256 of the JCS bytes of the whole CapCert, signature included."""
     if not isinstance(cert, dict):
         raise Malformed("CapCert must be an object")
-    return sha256_hex(canonicalize(cert))
+    return sha256_b64u(canonicalize(cert))
 
 
 def token_digest(token: str) -> str:
-    """SHA-256 hex of the ASCII bytes of a hop token."""
+    """Unpadded base64url SHA-256 of the ASCII bytes of a hop token."""
     if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARS or not set(token) <= _TOKEN_CHARS:
         raise Malformed("hop token must be ASCII base64url segments")
-    return sha256_hex(token.encode("ascii"))
+    return sha256_b64u(token.encode("ascii"))
 
 
 def ref(kind: str, digest: str) -> str:
@@ -101,7 +101,7 @@ def build_presentation(
         raw = canonicalize(cert)
         if len(raw) > MAX_CAPCERT_BYTES:
             raise Malformed("CapCert exceeds the presentation size limit")
-        certs.setdefault(sha256_hex(raw), raw)
+        certs.setdefault(sha256_b64u(raw), raw)
     tokens: dict[str, str] = {}
     for token in hops:
         tokens.setdefault(token_digest(token), token)
@@ -136,7 +136,7 @@ def parse_presentation(value: object) -> Presentation:
         raw = canonicalize(cert)
         if len(raw) > MAX_CAPCERT_BYTES:
             raise Malformed("CapCert exceeds the presentation size limit")
-        certs[sha256_hex(raw)] = raw
+        certs[sha256_b64u(raw)] = raw
     tokens: dict[str, str] = {}
     for token in raw_hops:
         tokens[token_digest(token)] = token
@@ -212,7 +212,7 @@ class ArtifactCache:
         expires_at = min(ensure_utc(expires_at, what="expires_at"), now + self.max_ttl)
         if len(raw) > self.max_artifact_bytes or expires_at <= now:
             return False
-        if sha256_hex(raw) != digest:
+        if sha256_b64u(raw) != digest:
             raise Malformed("artifact digest does not match its bytes")
         with self._lock:
             table = self._entries[kind]
@@ -232,7 +232,7 @@ class ArtifactCache:
 
     def put_capcert(self, cert: dict[str, Any], *, expires_at: datetime, now: datetime) -> bool:
         raw = canonicalize(cert)
-        return self._put(KIND_CAPCERT, sha256_hex(raw), raw, expires_at=expires_at, now=now)
+        return self._put(KIND_CAPCERT, sha256_b64u(raw), raw, expires_at=expires_at, now=now)
 
     def put_hop(self, token: str, *, expires_at: datetime, now: datetime) -> bool:
         return self._put(KIND_HOP, token_digest(token), token.encode("ascii"), expires_at=expires_at, now=now)

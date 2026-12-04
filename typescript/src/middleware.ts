@@ -21,7 +21,7 @@ import {
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import { toolBindingDigest } from "./binding.js";
-import { canonicalize, jsonDigest } from "./canonical.js";
+import { canonicalize, jsonDigest, sameSha256 } from "./canonical.js";
 import {
   CapCert,
   ROLE_CALLER,
@@ -269,7 +269,7 @@ function enforceServerPolicy(
   if (typeof pinned !== "string" || !sameDigest(pinned, live)) {
     throw new ToolPoisoned("live tool does not match the server CapCert tool digest");
   }
-  if (!sameDigest(hop.toolDigest, live)) {
+  if (!sameSha256(hop.toolDigest, live)) {
     throw new ToolPoisoned("hop tool_digest does not match the live tool");
   }
   return tool;

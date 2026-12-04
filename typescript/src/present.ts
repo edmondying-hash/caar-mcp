@@ -17,7 +17,7 @@
  * the CapCert and the hop signature.
  */
 
-import { canonicalize, sha256Hex } from "./canonical.js";
+import { canonicalize, sha256B64u } from "./canonical.js";
 import type { CapCert } from "./capcert.js";
 import { Malformed } from "./errors.js";
 import { b64uDecode, b64uEncode } from "./keys.js";
@@ -47,20 +47,20 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-/** SHA-256 hex of the JCS bytes of the whole CapCert, signature included. */
+/** Unpadded base64url SHA-256 of the JCS bytes of the whole CapCert, signature included. */
 export function capcertDigest(cert: unknown): string {
   if (!isPlainObject(cert)) {
     throw new Malformed("CapCert must be an object");
   }
-  return sha256Hex(canonicalize(cert));
+  return sha256B64u(canonicalize(cert));
 }
 
-/** SHA-256 hex of the ASCII bytes of a hop token. */
+/** Unpadded base64url SHA-256 of the ASCII bytes of a hop token. */
 export function tokenDigest(token: unknown): string {
   if (typeof token !== "string" || !token || token.length > MAX_TOKEN_CHARS || !TOKEN_RE.test(token)) {
     throw new Malformed("hop token must be ASCII base64url segments");
   }
-  return sha256Hex(Buffer.from(token, "ascii"));
+  return sha256B64u(Buffer.from(token, "ascii"));
 }
 
 export function ref(kind: string, digest: string): string {
@@ -106,7 +106,7 @@ export function buildPresentation(capcerts: Iterable<CapCert> = [], hops: Iterab
     if (raw.length > MAX_CAPCERT_BYTES) {
       throw new Malformed("CapCert exceeds the presentation size limit");
     }
-    const digest = sha256Hex(raw);
+    const digest = sha256B64u(raw);
     if (!certs.has(digest)) {
       certs.set(digest, raw);
     }
@@ -159,7 +159,7 @@ export function parsePresentation(value: unknown): Presentation {
     if (raw.length > MAX_CAPCERT_BYTES) {
       throw new Malformed("CapCert exceeds the presentation size limit");
     }
-    certs.set(sha256Hex(raw), raw);
+    certs.set(sha256B64u(raw), raw);
   }
   const tokens = new Map<string, string>();
   for (const token of rawHops) {
@@ -254,7 +254,7 @@ export class ArtifactCache implements ArtifactStore {
     if (raw.length > this.maxArtifactBytes || expires <= nowMs) {
       return false;
     }
-    if (sha256Hex(raw) !== digest) {
+    if (sha256B64u(raw) !== digest) {
       throw new Malformed("artifact digest does not match its bytes");
     }
     const table = this.tables[kind]!;
@@ -279,7 +279,7 @@ export class ArtifactCache implements ArtifactStore {
 
   putCapcert(cert: CapCert, options: { expiresAt: Date; now: Date }): boolean {
     const raw = canonicalize(cert);
-    return this.put(KIND_CAPCERT, sha256Hex(raw), raw, options);
+    return this.put(KIND_CAPCERT, sha256B64u(raw), raw, options);
   }
 
   putHop(token: string, options: { expiresAt: Date; now: Date }): boolean {

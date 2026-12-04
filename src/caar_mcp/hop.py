@@ -8,7 +8,7 @@ A hop is a compact token::
 
 Each part is base64url exactly once. The claims name the signing CapCert
 (``cap``), any backing CapCerts (``bck``) and the parent hop (``par``) by
-SHA-256 digest instead of embedding them, so the token stays the same size
+unpadded base64url SHA-256 instead of embedding them, so the token stays the same size
 however long the chain is. The artifacts travel in a ``caar.present/v1``
 presentation, or are already in the verifier's ``ArtifactCache``.
 
@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from caar_mcp.anchor import coerce_registry, require_distinct_anchors, require_one_subject
-from caar_mcp.canonical import canonicalize, json_digest, sha256_hex
+from caar_mcp.canonical import canonicalize, digest_b64u_ok, json_digest_b64u, same_sha256, sha256_b64u, to_hop_digest
 from caar_mcp.capcert import ROLE_CALLER, TrustAnchor, cert_not_after, verify_capcert
 from caar_mcp.errors import (
     AnchorNotAccepted,
@@ -58,7 +58,6 @@ from caar_mcp.keys import (
     sign_bytes_async,
     verify_bytes,
 )
-from caar_mcp.binding import digest_hex_ok
 from caar_mcp.nonce import DEFAULT_FRESHNESS_WINDOW, AsyncNonceStore, MemoryNonceStore, NonceStore
 from caar_mcp.present import (
     KIND_CAPCERT,
@@ -162,7 +161,7 @@ class VerifiedHop:
 def request_body_digest(body: bytes) -> str:
     if not isinstance(body, (bytes, bytearray)):
         raise Malformed("request body must be bytes")
-    return sha256_hex(bytes(body))
+    return sha256_b64u(bytes(body))
 
 
 def args_digest(arguments: dict[str, Any] | None) -> str:
@@ -170,7 +169,7 @@ def args_digest(arguments: dict[str, Any] | None) -> str:
         arguments = {}
     if not isinstance(arguments, dict):
         raise Malformed("tool arguments must be a JSON object")
-    return json_digest(arguments)
+    return json_digest_b64u(arguments)
 
 
 def encode_token(claims: dict[str, Any], signature: str) -> str:
@@ -224,8 +223,8 @@ def _check_shape(claims: dict[str, Any]) -> None:
     check_ctx(claims["ctx"])
     _check_nonce(claims["jti"])
     for name in ("cap", "tdg", "adg"):
-        if not digest_hex_ok(claims[name]):
-            raise Malformed(f"hop {name} must be lowercase sha256 hex")
+        if not digest_b64u_ok(claims[name]):
+            raise Malformed(f"hop {name} must be unpadded base64url SHA-256")
     if claims["scp"] != _string_list(claims["scp"], "scp"):
         raise Malformed("hop scp must be sorted unique strings")
     for name in ("iat", "exp"):
@@ -236,14 +235,14 @@ def _check_shape(claims: dict[str, Any]) -> None:
         raise Malformed("hop exp must be after iat")
     if "bck" in claims:
         backing = claims["bck"]
-        if not isinstance(backing, list) or not backing or not all(digest_hex_ok(item) for item in backing):
-            raise Malformed("hop bck must be a non-empty list of sha256 hex")
+        if not isinstance(backing, list) or not backing or not all(digest_b64u_ok(item) for item in backing):
+            raise Malformed("hop bck must be a non-empty list of unpadded base64url SHA-256")
         if backing != sorted(set(backing)) or claims["cap"] in backing:
             raise Malformed("hop bck must be sorted, unique and distinct from cap")
     if "dsg" in claims and _downstream(claims["dsg"]) != claims["dsg"]:
         raise Malformed("hop dsg must hold sorted unique tools and scopes")
-    if "par" in claims and not digest_hex_ok(claims["par"]):
-        raise Malformed("hop par must be lowercase sha256 hex")
+    if "par" in claims and not digest_b64u_ok(claims["par"]):
+        raise Malformed("hop par must be unpadded base64url SHA-256")
 
 
 def _check_nonce(nonce: object) -> None:
@@ -395,8 +394,7 @@ def _prepare(
     subject_alg = algorithm_of_public_key(load_subject_public_key(verified))
     if signer.alg != subject_alg:
         raise AlgMismatch(f"signer alg {signer.alg!r} is not the CapCert subject_alg {subject_alg!r}")
-    if not digest_hex_ok(tool_digest):
-        raise Malformed("tool_digest must be lowercase sha256 hex")
+    tool_claim = to_hop_digest(tool_digest)
     if not isinstance(audience, str) or not audience:
         raise Malformed("hop audience must be a non-empty string")
     check_ctx(ctx)
@@ -421,7 +419,7 @@ def _prepare(
     else:
         presented = [verified]
     for cert in presented:
-        _check_caller_grant(cert, tool_name, scope_list, tool_digest, grant)
+        _check_caller_grant(cert, tool_name, scope_list, tool_claim, grant)
     iat = _epoch(now)
     exp = min(_epoch(now + ttl), int(cert_not_after(verified).timestamp()))
     if exp <= iat:
@@ -434,7 +432,7 @@ def _prepare(
         "ctx": ctx,
         "tool": tool_name,
         "scp": scope_list,
-        "tdg": tool_digest,
+        "tdg": tool_claim,
         "adg": request_body_digest(request_body) if request_body is not None else args_digest(arguments),
         "iat": iat,
         "exp": exp,
@@ -766,7 +764,7 @@ def _check_caller_grant(
     if not set(scopes) <= set(capcert["allowed_scopes"]):
         raise ScopeViolation("hop scopes are not a subset of the CapCert allowed_scopes")
     pinned = capcert["tool_digests"].get(tool_name)
-    if pinned is not None and not same_digest(pinned, tool_digest):
+    if pinned is not None and not same_sha256(pinned, tool_digest):
         raise ToolPoisoned("hop tool_digest does not match the CapCert pin")
     if downstream is None:
         return

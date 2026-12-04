@@ -10,10 +10,9 @@
  */
 
 import { type KeyObject, randomUUID } from "node:crypto";
-import { canonicalize, jsonDigest } from "./canonical.js";
+import { canonicalize, digestB64uOk, jsonDigestB64u } from "./canonical.js";
 import { Malformed, ReceiptInvalid } from "./errors.js";
 import { type SignedHop, type VerifiedHop, decodeToken } from "./hop.js";
-import { digestHexOk } from "./binding.js";
 import { tokenDigest } from "./present.js";
 import {
   bindAlgorithm,
@@ -124,7 +123,7 @@ export function resultDigestFromWire(result: WireToolResult): string {
   const content = (result.content === undefined ? [] : result.content) as unknown[];
   const resultType =
     typeof result.resultType === "string" && result.resultType ? result.resultType : "complete";
-  return jsonDigest(
+  return jsonDigestB64u(
     resultMaterial({
       content,
       isError: Boolean(result.isError ?? false),
@@ -278,8 +277,8 @@ export function verifyReceipt(
     }
   }
   for (const field of ["hop", "tool_digest", "args_digest", "result_digest"] as const) {
-    if (!digestHexOk(body[field])) {
-      throw new Malformed(`receipt ${field} must be lowercase sha256 hex`);
+    if (!digestB64uOk(body[field])) {
+      throw new Malformed(`receipt ${field} must be unpadded base64url SHA-256`);
     }
   }
   if (body.status !== "ok" && body.status !== "error") {

@@ -88,8 +88,9 @@ function uniqueLabels(value: unknown, what: string): string[] {
 }
 
 /**
- * Post-quantum subject algorithms an issuer may enable with
- * `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1`. SLH-DSA-SHA2-128f is left out on purpose:
+ * Post-quantum subject algorithms demo mode may enable with
+ * `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1`. Production ignores that variable.
+ * SLH-DSA-SHA2-128f is left out on purpose:
  * its 17 KB signature fits neither an `X-CAAR-Pop` nor an `X-CAAR-Hop` header.
  */
 export const PQ_SUBJECT_ALGS = [ALG_MLDSA65, ALG_MLDSA65_ED25519, ALG_SLHDSA_SHA2_128S] as const;

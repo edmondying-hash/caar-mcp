@@ -42,7 +42,7 @@ from caar_mcp.hop import MAX_HOP_DEPTH, SIGNING_PREFIX
 from caar_mcp.keys import b64u_decode, b64u_encode, sign_bytes
 from caar_mcp.present import MAX_TOKEN_CHARS
 from tests.conftest import NOW, evil_balance, ledger_balance, resign
-from tests.hopkit import AUD, ARGS, caller_cert, check, claims_of, forge, materials, mint, tamper
+from tests.hopkit import ALT_TDG, AUD, ARGS, caller_cert, check, claims_of, forge, materials, mint, tamper
 
 GRANT = {"tools": ["ledger_balance"], "scopes": ["ledger.read"]}
 
@@ -54,7 +54,10 @@ def test_happy_hop_verifies_under_the_capcert_subject() -> None:
     _, anchor, subject, cert, digest = materials()
     hop = mint(subject, cert, anchor)
     verified = check(hop, anchor)
-    assert verified.tool_digest == digest
+    from caar_mcp.canonical import digest_b64u_ok, same_sha256
+
+    assert digest_b64u_ok(verified.tool_digest)
+    assert same_sha256(verified.tool_digest, digest)
     assert verified.digest == token_digest(hop.token) == hop.digest
     assert verified.ctx == CTX_MCP and verified.audience == AUD
     claims = claims_of(hop.token)
@@ -104,8 +107,8 @@ def test_signature_without_domain_prefix_fails() -> None:
         {"ctx": CTX_FUNCTIONS},
         {"tool": "admin_wipe"},
         {"scp": ["ledger.read", "ledger.write"]},
-        {"adg": "00" * 32},
-        {"tdg": "11" * 32},
+        {"adg": ALT_TDG},
+        {"tdg": ALT_TDG},
         {"iat": 1},
         {"exp": 4102444800},
         {"jti": "A" * 22},
@@ -310,7 +313,25 @@ def test_capcert_pin_rejects_a_swapped_tool_digest() -> None:
         mint(subject, cert, anchor, tool_digest="ab" * 32)
     hop = mint(subject, cert, anchor)
     with pytest.raises(ToolPoisoned):
-        check(forge(hop.token, subject, tdg="ab" * 32), anchor, presentation=hop.presentation())
+        check(forge(hop.token, subject, tdg=ALT_TDG), anchor, presentation=hop.presentation())
+
+
+def test_hop_digests_are_unpadded_base64url() -> None:
+    from caar_mcp.canonical import digest_b64u_ok
+
+    _, anchor, subject, cert, pin = materials()
+    hop = mint(subject, cert, anchor)
+    claims = claims_of(hop.token)
+    for name in ("cap", "tdg", "adg"):
+        assert digest_b64u_ok(claims[name])
+        assert claims[name] != pin
+    assert len(claims["cap"]) == 43 and "=" not in claims["cap"]
+    with pytest.raises(Malformed):
+        check(forge(hop.token, subject, cap="ab" * 32), anchor, presentation=hop.presentation())
+    parent = mint(subject, cert, anchor, downstream={"tools": ["ledger_balance"], "scopes": ["ledger.read"]}, audience="child")
+    child = mint(subject, cert, anchor, parent=parent)
+    assert digest_b64u_ok(claims_of(child.token)["par"])
+    assert claims_of(child.token)["par"] == parent.digest
 
 
 def test_description_schema_and_code_each_change_the_one_digest() -> None:
@@ -524,7 +545,7 @@ def test_downstream_cannot_widen_tools_scopes_or_lifetime() -> None:
     ok = mint(keys[1], certs[1], anchor, parent=parent)
     present = ok.presentation()
     for changes in (
-        {"tool": "admin_wipe", "tdg": "cd" * 32},
+        {"tool": "admin_wipe", "tdg": ALT_TDG},
         {"scp": ["ledger.read", "ledger.write"]},
         {"exp": claims_of(parent.token)["exp"] + 1},
         {"dsg": {"tools": ["admin_wipe"], "scopes": ["ledger.read"]}},

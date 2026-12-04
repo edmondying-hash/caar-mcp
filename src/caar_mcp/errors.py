@@ -183,7 +183,7 @@ class UnknownKeyId(CaarError):
 class ArtifactUnknown(CaarError):
     """A hop names a CapCert or parent hop by digest that the verifier does not hold.
 
-    ``missing`` lists ``"capcert:<sha256 hex>"`` and ``"hop:<sha256 hex>"``
+    ``missing`` lists ``"capcert:<base64url sha256>"`` and ``"hop:<base64url sha256>"``
     references. The caller re-sends the call with a presentation that carries
     them (or presents them first). The digests are the caller's own claims, so
     echoing them leaks nothing.

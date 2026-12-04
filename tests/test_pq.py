@@ -25,8 +25,11 @@ from caar_mcp import (
     generate_private_key,
     issue_capcert,
     public_key_b64u,
+    http_ctx,
+    sign_hop,
     sign_request_hop,
     verify_capcert,
+    verify_hop,
     verify_request_hop,
 )
 from caar_mcp.anchor import PartyIssuerKey, TenTrustBackend, TrustAnchorRegistry
@@ -57,6 +60,7 @@ from caar_mcp.pq import (
     MLDSA65_SIGNATURE_SIZE,
     MLDSA65Ed25519PrivateKey,
     MLDSA65Ed25519PublicKey,
+    SLHDSA_ALGS,
     SLHDSAPrivateKey,
     composite_message_representative,
     slhdsa_available,
@@ -104,17 +108,21 @@ def _cert(issuer: object, subject_pub: str, *, subject_alg: str | None = None, r
 
 
 def _hop(caller: object, cert: dict, anchor: object):
-    return sign_request_hop(
+    """Sign on the body path so SLH-DSA subjects are included.
+
+    The HTTP header helpers refuse SLH-DSA. Callers that want a header hop
+    use ``sign_request_hop`` directly.
+    """
+    return sign_hop(
         private_key=caller,
         capcert=cert,
         anchor=anchor,
         tool_name="ledger_balance",
         scopes=["ledger.read"],
-        body=b'{"account":"acct-100"}',
+        request_body=b'{"account":"acct-100"}',
         tool_digest=DIGEST,
         audience="ledger",
-        method="POST",
-        target="/call",
+        ctx=http_ctx("POST", "/call"),
         now=NOW,
     )
 
@@ -300,9 +308,42 @@ def test_capcert_and_hop_round_trip(which: str) -> None:
         if which != "issuer":
             assert cert["subject_alg"] == caller.alg
         hop = _hop(caller, cert, anchor)
-        assert decode_hop_header(hop.token)["cap"] == capcert_digest(cert)
-        assert decode_hop_header(hop.token)["alg"] == as_signer(caller).alg
-        assert _verify_header(hop, anchor).tool_name == "ledger_balance"
+        subject_alg = as_signer(caller).alg
+        if subject_alg in SLHDSA_ALGS:
+            with pytest.raises(Malformed, match="body-only"):
+                decode_hop_header(hop.token)
+            with pytest.raises(Malformed, match="body-only"):
+                sign_request_hop(
+                    private_key=caller,
+                    capcert=cert,
+                    anchor=anchor,
+                    tool_name="ledger_balance",
+                    scopes=["ledger.read"],
+                    body=b'{"account":"acct-100"}',
+                    tool_digest=DIGEST,
+                    audience="ledger",
+                    method="POST",
+                    target="/call",
+                    now=NOW,
+                )
+            with pytest.raises(Malformed, match="body-only"):
+                _verify_header(hop, anchor)
+            verified = verify_hop(
+                hop.token,
+                anchor=anchor,
+                now=NOW,
+                nonce_cache=MemoryNonceStore(now=lambda: NOW),
+                expected_audience="ledger",
+                expected_ctx=http_ctx("POST", "/call"),
+                body=b'{"account":"acct-100"}',
+                presentation=hop.presentation(),
+            )
+            assert verified.tool_name == "ledger_balance"
+            assert verified.alg == subject_alg
+        else:
+            assert decode_hop_header(hop.token)["cap"] == capcert_digest(cert)
+            assert decode_hop_header(hop.token)["alg"] == subject_alg
+            assert _verify_header(hop, anchor).tool_name == "ledger_balance"
 
 
 def _fresh(alg: str) -> object:

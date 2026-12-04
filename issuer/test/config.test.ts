@@ -102,6 +102,34 @@ describe("loadConfig", () => {
     ).toThrow(/could not be decrypted/);
   });
 
+  it("ignores CAAR_ISSUER_ALLOW_PQ_SUBJECTS in production and honors it in demo", () => {
+    const pem = encryptedEd25519("correct-horse-battery");
+    const keys = JSON.stringify({
+      active_key_id: "ed-2026",
+      keys: [{ key_id: "ed-2026", alg: "EdDSA", encrypted_pkcs8_pem: pem, passphrase: "correct-horse-battery" }],
+    });
+    const { logger, lines } = capture();
+    const production = loadConfig(baseEnv({ CAAR_ISSUER_KEYS: keys, CAAR_ISSUER_ALLOW_PQ_SUBJECTS: "1" }), logger);
+    expect(production.mode).toBe("production");
+    expect(production.allowPqSubjects).toBe(false);
+    expect(lines.join("\n")).toMatch(/CAAR_ISSUER_ALLOW_PQ_SUBJECTS is demo-only/);
+
+    const { logger: demoLogger, lines: demoLines } = capture();
+    const demo = loadConfig(
+      {
+        CAAR_ISSUER_MODE: "demo",
+        CAAR_ISSUER_PARTY_ID: "pty_demo",
+        CAAR_ISSUER_ADMIN_KEY: ADMIN,
+        CAAR_ISSUER_STORE: "memory",
+        CAAR_ISSUER_ALLOW_PQ_SUBJECTS: "true",
+      },
+      demoLogger,
+    );
+    expect(demo.mode).toBe("demo");
+    expect(demo.allowPqSubjects).toBe(true);
+    expect(demoLines.join("\n")).not.toMatch(/demo-only/);
+  });
+
   it("generates an ephemeral key only in explicit demo mode", () => {
     const { logger, lines } = capture();
     const config = loadConfig(

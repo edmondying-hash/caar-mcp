@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from caar_mcp.binding import tool_binding_digest
-from caar_mcp.canonical import canonicalize, json_digest
+from caar_mcp.canonical import canonicalize, json_digest, same_sha256
 from caar_mcp.anchor import coerce_registry
 from caar_mcp.capcert import (
     ROLE_CALLER,
@@ -541,7 +541,7 @@ class FunctionVerifier:
         pinned = server["tool_digests"].get(hop.tool_name)
         if not isinstance(pinned, str) or not same_digest(pinned, live):
             raise ToolPoisoned("live function does not match the server CapCert binding digest")
-        if not same_digest(hop.tool_digest, live):
+        if not same_sha256(hop.tool_digest, live):
             raise ToolPoisoned("hop tool_digest does not match the live function")
         return fn
 

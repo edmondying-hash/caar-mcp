@@ -10,7 +10,7 @@
 
 import { KeyObject } from "node:crypto";
 import { toolBindingDigest } from "../binding.js";
-import { canonicalize, jsonDigest } from "../canonical.js";
+import { canonicalize, jsonDigest, sameSha256 } from "../canonical.js";
 import { coerceRegistry } from "../anchor.js";
 import {
   CapCert,
@@ -657,7 +657,7 @@ export class FunctionVerifier {
     if (typeof pinned !== "string" || !sameDigest(pinned, live)) {
       throw new ToolPoisoned("live function does not match the server CapCert binding digest");
     }
-    if (!sameDigest(hop.toolDigest, live)) {
+    if (!sameSha256(hop.toolDigest, live)) {
       throw new ToolPoisoned("hop tool_digest does not match the live function");
     }
     return spec;

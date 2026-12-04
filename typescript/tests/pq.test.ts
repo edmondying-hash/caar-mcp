@@ -26,7 +26,9 @@ import {
   loadPublicKey,
   pqSupported,
   publicKeyB64u,
+  requestHeaders,
   signHop,
+  signRequestHop,
   verifyCapcert,
   verifyHop,
   CTX_MCP,
@@ -295,5 +297,19 @@ describe.skipIf(!slh)("SLH-DSA (Node OpenSSL 3.5+)", () => {
     const v = verifyHop(h.token, { ...bind(h), anchor, now: NOW, nonceCache: new MemoryNonceStore() });
     expect(v.alg).toBe(ALG_SLHDSA_SHA2_128F);
     expect(h.token.length).toBeGreaterThan(DEFAULT_HEADER_BUDGET);
+    expect(() => signRequestHop({
+      privateKey: caller,
+      capcert: c,
+      anchor,
+      toolName: "ledger_balance",
+      scopes: ["ledger.read"],
+      body: Buffer.from("{}"),
+      toolDigest: DIGEST,
+      audience: "ledger",
+      method: "POST",
+      target: "/call",
+      now: NOW,
+    })).toThrow(/body-only/);
+    expect(() => requestHeaders(h)).toThrow(/body-only/);
   });
 });

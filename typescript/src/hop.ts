@@ -6,8 +6,8 @@
  *     signature = Sign(subject key, "caar.hop/v1" || 0x00 || claims)
  *
  * Each part is base64url exactly once. The claims name the signing CapCert
- * (`cap`), backing CapCerts (`bck`) and the parent hop (`par`) by SHA-256
- * digest instead of embedding them. The artifacts travel in a
+ * (`cap`), backing CapCerts (`bck`) and the parent hop (`par`) by unpadded
+ * base64url SHA-256 instead of embedding them. The artifacts travel in a
  * `caar.present/v1` presentation or are already in the verifier's cache.
  *
  * The only verification key is the subject key of the issuer-signed CapCert
@@ -15,10 +15,9 @@
  * algorithm (the CapCert `subject_alg`). There is no default.
  */
 
-import { type KeyObject, createHash, randomBytes } from "node:crypto";
+import { type KeyObject, randomBytes } from "node:crypto";
 import { coerceRegistry, requireDistinctAnchors, requireOneSubject } from "./anchor.js";
-import { digestHexOk } from "./binding.js";
-import { canonicalize, jsonDigest } from "./canonical.js";
+import { canonicalize, digestB64uOk, jsonDigestB64u, sameSha256, sha256B64u, toHopDigest } from "./canonical.js";
 import { type CapCert, ROLE_CALLER, certNotAfter, verifyCapcert } from "./capcert.js";
 import {
   AlgMismatch,
@@ -144,7 +143,7 @@ export function requestBodyDigest(body: Uint8Array): string {
   if (!(body instanceof Uint8Array)) {
     throw new Malformed("request body must be bytes");
   }
-  return createHash("sha256").update(body).digest("hex");
+  return sha256B64u(body);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -160,7 +159,7 @@ export function argsDigest(argumentsObj: Record<string, unknown> | null | undefi
   if (!isPlainObject(effective)) {
     throw new Malformed("tool arguments must be a JSON object");
   }
-  return jsonDigest(effective);
+  return jsonDigestB64u(effective);
 }
 
 export function checkCtx(value: unknown): string {
@@ -274,8 +273,8 @@ function checkShape(claims: Record<string, unknown>): void {
   checkCtx(claims.ctx);
   checkNonce(claims.jti);
   for (const name of ["cap", "tdg", "adg"]) {
-    if (!digestHexOk(claims[name])) {
-      throw new Malformed(`hop ${name} must be lowercase sha256 hex`);
+    if (!digestB64uOk(claims[name])) {
+      throw new Malformed(`hop ${name} must be unpadded base64url SHA-256`);
     }
   }
   if (!sameList(claims.scp, stringList(claims.scp, "scp"))) {
@@ -292,8 +291,8 @@ function checkShape(claims: Record<string, unknown>): void {
   }
   if ("bck" in claims) {
     const backing = claims.bck;
-    if (!Array.isArray(backing) || backing.length === 0 || !backing.every((item) => digestHexOk(item))) {
-      throw new Malformed("hop bck must be a non-empty list of sha256 hex");
+    if (!Array.isArray(backing) || backing.length === 0 || !backing.every((item) => digestB64uOk(item))) {
+      throw new Malformed("hop bck must be a non-empty list of unpadded base64url SHA-256");
     }
     const sorted = [...new Set(backing as string[])].sort();
     if (!sameList(backing, sorted) || (backing as unknown[]).includes(claims.cap)) {
@@ -307,8 +306,8 @@ function checkShape(claims: Record<string, unknown>): void {
       throw new Malformed("hop dsg must hold sorted unique tools and scopes");
     }
   }
-  if ("par" in claims && !digestHexOk(claims.par)) {
-    throw new Malformed("hop par must be lowercase sha256 hex");
+  if ("par" in claims && !digestB64uOk(claims.par)) {
+    throw new Malformed("hop par must be unpadded base64url SHA-256");
   }
 }
 
@@ -420,9 +419,7 @@ function prepare(options: SignHopOptions, signer: Signer): { claims: HopClaims; 
   if (signer.alg !== subjectAlg) {
     throw new AlgMismatch(`signer alg '${signer.alg}' is not the CapCert subject_alg '${subjectAlg}'`);
   }
-  if (!digestHexOk(toolDigest)) {
-    throw new Malformed("tool_digest must be lowercase sha256 hex");
-  }
+  const toolClaim = toHopDigest(toolDigest);
   if (typeof audience !== "string" || !audience) {
     throw new Malformed("hop audience must be a non-empty string");
   }
@@ -453,7 +450,7 @@ function prepare(options: SignHopOptions, signer: Signer): { claims: HopClaims; 
     granting = [verified];
   }
   for (const cert of granting) {
-    checkCallerGrant(cert, toolName, scopeList, toolDigest, grant);
+    checkCallerGrant(cert, toolName, scopeList, toolClaim, grant);
   }
   const iat = epochSeconds(nowDate);
   const exp = Math.min(
@@ -471,7 +468,7 @@ function prepare(options: SignHopOptions, signer: Signer): { claims: HopClaims; 
     ctx,
     tool: toolName,
     scp: scopeList,
-    tdg: toolDigest,
+    tdg: toolClaim,
     adg: requestBody !== null ? requestBodyDigest(requestBody) : argsDigest(args),
     iat,
     exp,
@@ -824,7 +821,7 @@ function checkCallerGrant(
     throw new ScopeViolation("hop scopes are not a subset of the CapCert allowed_scopes");
   }
   const pinned = capcert.tool_digests[toolName];
-  if (pinned !== undefined && !sameDigest(pinned, toolDigest)) {
+  if (pinned !== undefined && !sameSha256(pinned, toolDigest)) {
     throw new ToolPoisoned("hop tool_digest does not match the CapCert pin");
   }
   if (downstream === null) {

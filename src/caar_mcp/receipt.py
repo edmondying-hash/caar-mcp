@@ -1,6 +1,6 @@
 """Receipts signed by the server CapCert subject key.
 
-The signature covers the SHA-256 digest of the exact hop token that authorized
+The signature covers the unpadded base64url SHA-256 of the exact hop token that authorized
 the call (``hop``), the tool name, tool digest, argument digest, and a digest of
 the tool result. Binding the whole token also binds its ``aud``, ``ctx``,
 ``jti``, CapCert digest and parent digest. It does not cover ``_meta``, so attaching the
@@ -14,10 +14,9 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from caar_mcp.canonical import canonicalize, json_digest
+from caar_mcp.canonical import canonicalize, digest_b64u_ok, json_digest_b64u
 from caar_mcp.errors import Malformed, ReceiptInvalid
 from caar_mcp.hop import SignedHop, VerifiedHop, decode_token
-from caar_mcp.binding import digest_hex_ok
 from caar_mcp.present import token_digest
 from caar_mcp.keys import (
     bind_algorithm,
@@ -76,7 +75,7 @@ def result_digest_from_wire(result: dict[str, Any]) -> str:
     if not isinstance(result, dict):
         raise Malformed("tool result must be an object")
     content = result.get("content")
-    return json_digest(
+    return json_digest_b64u(
         result_material(
             content=[] if content is None else content,
             is_error=bool(result.get("isError", False)),
@@ -91,7 +90,7 @@ def result_digest_from_client(result: Any) -> str:
     content = [
         block.model_dump(mode="json", by_alias=True, exclude_none=True) for block in result.content
     ]
-    return json_digest(
+    return json_digest_b64u(
         result_material(
             content=content,
             is_error=bool(result.is_error),
@@ -234,8 +233,8 @@ def verify_receipt(
         if not isinstance(body.get(field), str) or not body[field]:
             raise Malformed(f"receipt {field} must be a non-empty string")
     for field in ("hop", "tool_digest", "args_digest", "result_digest"):
-        if not digest_hex_ok(body.get(field)):
-            raise Malformed(f"receipt {field} must be lowercase sha256 hex")
+        if not digest_b64u_ok(body.get(field)):
+            raise Malformed(f"receipt {field} must be unpadded base64url SHA-256")
     if body["status"] not in ("ok", "error"):
         raise Malformed("receipt status must be ok or error")
     verify_bytes(

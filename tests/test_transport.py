@@ -93,6 +93,73 @@ def test_presentation_that_does_not_fit_is_left_out() -> None:
     assert set(headers) == {HOP_HEADER}
 
 
+def test_slh_dsa_hops_are_not_emitted_or_accepted_as_headers() -> None:
+    """SLH-DSA subjects stay on MCP _meta and the function-call body."""
+    from dataclasses import replace
+
+    from caar_mcp import build_presentation, encode_present_header, verify_hop
+    from caar_mcp.errors import AlgMismatch
+    from caar_mcp.pq import ALG_SLHDSA_SHA2_128S
+    from tests.hopkit import forge
+
+    _, anchor, caller, cert, digest = materials()
+    hop = sign_request_hop(
+        private_key=caller,
+        capcert=cert,
+        anchor=anchor,
+        tool_name="ledger_balance",
+        scopes=["ledger.read"],
+        body=BODY,
+        tool_digest=digest,
+        audience="ledger",
+        method="POST",
+        target="/v1/balance",
+        now=NOW,
+    )
+    slh = forge(hop.token, caller, alg=ALG_SLHDSA_SHA2_128S)
+    with pytest.raises(Malformed, match="body-only"):
+        request_headers(replace(hop, token=slh))
+    with pytest.raises(Malformed, match="body-only"):
+        decode_hop_header(slh)
+    with pytest.raises(Malformed, match="X-CAAR-Hop"):
+        verify_request_hop(
+            slh,
+            body=BODY,
+            method="POST",
+            target="/v1/balance",
+            anchor=anchor,
+            nonce_cache=MemoryNonceStore(now=lambda: NOW),
+            expected_audience="ledger",
+            now=NOW,
+        )
+    with pytest.raises(AlgMismatch):
+        verify_hop(
+            slh,
+            anchor=anchor,
+            now=NOW,
+            nonce_cache=MemoryNonceStore(now=lambda: NOW),
+            expected_audience="ledger",
+            expected_ctx="http:POST /v1/balance",
+            body=BODY,
+            presentation=hop.presentation(),
+        )
+    present = encode_present_header(build_presentation(hop.capcerts, [slh]))
+    with pytest.raises(Malformed, match="X-CAAR-Present"):
+        verify_request_hop(
+            hop.token,
+            present_header=present,
+            body=BODY,
+            method="POST",
+            target="/v1/balance",
+            anchor=anchor,
+            nonce_cache=MemoryNonceStore(now=lambda: NOW),
+            expected_audience="ledger",
+            now=NOW,
+        )
+    with pytest.raises(Malformed, match="X-CAAR-Present"):
+        request_headers(replace(hop, hops=(slh,)), present=True)
+
+
 def test_header_rejects_noncanonical_or_wrong_shape() -> None:
     with pytest.raises(Malformed):
         decode_hop_header(b64u_encode(b'{"v":"caar.hop/v1", "x":1}') + ".AAAA")

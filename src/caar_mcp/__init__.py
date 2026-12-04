@@ -14,7 +14,7 @@ from caar_mcp.anchor import (
     TrustAnchorRegistry,
 )
 from caar_mcp.binding import tool_binding_digest, tool_binding_material
-from caar_mcp.canonical import canonicalize, json_digest
+from caar_mcp.canonical import canonicalize, json_digest, json_digest_b64u, same_sha256, sha256_b64u
 from caar_mcp.capcert import (
     DEFAULT_CAPCERT_LIFETIME,
     ROLE_CALLER,
@@ -182,11 +182,14 @@ __all__ = [
     "issue_capcert_async",
     "issue_function_capcert",
     "json_digest",
+    "json_digest_b64u",
     "load_issuer_private_key",
     "load_issuer_public_key",
     "load_revocation_list",
     "parse_model_call",
     "public_key_b64u",
+    "same_sha256",
+    "sha256_b64u",
     "sign_hop",
     "sign_hop_async",
     "sign_request_hop",

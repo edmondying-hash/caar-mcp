@@ -13,7 +13,16 @@ export {
 } from "./binding.js";
 export type { ToolBindingMaterial, ToolBindingOptions } from "./binding.js";
 
-export { canonicalize, jsonDigest, sha256Hex } from "./canonical.js";
+export {
+  canonicalize,
+  digestB64uOk,
+  jsonDigest,
+  jsonDigestB64u,
+  sameSha256,
+  sha256B64u,
+  sha256Hex,
+  toHopDigest,
+} from "./canonical.js";
 
 export {
   CAPCERT_VERSION,

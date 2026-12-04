@@ -4,16 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ALG_SLHDSA_SHA2_128S,
+  AlgMismatch,
   ArgsDigestMismatch,
   ArtifactCache,
   ArtifactUnknown,
   AudienceMismatch,
   DEFAULT_HEADER_BUDGET,
   HOP_HEADER,
+  Malformed,
   MemoryNonceStore,
   PRESENT_HEADER,
   ROLE_CALLER,
   TrustAnchor,
+  buildPresentation,
   decodeHopHeader,
   decodePresentHeader,
   encodePresentHeader,
@@ -24,9 +28,11 @@ import {
   publicKeyOf,
   requestHeaders,
   signRequestHop,
+  verifyHop,
   verifyRequestHop,
 } from "../src/index.js";
 import { NOW, window } from "./helpers.js";
+import { forge } from "./hopkit.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const BODY = Buffer.from('{"account":"acct-100"}');
@@ -63,7 +69,7 @@ function setup() {
       target,
       now: NOW,
     });
-  return { anchor, cert, sign, issuerPub: publicKeyB64u(issuer) };
+  return { anchor, cert, caller, sign, issuerPub: publicKeyB64u(issuer) };
 }
 
 function serve(
@@ -118,6 +124,55 @@ describe("X-CAAR-Hop / X-CAAR-Present", () => {
     const encoded = encodePresentHeader(hop.presentation());
     expect(decodePresentHeader(encoded)).toEqual(hop.presentation());
     expect(() => decodePresentHeader(`${encoded}=`)).toThrow();
+  });
+
+  it("refuses SLH-DSA hop tokens on HTTP headers and still verifies them on the body path's alg check", () => {
+    const { anchor, caller, sign } = setup();
+    const hop = sign();
+    const slh = forge(hop.token, caller, { alg: ALG_SLHDSA_SHA2_128S });
+    expect(() => requestHeaders({ ...hop, token: slh })).toThrow(Malformed);
+    expect(() => decodeHopHeader(slh)).toThrow(/body-only/);
+    expect(() =>
+      verifyRequestHop(slh, {
+        body: BODY,
+        method: "POST",
+        target: "/v1/balance",
+        anchor,
+        nonceCache: new MemoryNonceStore({ now: () => NOW }),
+        expectedAudience: "ledger",
+        now: NOW,
+      }),
+    ).toThrow(/X-CAAR-Hop/);
+    expect(() =>
+      verifyHop(slh, {
+        anchor,
+        now: NOW,
+        nonceCache: new MemoryNonceStore({ now: () => NOW }),
+        expectedAudience: "ledger",
+        expectedCtx: "http:POST /v1/balance",
+        body: BODY,
+        presentation: hop.presentation(),
+      }),
+    ).toThrow(AlgMismatch);
+    const present = encodePresentHeader(buildPresentation(hop.capcerts, [slh]));
+    expect(() =>
+      verifyRequestHop(hop.token, {
+        presentHeader: present,
+        body: BODY,
+        method: "POST",
+        target: "/v1/balance",
+        anchor,
+        nonceCache: new MemoryNonceStore({ now: () => NOW }),
+        expectedAudience: "ledger",
+        now: NOW,
+      }),
+    ).toThrow(/X-CAAR-Present/);
+    expect(() =>
+      requestHeaders(
+        { ...hop, presentation: () => buildPresentation(hop.capcerts, [slh]) },
+        { present: true },
+      ),
+    ).toThrow(/X-CAAR-Present/);
   });
 
   it("verifies a TypeScript header in Python and a Python header in TypeScript", () => {

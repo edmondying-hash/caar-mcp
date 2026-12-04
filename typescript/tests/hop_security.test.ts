@@ -1,5 +1,6 @@
 /** caar.hop/v1: key binding, tamper, downgrade, encoding, replay, binding, cache, chains. */
 import { describe, expect, it } from "vitest";
+import { sameSha256 } from "../src/canonical.js";
 import {
   AlgMismatch,
   ArgsDigestMismatch,
@@ -36,7 +37,7 @@ import {
 } from "../src/index.js";
 import type { CapCert, SignedHop, VerifiedHop } from "../src/index.js";
 import { NOW, evilBalance, ledgerBalance, resign } from "./helpers.js";
-import { ARGS, AUD, callerCert, check, claimsOf, forge, materials, mint, signRaw, tamper } from "./hopkit.js";
+import { ALT_TDG, ARGS, AUD, callerCert, check, claimsOf, forge, materials, mint, signRaw, tamper } from "./hopkit.js";
 
 const GRANT = { tools: ["ledger_balance"], scopes: ["ledger.read"] };
 const HOUR = 3_600_000;
@@ -75,7 +76,8 @@ describe("hop v1: happy path", () => {
     const { anchor, subject, cert, digest } = materials();
     const hop = mint(subject, cert, anchor);
     const verified = check(hop, anchor);
-    expect(verified.toolDigest).toBe(digest);
+    expect(verified.toolDigest).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(sameSha256(verified.toolDigest, digest)).toBe(true);
     expect(verified.digest).toBe(tokenDigest(hop.token));
     expect(hop.digest).toBe(verified.digest);
     expect(verified.ctx).toBe(CTX_MCP);
@@ -122,8 +124,8 @@ describe("hop v1: signature and tamper", () => {
     { ctx: CTX_FUNCTIONS },
     { tool: "admin_wipe" },
     { scp: ["ledger.read", "ledger.write"] },
-    { adg: "00".repeat(32) },
-    { tdg: "11".repeat(32) },
+    { adg: ALT_TDG },
+    { tdg: ALT_TDG },
     { iat: 1 },
     { exp: 4102444800 },
     { jti: "A".repeat(22) },
@@ -320,8 +322,28 @@ describe("hop v1: grants", () => {
     expect(() => mint(subject, cert, anchor, { toolDigest: "ab".repeat(32) })).toThrow(ToolPoisoned);
     const hop = mint(subject, cert, anchor);
     expect(() =>
-      check(forge(hop.token, subject, { tdg: "ab".repeat(32) }), anchor, { presentation: hop.presentation() }),
+      check(forge(hop.token, subject, { tdg: ALT_TDG }), anchor, { presentation: hop.presentation() }),
     ).toThrow(ToolPoisoned);
+  });
+
+  it("stores cap, tdg, adg and par as unpadded base64url SHA-256", () => {
+    const { anchor, subject, cert } = materials();
+    const hop = mint(subject, cert, anchor);
+    const claims = claimsOf(hop.token);
+    for (const name of ["cap", "tdg", "adg"] as const) {
+      expect(claims[name]).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    }
+    expect(claims.tdg).not.toBe(cert.tool_digests.ledger_balance);
+    expect(() => check(forge(hop.token, subject, { cap: "ab".repeat(32) }), anchor, { presentation: hop.presentation() })).toThrow(
+      Malformed,
+    );
+    const parent = mint(subject, cert, anchor, {
+      downstream: { tools: ["ledger_balance"], scopes: ["ledger.read"] },
+      audience: "child",
+    });
+    const child = mint(subject, cert, anchor, { parent });
+    expect(claimsOf(child.token).par).toBe(parent.digest);
+    expect(String(claimsOf(child.token).par)).toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
 
   it("changes the one digest for description, schema or code", () => {
@@ -506,7 +528,7 @@ describe("hop v1: chains", () => {
     const ok = mint(keys[1], certs[1], anchor, { parent });
     const presentation = ok.presentation();
     for (const changes of [
-      { tool: "admin_wipe", tdg: "cd".repeat(32) },
+      { tool: "admin_wipe", tdg: ALT_TDG },
       { scp: ["ledger.read", "ledger.write"] },
       { exp: (claimsOf(parent.token).exp as number) + 1 },
       { dsg: { tools: ["admin_wipe"], scopes: ["ledger.read"] } },

@@ -21,6 +21,9 @@ import {
 import type { CapCert, SignHopOptions, SignedHop, VerifiedHop, VerifyHopOptions } from "../src/index.js";
 import { NOW, ledgerBalance } from "./helpers.js";
 
+/** A SHA-256 that is not the ledger pin, in the hop's unpadded base64url encoding. */
+export const ALT_TDG = Buffer.alloc(32, 0xcd).toString("base64url");
+
 export const AUD = "ledger-server";
 export const ARGS = { account: "acct-100" };
 const HOUR = 60 * 60 * 1000;

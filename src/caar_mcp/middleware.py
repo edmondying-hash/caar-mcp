@@ -22,7 +22,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import INVALID_PARAMS
 
 from caar_mcp.binding import tool_binding_digest
-from caar_mcp.canonical import json_digest
+from caar_mcp.canonical import json_digest, same_sha256
 from caar_mcp.capcert import (
     ROLE_CALLER,
     ROLE_SERVER,
@@ -404,5 +404,5 @@ def _enforce_server_policy(
     pinned = server_cert["tool_digests"].get(hop.tool_name)
     if not isinstance(pinned, str) or not same_digest(pinned, live):
         raise ToolPoisoned("live tool does not match the server CapCert tool digest")
-    if not same_digest(hop.tool_digest, live):
+    if not same_sha256(hop.tool_digest, live):
         raise ToolPoisoned("hop tool_digest does not match the live tool")

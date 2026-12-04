@@ -113,7 +113,18 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
   }
   const maxTtlSeconds = intEnv(env, "CAAR_ISSUER_MAX_TTL_SECONDS", 86_400, 60, 604_800);
   const demoTools = flag(env.CAAR_ISSUER_DEMO_TOOLS);
-  const allowPqSubjects = flag(env.CAAR_ISSUER_ALLOW_PQ_SUBJECTS);
+  // PQ subject keys are a demo. Production ignores the flag so a copied
+  // environment cannot certify ML-DSA or SLH-DSA subjects.
+  let allowPqSubjects = false;
+  if (flag(env.CAAR_ISSUER_ALLOW_PQ_SUBJECTS)) {
+    if (mode === "production") {
+      logger.info("pq_subjects_ignored", {
+        warning: "CAAR_ISSUER_ALLOW_PQ_SUBJECTS is demo-only and is ignored in production mode",
+      });
+    } else {
+      allowPqSubjects = true;
+    }
+  }
   const demoClientKey = env.CAAR_ISSUER_DEMO_CLIENT_KEY;
   const storeRaw = env.CAAR_ISSUER_STORE ?? "postgres";
   if (storeRaw !== "memory" && storeRaw !== "postgres") {

@@ -113,16 +113,16 @@ The decoded claims of that token:
 
 ```json
 {
-  "adg": "<sha256 hex>",
+  "adg": "<unpadded base64url SHA-256>",
   "alg": "EdDSA",
   "aud": "ledger-server",
-  "cap": "<sha256 hex of JCS(caller CapCert)>",
+  "cap": "<unpadded base64url SHA-256 of JCS(caller CapCert)>",
   "ctx": "fn:call",
   "exp": 1795867260,
   "iat": 1795867200,
   "jti": "<22+ base64url chars>",
   "scp": ["ledger.read"],
-  "tdg": "<sha256 hex>",
+  "tdg": "<unpadded base64url SHA-256; same bytes as the hex CapCert pin>",
   "tool": "ledger_balance",
   "v": "caar.hop/v1"
 }
@@ -130,7 +130,7 @@ The decoded claims of that token:
 
 The signature covers `"caar.hop/v1" || 0x00 || claims_bytes`, where `claims_bytes` must be the exact RFC 8785 encoding. Verification uses the subject key of the CapCert whose digest is `cap`; the token carries no key. `alg` is required and must match that key (a P-256 subject requires `ES256` and CapCert `subject_alg` `ES256`). `issuer_key_id` selects one registered key of the issuing party.
 
-REST clients send the token in the `X-CAAR-Hop` header with `ctx = "http:<METHOD> <target>"`, plus `X-CAAR-Present` on a cold call. `adg` is then SHA-256 of the raw request body. `verify_request_hop` checks the token, CapCert chain, nonce, audience, method, target, and that body hash without MCP `_meta`.
+REST clients send the token in the `X-CAAR-Hop` header with `ctx = "http:<METHOD> <target>"`, plus `X-CAAR-Present` on a cold call. `adg` is then unpadded base64url SHA-256 of the raw request body. `verify_request_hop` checks the token, CapCert chain, nonce, audience, method, target, and that body hash without MCP `_meta`. SLH-DSA subjects are not sent or accepted on those headers. Carry them in this function-call body (`hop` and `present`) or in MCP `_meta.caar`.
 
 `FunctionVerifier.dispatch` then:
 
@@ -144,7 +144,7 @@ A hop that verifies and is then refused has consumed its nonce. Sign a new hop. 
 
 ## Receipt and response
 
-The receipt is `caar.receipt/v1`. It binds the call by `hop`, the SHA-256 of the token, plus `tool_name`, `tool_digest`, and `args_digest`. `result_digest` is SHA-256 of the JCS encoding of `caar.result/v0`:
+The receipt is `caar.receipt/v1`. It binds the call by `hop`, the unpadded base64url SHA-256 of the token, plus `tool_name`, `tool_digest`, and `args_digest`. `result_digest` is the same encoding of the JCS bytes of `caar.result/v0`:
 
 * `content`: one text block. Strings are used as-is. Any other return value must be an RFC 8785 value; the text is its JCS encoding.
 * `is_error`: false for a normal return.
@@ -178,7 +178,7 @@ Success response:
 }
 ```
 
-An `artifact_unknown` refusal adds `"missing": ["capcert:<sha256 hex>"]`. Resend with `present`; the `jti` was not spent.
+An `artifact_unknown` refusal adds `"missing": ["capcert:<unpadded base64url SHA-256>"]`. Resend with `present`; the `jti` was not spent.
 
 `dispatch` raises instead. Use `dispatch` in process. Use `handle_request` at a boundary.
 

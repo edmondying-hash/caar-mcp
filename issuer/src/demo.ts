@@ -27,6 +27,7 @@ import {
   signReceiptAsync,
   verifyCapcert,
   signToolManifestAsync,
+  sameSha256,
   verifyRequestHop,
   type CapCert,
   type SyncSigner,
@@ -302,7 +303,7 @@ export async function createDemoState(options: {
       });
       const spec = registry.get(verified.toolName);
       const live = registry.digest(verified.toolName);
-      if (verified.toolDigest !== live) {
+      if (!sameSha256(verified.toolDigest, live)) {
         throw new ToolPoisoned("hop tool_digest does not match the live tool");
       }
       const pinned = cert.tool_digests[verified.toolName];
