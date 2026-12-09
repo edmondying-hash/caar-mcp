@@ -1,12 +1,15 @@
 /**
  * JSON logs. Field names that look like secrets are redacted, and any string
- * that contains a PEM private key is redacted. Do not log request bodies.
+ * that contains a PEM private key is redacted. AWS ARNs keep their service and
+ * region but lose the account id and resource. Do not log request bodies.
  */
 
 export interface Logger {
   info(event: string, fields?: Record<string, unknown>): void;
   error(event: string, fields?: Record<string, unknown>): void;
 }
+
+const ARN_RE = /arn:(aws|aws-cn|aws-us-gov):([a-z0-9-]+):([a-z0-9-]*):[0-9]{12}:[^\s"',]+/g;
 
 const SECRET_FIELD =
   /passphrase|password|secret|token|authorization|credential|api_key|private|pem|pop/i;
@@ -19,7 +22,8 @@ function scrub(value: unknown, depth: number): unknown {
     if (value.includes("PRIVATE KEY") || value.includes("BEGIN ENCRYPTED")) {
       return "[redacted]";
     }
-    return value.length > 2_000 ? `${value.slice(0, 2_000)}…` : value;
+    const scrubbed = value.replace(ARN_RE, "arn:$1:$2:$3:[account]:[redacted]");
+    return scrubbed.length > 2_000 ? `${scrubbed.slice(0, 2_000)}…` : scrubbed;
   }
   if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) {
     return value;

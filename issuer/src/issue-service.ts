@@ -12,6 +12,7 @@ import {
   type CapCert,
 } from "caar-mcp";
 import { HttpError } from "./http-error.js";
+import { RemoteSignerError } from "./kms.js";
 import { authorizeIssue, requireSubject, type ParsedIssueRequest, type SubjectAlg } from "./policy.js";
 import type { Runtime } from "./runtime.js";
 import type { ClientRecord } from "./store.js";
@@ -98,7 +99,9 @@ export async function issueCertificate(
       return { status: 200, cert: existing.cert };
     }
   }
-  const cert = await issueCapcertAsync({
+  let cert: CapCert;
+  try {
+    cert = await issueCapcertAsync({
     issuerPrivateKey: signer,
     issuerId: runtime.partyId,
     issuerPartyId: runtime.partyId,
@@ -115,7 +118,19 @@ export async function issueCertificate(
     anchor: "ten",
     includeAlg: true,
     issuerKeyId: keyId,
-  });
+    });
+  } catch (err) {
+    if (err instanceof RemoteSignerError) {
+      // Fail closed: no certificate, no store write, no provider error text.
+      runtime.logger.error("signer_unavailable", {
+        request_id: requestId,
+        issuer_key_id: keyId,
+        code: err.code,
+      });
+      throw new HttpError(503, "unavailable", "issuer signing key is unavailable");
+    }
+    throw err;
+  }
   const saved = await runtime.store.saveIssued({
     cert,
     clientId: client.clientId,

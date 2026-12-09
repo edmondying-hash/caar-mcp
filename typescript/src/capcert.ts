@@ -184,21 +184,30 @@ export interface IssueCapCertOptions {
 
 /** Sign a CapCert with the issuer key. The subject key is inside the signed body. */
 export function issueCapcert(options: IssueCapCertOptions): CapCert {
-  const body = capcertBody(options);
-  const signature = signEncodedSync(asSyncSigner(options.issuerPrivateKey), canonicalize(body));
+  const signer = asSyncSigner(options.issuerPrivateKey);
+  const body = capcertBody(options, signer);
+  const signature = signEncodedSync(signer, canonicalize(body));
   return { ...body, signature };
 }
 
-/** Async `issueCapcert`. The signer may return a Promise from `sign`. */
-export async function issueCapcertAsync(options: IssueCapCertOptions & { issuerPrivateKey: PrivateKeyLike | Signer }): Promise<CapCert> {
-  const body = capcertBody(options);
-  const signature = await signEncodedAsync(asSigner(options.issuerPrivateKey), canonicalize(body));
+/** `issueCapcert` options for the async path: the issuer may be any `Signer`, including a remote (KMS) one. */
+export type IssueCapCertAsyncOptions = Omit<IssueCapCertOptions, "issuerPrivateKey"> & {
+  issuerPrivateKey: PrivateKeyLike | Signer;
+};
+
+/** Async `issueCapcert`. The signer may return a Promise from `sign` and need not implement `signSync`. */
+export async function issueCapcertAsync(options: IssueCapCertAsyncOptions): Promise<CapCert> {
+  const signer = asSigner(options.issuerPrivateKey);
+  const body = capcertBody(options, signer);
+  const signature = await signEncodedAsync(signer, canonicalize(body));
   return { ...body, signature };
 }
 
-function capcertBody(options: IssueCapCertOptions): Omit<CapCert, "signature"> {
+function capcertBody(
+  options: Omit<IssueCapCertOptions, "issuerPrivateKey">,
+  signer: Signer,
+): Omit<CapCert, "signature"> {
   const {
-    issuerPrivateKey,
     issuerId,
     subjectId,
     subjectPublicKey,
@@ -219,7 +228,6 @@ function capcertBody(options: IssueCapCertOptions): Omit<CapCert, "signature"> {
     subjectAlg: subjectAlgOption = null,
   } = options;
 
-  const signer = asSyncSigner(issuerPrivateKey);
   if (typeof issuerId !== "string" || !issuerId) {
     throw new Malformed("issuer_id must be a non-empty string");
   }

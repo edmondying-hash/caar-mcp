@@ -30,7 +30,7 @@ import {
   sameSha256,
   verifyRequestHop,
   type CapCert,
-  type SyncSigner,
+  type Signer,
   type ToolManifest,
   type TrustAnchorRegistry,
 } from "caar-mcp";
@@ -152,7 +152,7 @@ export interface DemoState {
 export async function createDemoState(options: {
   partyId: string;
   epoch: number;
-  issuer: SyncSigner;
+  issuer: Signer;
   anchor: TrustAnchorRegistry;
   /** Test clock. Production uses the wall clock. */
   now?: () => Date;

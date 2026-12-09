@@ -26,6 +26,8 @@ function baseEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     CAAR_ISSUER_EPOCH: "1",
     CAAR_ISSUER_ADMIN_KEY: ADMIN,
     DATABASE_URL: "postgres://issuer:secret@127.0.0.1:5432/caar",
+    // These tests use local PEM keys; the KMS-only default is covered in kms.test.ts.
+    CAAR_ISSUER_ALLOW_LOCAL_KEYS: "1",
     ...extra,
   };
 }

@@ -6,6 +6,7 @@ import {
   generatePrivateKey,
   publicKeyB64u,
   signBytes,
+  type Signer,
   type SyncSigner,
 } from "caar-mcp";
 import type { ServiceConfig } from "../src/config.js";
@@ -21,7 +22,7 @@ export const EPOCH = 1;
 export const PEPPER = "test-pepper";
 export const ADMIN_KEY = "admin-test-key-0123456789-abcdef";
 
-export function publishKey(signer: SyncSigner, revoked = false): PublishedKey {
+export function publishKey(signer: Signer, revoked = false): PublishedKey {
   const pem = asClassicalKey(signer.publicKey()).export({ type: "spki", format: "pem" });
   if (typeof pem !== "string") {
     throw new Error("public key export failed");
@@ -67,22 +68,33 @@ export async function startFixture(options: {
   keys?: KeySet;
   maxTtlSeconds?: number;
   allowPqSubjects?: boolean;
+  /** Extra signing key (for example a KMS signer). Becomes active unless activeKeyId is set. */
+  remote?: { signer: Signer; published: PublishedKey };
+  logs?: string[];
 } = {}): Promise<Fixture> {
   const { ed, p256, retired } = options.keys ?? makeKeys();
-  const activeKeyId = options.activeKeyId ?? "ed-1";
-  const signers = new Map<string, SyncSigner>();
-  if (activeKeyId === "ed-1" || activeKeyId === "p256-1") {
+  const activeKeyId = options.activeKeyId ?? options.remote?.signer.keyId ?? "ed-1";
+  const signers = new Map<string, Signer>();
+  if (activeKeyId === "ed-1" || activeKeyId === "p256-1" || options.remote !== undefined) {
     signers.set("ed-1", ed);
     signers.set("p256-1", p256);
+  }
+  if (options.remote !== undefined) {
+    signers.set(options.remote.signer.keyId, options.remote.signer);
   }
   if (!signers.has(activeKeyId)) {
     signers.set(activeKeyId, activeKeyId === "p256-1" ? p256 : ed);
   }
-  const published = [publishKey(ed), publishKey(p256), publishKey(retired, true)].sort((a, b) =>
+  const published = [
+    publishKey(ed),
+    publishKey(p256),
+    publishKey(retired, true),
+    ...(options.remote === undefined ? [] : [options.remote.published]),
+  ].sort((a, b) =>
     a.keyId < b.keyId ? -1 : 1,
   );
   const store = options.store ?? new MemoryStore(86_400);
-  const logs: string[] = [];
+  const logs: string[] = options.logs ?? [];
   const logger: Logger = createLogger((line) => {
     logs.push(line);
   });
@@ -110,6 +122,7 @@ export async function startFixture(options: {
     revocationListCap: 100,
     storeKind: "memory",
     databaseUrl: null,
+    allowLocalKeys: true,
     pgSsl: undefined,
     demoClientKeyHash: null,
     port: 0,

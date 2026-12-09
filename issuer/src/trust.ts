@@ -11,9 +11,9 @@ import {
   PartyIssuerKey,
   TenTrustBackend,
   TrustAnchorRegistry,
-  b64uEncode,
   canonicalize,
-  type SyncSigner,
+  signEncodedAsync,
+  type Signer,
 } from "caar-mcp";
 import { ConfigError } from "./http-error.js";
 import { issuerAlg, type IssuerAlg, type PublishedKey } from "./keys.js";
@@ -64,7 +64,7 @@ export async function buildTrustDocument(options: {
   epoch: number;
   activeKeyId: string;
   published: readonly PublishedKey[];
-  signers: ReadonlyMap<string, SyncSigner>;
+  signers: ReadonlyMap<string, Signer>;
 }): Promise<TrustDocument> {
   const { partyId, epoch, activeKeyId, published, signers } = options;
   if (published.length === 0) {
@@ -96,11 +96,12 @@ export async function buildTrustDocument(options: {
   const signatures: TrustSignature[] = [];
   const signingKeys = [...signers.values()].sort((a, b) => (a.keyId < b.keyId ? -1 : a.keyId > b.keyId ? 1 : 0));
   for (const signer of signingKeys) {
-    const raw = await signer.sign(bytes);
+    // signEncodedAsync applies the wire form (64-byte low-S r||s for ES256),
+    // whatever the signer returned.
     signatures.push({
       key_id: signer.keyId,
       alg: issuerAlg(signer.alg),
-      signature: b64uEncode(raw),
+      signature: await signEncodedAsync(signer, bytes),
     });
   }
   return { ...body, signatures };

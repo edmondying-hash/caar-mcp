@@ -124,6 +124,42 @@ describe("signer interface", () => {
     expect(verifyCapcert(cert, anchor, { now: NOW }).cert_id).toBe("async-cert");
   });
 
+  it("issues with a remote signer that has no signSync and returns DER ES256", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const remote = {
+      alg: ALG_ES256,
+      keyId: "kms-es-1",
+      publicKey: () => publicKey,
+      publicKeyB64u: () => publicKeyB64u(publicKey),
+      // DER, as a KMS returns it; the async path must normalize to low-S r||s.
+      sign: async (payload: Uint8Array) => cryptoSign("sha256", Buffer.from(payload), privateKey),
+    };
+    const subject = generatePrivateKey();
+    const [notBefore, notAfter] = window(NOW);
+    const cert = await issueCapcertAsync({
+      issuerPrivateKey: remote,
+      issuerId: "caar-root",
+      subjectId: "caller",
+      subjectPublicKey: publicKeyB64u(subject),
+      epoch: 1,
+      notBefore,
+      notAfter,
+      allowedTools: ["ledger_balance"],
+      allowedScopes: ["ledger.read"],
+      role: ROLE_CALLER,
+      certId: "remote-es-cert",
+      includeAlg: true,
+      issuerKeyId: "kms-es-1",
+    });
+    expect(cert.alg).toBe(ALG_ES256);
+    expect(cert.issuer_key_id).toBe("kms-es-1");
+    const sig = b64uDecode(cert.signature, "signature");
+    expect(sig.length).toBe(64);
+    expect(es256SignatureIsCanonical(sig)).toBe(true);
+    const anchor = new TrustAnchor("caar-root", publicKey, 1, { keyId: "kms-es-1" });
+    expect(verifyCapcert(cert, anchor, { now: NOW }).cert_id).toBe("remote-es-cert");
+  });
+
   it("refuses to omit alg on ES256 and rejects an empty key id", () => {
     expect(() => issue(new ES256Signer(), generatePrivateKey(), { includeAlg: false })).toThrow(
       /must include alg/,

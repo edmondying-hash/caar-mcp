@@ -1,10 +1,10 @@
-import type { SyncSigner, TrustAnchorRegistry } from "caar-mcp";
+import type { Signer, TrustAnchorRegistry } from "caar-mcp";
 import type { ServiceConfig } from "./config.js";
 import { SERVICE_VERSION } from "./config.js";
 import { createDemoState, type DemoState } from "./demo.js";
 import type { Logger } from "./log.js";
 import type { ClientPolicy } from "./policy.js";
-import type { PublishedKey } from "./keys.js";
+import { describeIssuerKeys, verifyRemoteSigners, type PublishedKey } from "./keys.js";
 import { measureSampleHop, type IssuerPreview } from "./preview.js";
 import type { ClientRecord, Store } from "./store.js";
 import { buildTrustDocument, registryFromPublished, type TrustDocument } from "./trust.js";
@@ -14,7 +14,7 @@ export interface Runtime {
   partyId: string;
   epoch: number;
   activeKeyId: string;
-  signers: ReadonlyMap<string, SyncSigner>;
+  signers: ReadonlyMap<string, Signer>;
   publishedKeys: readonly PublishedKey[];
   registry: TrustAnchorRegistry;
   trustDocument: TrustDocument;
@@ -36,6 +36,13 @@ export interface Runtime {
 }
 
 export async function buildRuntime(config: ServiceConfig, store: Store, logger: Logger): Promise<Runtime> {
+  // KMS keys are checked against their pins before anything is signed.
+  const remote = await verifyRemoteSigners(config.keys);
+  if (remote > 0) {
+    logger.info("issuer_kms_verified", {
+      keys: describeIssuerKeys(config.keys).filter((key) => key.kms_key !== undefined),
+    });
+  }
   const registry = registryFromPublished(config.partyId, config.keys.published);
   const trustDocument = await buildTrustDocument({
     partyId: config.partyId,
@@ -48,7 +55,7 @@ export async function buildRuntime(config: ServiceConfig, store: Store, logger: 
   if (active === undefined) {
     throw new Error("active issuer key is not loaded");
   }
-  const preview = measureSampleHop({
+  const preview = await measureSampleHop({
     partyId: config.partyId,
     epoch: config.epoch,
     issuer: active,

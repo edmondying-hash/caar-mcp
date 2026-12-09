@@ -13,6 +13,13 @@ COPY issuer/package.json issuer/package-lock.json issuer/.npmrc issuer/
 COPY issuer/tsconfig.json issuer/tsconfig.build.json issuer/
 COPY issuer/src issuer/src
 RUN cd issuer && npm ci && npm run build && npm prune --omit=dev
+# Optional AWS KMS signer support. The default image has no AWS SDK. Set the
+# build argument (Railway passes a service variable of the same name) to an
+# exact @aws-sdk/client-kms version, for example 3.1187.0, to add it.
+ARG CAAR_ISSUER_AWS_KMS_SDK=""
+RUN if [ -n "$CAAR_ISSUER_AWS_KMS_SDK" ]; then \
+      cd issuer && npm install --omit=dev --no-save --ignore-scripts "@aws-sdk/client-kms@${CAAR_ISSUER_AWS_KMS_SDK}"; \
+    fi
 
 FROM node:24-bookworm-slim
 WORKDIR /app/issuer

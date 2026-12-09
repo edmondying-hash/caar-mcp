@@ -42,6 +42,7 @@ export {
 export type {
   CapCert,
   CapCertRole,
+  IssueCapCertAsyncOptions,
   IssueCapCertOptions,
   TrustAnchorOptions,
   VerifyCapCertOptions,
@@ -151,7 +152,9 @@ export {
   PASSPHRASE_ENV,
   b64uDecode,
   b64uEncode,
+  canonicalEs256Signature,
   defaultPublicKeyPath,
+  es256SignatureIsCanonical,
   ALG_EDDSA,
   ALG_ES256,
   algorithmOfPublicKey,
