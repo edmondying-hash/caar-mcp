@@ -1,10 +1,10 @@
 # caar-mcp
 
-Prototype library (0.6.0) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **compact signed hop tokens** (`caar.hop/v1`), and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function. Signatures are Ed25519 by default. ES256 (P-256, low-S) is available through the same `Signer` interface. A verifier can use more than one trust-anchor backend.
+Prototype library (0.7.0) for two slices of CAAR attestation: **MCP tool calls** and **plain LLM function calls**. Both use **CapCert**, **compact signed hop tokens** (`caar.hop/v1`), and **receipts**. A tool service also publishes a **signed tool manifest** so a gateway can check a model-facing tool list without hosting the function. Signatures are Ed25519 by default. ES256 (P-256, low-S) is available through the same `Signer` interface. A verifier can use more than one trust-anchor backend.
 
 White paper: [docs/whitepaper/WHITEPAPER.md](docs/whitepaper/WHITEPAPER.md) and [docs/whitepaper/WHITEPAPER.pdf](docs/whitepaper/WHITEPAPER.pdf). Function-calling wire format: [docs/FUNCTIONS.md](docs/FUNCTIONS.md). SOP-governed AI ERP framework papers: [docs/erp/](docs/erp/).
 
-This is a 0.6.0 research prototype, not audited. 0.6.0 replaced the v0 hop envelope with the `caar.hop/v1` token and does not accept v0 (see "Hop v1" in [DESIGN.md](DESIGN.md)). Report a vulnerability privately; see [SECURITY.md](SECURITY.md).
+This is a 0.7.0 research prototype, not audited. 0.7.0 adds a two-tier root for issuer keys (`caar.ten-trust/v1`; see "Two-tier root" in [DESIGN.md](DESIGN.md)). 0.6.0 replaced the v0 hop envelope with the `caar.hop/v1` token and does not accept v0 (see "Hop v1" in [DESIGN.md](DESIGN.md)). Report a vulnerability privately; see [SECURITY.md](SECURITY.md).
 
 A caller proves it holds the private key named by an issuer-signed CapCert. The hop signature is checked against that key. The server runs a tool or function only when the live description, JSON schema, and code still match the digest the issuer signed. The server then returns a receipt signed by its own CapCert subject key.
 
@@ -198,7 +198,7 @@ A wire-compatible TypeScript implementation for Node.js 22+ (with `@modelcontext
 
 ## CapCert issuer
 
-[`issuer/`](issuer/README.md) is a Railway-oriented HTTP service that issues `caar.capcert/v0` certificates for one TEN party. TEN pins `GET /v1/trust` into `TenTrustBackend` (`alg`, `key_id`, epoch, party id) and passes `GET /v1/revocations` into `verifyCapcert`. Issuance is authenticated (API key plus proof of possession of the subject key) and denied unless a per-client policy allows the subject, role, scopes, tools, and TTL. Production loads encrypted issuer keys from the environment and stores clients, certificates, revocations, and the audit log in Postgres. Demo mode, including toy `echo` / `time` / `add` tools, stays off unless it is selected explicitly. The issuer README has the local run, the Railway settings, and the exact values TEN has to pin.
+[`issuer/`](issuer/README.md) is a Railway-oriented HTTP service that issues `caar.capcert/v0` certificates for one TEN party. TEN pins the party's root key once and builds its `TenTrustBackend` from `GET /v1/trust` with `rootedTenBackend`, which accepts only issuing keys the root delegated (30 days by default, never more than 90) and not revoked. It passes `GET /v1/revocations` into `verifyCapcert`. Issuance is authenticated (API key plus proof of possession of the subject key) and denied unless a per-client policy allows the subject, role, scopes, tools, and TTL. Production loads encrypted issuer keys from the environment and stores clients, certificates, revocations, and the audit log in Postgres. Demo mode, including toy `echo` / `time` / `add` tools, stays off unless it is selected explicitly. Admin calls are limited to a one-minute noon window with TOTP; misuse is routed to a separate decoy service ([`decoy/`](decoy/README.md)) and alerted. The issuer README has the local run, the Railway settings, the root ceremony runbook, and the exact values TEN has to pin.
 
 ## Hosted CapCert issuer
 
@@ -211,7 +211,7 @@ Public reads, no credentials:
 * [https://issuer.caar-mcp.dev/v1/trust](https://issuer.caar-mcp.dev/v1/trust)
 * [https://issuer.caar-mcp.dev/v1/revocations](https://issuer.caar-mcp.dev/v1/revocations)
 
-`GET /v1/trust` is the trust anchor. The document published at the time of this note names:
+Up to 0.6.x, `GET /v1/trust` was the trust anchor. From 0.7.0 the anchor is the party's root key, pinned out of band, and `/v1/trust` carries the root-signed delegations. The 0.6.x document published at the time of this note names:
 
 | Field | Value |
 | --- | --- |
@@ -221,7 +221,7 @@ Public reads, no credentials:
 | `alg` | `EdDSA` |
 | `public_key` | `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk` |
 
-`public_key` is the unpadded base64url Ed25519 key `PartyIssuerKey` accepts. Pin that key from the live `GET /v1/trust` response and check the document signature. This table is a snapshot, not the pin. Issuance is not one of these public routes.
+`public_key` is the unpadded base64url Ed25519 key `PartyIssuerKey` accepts. This table is a snapshot, not the pin. Issuance is not one of these public routes.
 
 ## Try it: public demo issuer
 

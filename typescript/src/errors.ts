@@ -163,6 +163,20 @@ export class UnsupportedAlg extends CaarError {
   static override readonly code = "unsupported_alg";
 }
 
+/**
+ * A root-signed document (issuing-key delegation, root revocation, or trust
+ * document) is malformed, does not verify under the pinned root, exceeds the
+ * delegation lifetime cap, or a CapCert outlives its issuing key's delegation.
+ */
+export class DelegationInvalid extends CaarError {
+  static override readonly code = "delegation_invalid";
+}
+
+/** The issuing key's root delegation is not valid at the verification time. */
+export class DelegationExpired extends CaarError {
+  static override readonly code = "delegation_expired";
+}
+
 /** `issuer_key_id` does not name a key registered for this party. */
 export class UnknownKeyId extends CaarError {
   static override readonly code = "unknown_key_id";

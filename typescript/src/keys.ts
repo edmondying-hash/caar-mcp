@@ -33,6 +33,7 @@ import path from "node:path";
 import {
   AlgMismatch,
   CapCertSignatureInvalid,
+  DelegationInvalid,
   HopSignatureInvalid,
   IssuerKeyError,
   Malformed,
@@ -502,7 +503,7 @@ export function bindAlgorithm(
   return keyAlg;
 }
 
-export type SignatureKind = "capcert" | "hop" | "receipt" | "manifest";
+export type SignatureKind = "capcert" | "hop" | "receipt" | "manifest" | "root";
 
 export function verifyBytes(
   publicKey: PublicKeyLike,
@@ -658,6 +659,9 @@ export function loadIssuerPublicKey(filePath: string): KeyObject {
 }
 
 function raiseSig(kind: SignatureKind): never {
+  if (kind === "root") {
+    throw new DelegationInvalid("root signature did not verify under the pinned root key");
+  }
   if (kind === "capcert") {
     throw new CapCertSignatureInvalid("CapCert signature did not verify under the trust anchor");
   }

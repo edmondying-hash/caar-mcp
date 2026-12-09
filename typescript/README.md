@@ -1,6 +1,6 @@
 # CAAR-MCP (TypeScript)
 
-Wire-compatible TypeScript implementation of **CAAR-MCP 0.6.0** (CapCert, compact `caar.hop/v1` hop tokens with by-digest CapCert and parent references, `ArtifactCache`, receipts, MCP middleware, plain LLM function calling, `caar.tool-manifest/v0` signed manifests, pluggable trust-anchor backends, Ed25519 and ES256 signers, and async nonce stores).
+Wire-compatible TypeScript implementation of **CAAR-MCP 0.7.0** (CapCert, compact `caar.hop/v1` hop tokens with by-digest CapCert and parent references, `ArtifactCache`, receipts, MCP middleware, plain LLM function calling, `caar.tool-manifest/v0` signed manifests, pluggable trust-anchor backends, Ed25519 and ES256 signers, and async nonce stores).
 
 Optional post-quantum algorithms (`ML-DSA-65`, `ML-DSA-65-Ed25519`, `SLH-DSA-SHA2-128s`, `SLH-DSA-SHA2-128f`) use `node:crypto` only and need Node 24.7 or later; on older Node they fail closed with `unsupported_alg`. See `PqSigner`, `pqSupported()` and [../docs/pq/POST-QUANTUM.md](../docs/pq/POST-QUANTUM.md).
 
@@ -55,4 +55,13 @@ All three hashes are deterministic across processes and Node versions, and fit t
 
 ## Hosted issuer
 
-The production CapCert issuer that signs with this package is [https://issuer.caar-mcp.dev](https://issuer.caar-mcp.dev). Public reads are `/health`, `/version`, `/v1/trust`, and `/v1/revocations`. Pin `PartyIssuerKey` values from `GET /v1/trust` and check that document's signature. The snapshot in the [root README](../README.md) (party `caar-issuer`, epoch `0`, key `ed-2026-11`, EdDSA, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk`) is not a substitute for that response.
+The production CapCert issuer that signs with this package is [https://issuer.caar-mcp.dev](https://issuer.caar-mcp.dev). Public reads are `/health`, `/version`, `/v1/trust`, and `/v1/revocations`. From 0.7.0, pin the party's root key out of band and build the backend from the live `GET /v1/trust` (`caar.ten-trust/v1`):
+
+```ts
+import { RootKey, TrustAnchorRegistry, rootedTenBackend } from "caar-mcp";
+
+const root = RootKey.fromJson(pinnedRoot); // { key_id, alg, public_key }
+const anchor = new TrustAnchorRegistry([rootedTenBackend(await (await fetch(url)).json(), root, { relationships })]);
+```
+
+It checks every delegation (`caar.issuing-delegation/v1`) and root revocation under the pinned root, the 90-day cap, and the issuing-key signatures, and gives each delegated key a validity window that `verifyCapcert` enforces (`delegation_expired`, `delegation_invalid`, `revoked`). `signDelegation`, `signRootRevocation`, `verifyDelegation`, `verifyRootRevocation`, and `verifyTrustDocument` are exported too; the Python package has the same functions in snake case, byte-compatible. The snapshot in the [root README](../README.md) (party `caar-issuer`, epoch `0`, key `ed-2026-11`) is the 0.6.x document, not a pin.

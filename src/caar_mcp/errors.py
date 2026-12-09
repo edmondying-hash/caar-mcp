@@ -174,6 +174,19 @@ class UnsupportedAlg(CaarError):
     code = "unsupported_alg"
 
 
+class DelegationInvalid(CaarError):
+    """A root-signed document is malformed, does not verify under the pinned root,
+    exceeds the delegation lifetime cap, or a CapCert outlives its issuing key's delegation."""
+
+    code = "delegation_invalid"
+
+
+class DelegationExpired(CaarError):
+    """The issuing key's root delegation is not valid at the verification time."""
+
+    code = "delegation_expired"
+
+
 class UnknownKeyId(CaarError):
     """``issuer_key_id`` does not name a key registered for this party."""
 

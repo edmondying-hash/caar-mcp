@@ -174,7 +174,7 @@ class World:
 def test_package_version_is_0_6_0() -> None:
     import caar_mcp
 
-    assert caar_mcp.__version__ == "0.6.0"
+    assert caar_mcp.__version__ == "0.7.0"
 
 
 def test_registry_digest_matches_tool_binding_digest() -> None:

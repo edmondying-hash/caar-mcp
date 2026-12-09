@@ -4,9 +4,10 @@
  * `CAAR_ISSUER_KEYS` or `CAAR_ISSUER_KEYS_FILE` lists the keys. A signing key
  * is either held in AWS KMS (`kms`, with a pinned `public_key`; see kms.ts) or
  * an encrypted PKCS#8 PEM decrypted into this process. Production refuses a
- * local PEM unless `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1` (config.ts). A revoked key
- * is public-only, so a compromised private key is not decrypted into this
- * process. Demo mode may generate one
+ * local PEM unless `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1` (config.ts). Every
+ * signing key is an issuing key that needs a root delegation (root-chain.ts).
+ * Revocation is root-signed (`CAAR_ISSUER_ROOT_REVOCATIONS` or the
+ * break-glass endpoint), not a flag in this file. Demo mode may generate one
  * ephemeral key when no material is configured. That path is refused in
  * production. Demo mode may set `CAAR_ISSUER_DEMO_ALG` to mint ML-DSA-65 or
  * ML-DSA-65-Ed25519 instead of Ed25519. Production ignores that variable.
@@ -332,20 +333,9 @@ function parseSpec(
     }
     const alg = requireAlg(item.alg);
     if (item.revoked === true) {
-      const revokedAllowed = new Set(["key_id", "alg", "revoked", "public_key"]);
-      for (const key of Object.keys(item)) {
-        if (!revokedAllowed.has(key)) {
-          throw new ConfigError(`revoked issuer key '${keyId}' must not include private key material`);
-        }
-      }
-      let publicKey: KeyObject;
-      try {
-        publicKey = asClassicalKey(loadPublicKey(item.public_key));
-      } catch {
-        throw new ConfigError(`revoked issuer key '${keyId}' public key was rejected`);
-      }
-      published.push(publishedKey(publicKey, { keyId, alg, epoch, revoked: true }));
-      continue;
+      throw new ConfigError(
+        `issuer key '${keyId}': revoked entries are gone in 0.7.0; publish a root-signed revocation in CAAR_ISSUER_ROOT_REVOCATIONS instead`,
+      );
     }
     if (item.revoked !== undefined && item.revoked !== false) {
       throw new ConfigError(`issuer key '${keyId}' revoked must be a boolean`);

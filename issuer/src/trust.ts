@@ -1,103 +1,44 @@
 /**
- * Public trust document.
+ * Public trust document, `caar.ten-trust/v1`.
  *
- * TEN pins `party_id`, `epoch`, and each key's `key_id`, `alg`, and
- * `public_key` into `PartyIssuerKey`. `signatures` is integrity for an
- * already-pinned key: it covers the JCS bytes of the document with that
- * field removed. A new key in the document is not trusted until TEN pins it.
+ * TEN pins the root (`root.key_id`, `root.alg`, `root.public_key`) out of
+ * band, once. The document carries root-signed issuing-key delegations and
+ * root-signed revocations; `verifyTrustDocument` in caar-mcp checks them
+ * against the pinned root. `signatures` are by the current issuing keys over
+ * the JCS bytes of the document without that field. They bind
+ * `active_key_id` and `issued_at`; they do not enroll a key (only a root
+ * delegation does).
  */
 
 import {
-  PartyIssuerKey,
-  TenTrustBackend,
-  TrustAnchorRegistry,
+  TRUST_DOCUMENT_VERSION,
   canonicalize,
   signEncodedAsync,
   type Signer,
+  type TrustDocumentV1,
 } from "caar-mcp";
-import { ConfigError } from "./http-error.js";
-import { issuerAlg, type IssuerAlg, type PublishedKey } from "./keys.js";
+import { issuerAlg } from "./keys.js";
+import { unsignedTrustBody, type RootChain } from "./root-chain.js";
 
-export const TRUST_VERSION = "caar.ten-trust/v0" as const;
-
-export interface TrustKey {
-  key_id: string;
-  alg: IssuerAlg;
-  public_key: string;
-  /** Present for Ed25519, P-256, and ML-DSA-65. Omitted for the hybrid. */
-  public_key_pem?: string;
-  epoch: number;
-  revoked: boolean;
-}
-
-export interface TrustSignature {
-  key_id: string;
-  alg: IssuerAlg;
-  signature: string;
-}
-
-export interface TrustDocument {
-  v: typeof TRUST_VERSION;
-  party_id: string;
-  epoch: number;
-  active_key_id: string;
-  keys: TrustKey[];
-  signatures: TrustSignature[];
-}
-
-export function trustKey(key: PublishedKey): TrustKey {
-  const published: TrustKey = {
-    key_id: key.keyId,
-    alg: key.alg,
-    public_key: key.publicKey,
-    epoch: key.epoch,
-    revoked: key.revoked,
-  };
-  if (key.publicKeyPem !== undefined) {
-    published.public_key_pem = key.publicKeyPem;
-  }
-  return published;
-}
+export const TRUST_VERSION = TRUST_DOCUMENT_VERSION;
+export type TrustDocument = TrustDocumentV1;
 
 export async function buildTrustDocument(options: {
-  partyId: string;
-  epoch: number;
+  chain: RootChain;
   activeKeyId: string;
-  published: readonly PublishedKey[];
+  /** Signing keys that are delegated and not revoked. */
   signers: ReadonlyMap<string, Signer>;
+  now: Date;
 }): Promise<TrustDocument> {
-  const { partyId, epoch, activeKeyId, published, signers } = options;
-  if (published.length === 0) {
-    throw new ConfigError("trust document needs at least one issuer key");
-  }
-  const keys = published.map(trustKey);
-  if (!keys.some((key) => key.key_id === activeKeyId && !key.revoked)) {
-    throw new ConfigError("active issuer key is not published");
-  }
-  for (const key of keys) {
-    if (key.epoch !== epoch) {
-      throw new ConfigError("issuer key epoch does not match CAAR_ISSUER_EPOCH");
-    }
-    if (!key.revoked && !signers.has(key.key_id)) {
-      throw new ConfigError(`signing key '${key.key_id}' is missing`);
-    }
-    if (key.revoked && signers.has(key.key_id)) {
-      throw new ConfigError(`revoked key '${key.key_id}' must not be loaded for signing`);
-    }
-  }
-  const body = {
-    v: TRUST_VERSION,
-    party_id: partyId,
-    epoch,
-    active_key_id: activeKeyId,
-    keys,
-  };
+  const { chain, activeKeyId, signers, now } = options;
+  const body = unsignedTrustBody(chain, activeKeyId, now);
   const bytes = canonicalize(body);
-  const signatures: TrustSignature[] = [];
-  const signingKeys = [...signers.values()].sort((a, b) => (a.keyId < b.keyId ? -1 : a.keyId > b.keyId ? 1 : 0));
+  const signatures: TrustDocument["signatures"] = [];
+  const signingKeys = [...signers.values()]
+    .filter((signer) => body.delegations.some((item) => item.key_id === signer.keyId))
+    .sort((a, b) => (a.keyId < b.keyId ? -1 : a.keyId > b.keyId ? 1 : 0));
   for (const signer of signingKeys) {
-    // signEncodedAsync applies the wire form (64-byte low-S r||s for ES256),
-    // whatever the signer returned.
+    // signEncodedAsync applies the wire form (64-byte low-S r||s for ES256).
     signatures.push({
       key_id: signer.keyId,
       alg: issuerAlg(signer.alg),
@@ -105,20 +46,4 @@ export async function buildTrustDocument(options: {
     });
   }
   return { ...body, signatures };
-}
-
-/** Registry TEN constructs from the published keys. Relationships stay in TEN. */
-export function registryFromPublished(
-  partyId: string,
-  published: readonly PublishedKey[],
-): TrustAnchorRegistry {
-  const parties = published.map(
-    (key) =>
-      new PartyIssuerKey(partyId, key.publicKey, key.epoch, {
-        alg: key.alg,
-        keyId: key.keyId,
-        revoked: key.revoked,
-      }),
-  );
-  return new TrustAnchorRegistry([new TenTrustBackend(null, { parties })]);
 }

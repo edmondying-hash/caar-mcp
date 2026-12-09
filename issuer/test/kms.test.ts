@@ -2,19 +2,19 @@
  * KMS-held issuer keys, against an in-memory fake of the two KMS calls.
  * No AWS SDK and no network: `KmsKeyApi` is the seam.
  */
-import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign, type KeyObject } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, type KeyObject } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   canonicalize,
   es256SignatureIsCanonical,
   generatePrivateKey,
   loadPublicKey,
-  PartyIssuerKey,
   publicKeyB64u,
-  TenTrustBackend,
+  rootedTenBackend,
   TrustAnchorRegistry,
   verifyBytes,
   verifyCapcert,
+  type TrustDocumentV1,
 } from "caar-mcp";
 import { loadConfig } from "../src/config.js";
 import { ConfigError } from "../src/http-error.js";
@@ -33,7 +33,18 @@ import {
 } from "../src/kms.js";
 import { describeIssuerKeys, loadIssuerKeys } from "../src/keys.js";
 import { createLogger } from "../src/log.js";
-import { ADMIN_KEY, PARTY_ID, adminCreateClient, callerPolicy, postIssue, publishKey, startFixture, type Fixture } from "./helpers.js";
+import {
+  ADMIN_KEY,
+  PARTY_ID,
+  adminCreateClient,
+  callerPolicy,
+  postIssue,
+  publishKey,
+  rootEnv,
+  rootKeyOf,
+  startFixture,
+  type Fixture,
+} from "./helpers.js";
 
 const ACCOUNT = "123456789012";
 const ARN = `arn:aws:kms:us-east-1:${ACCOUNT}:key/1234abcd-12ab-34cd-56ef-1234567890ab`;
@@ -363,8 +374,33 @@ function prodEnv(keys: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv
     CAAR_ISSUER_ADMIN_KEY: ADMIN_KEY,
     DATABASE_URL: "postgres://issuer:secret@127.0.0.1:5432/caar",
     CAAR_ISSUER_KEYS: keys,
+    ...rootEnvForKeys(keys, extra),
     ...extra,
   };
+}
+
+/** Delegate every key in a CAAR_ISSUER_KEYS JSON (pinned public_key or decrypted PEM). */
+function rootEnvForKeys(keys: string, extra: NodeJS.ProcessEnv): Record<string, string> {
+  const parsed = JSON.parse(keys) as { keys: Array<Record<string, unknown>> };
+  const entries: Array<{ keyId: string; alg: string; publicKey: string }> = [];
+  for (const item of parsed.keys) {
+    try {
+      entries.push(entryFor(item));
+    } catch {
+      // Malformed entries are what some tests check; they get no delegation.
+    }
+  }
+  return entries.length === 0 ? {} : rootEnv(entries);
+  function entryFor(item: Record<string, unknown>): { keyId: string; alg: string; publicKey: string } {
+    {
+      let publicKey = item.public_key as string | undefined;
+      if (publicKey === undefined) {
+        const passphrase = (item.passphrase as string | undefined) ?? extra[String(item.passphrase_env)] ?? "";
+        publicKey = publicKeyB64u(createPublicKey(createPrivateKey({ key: String(item.encrypted_pkcs8_pem), passphrase })));
+      }
+      return { keyId: String(item.key_id), alg: String(item.alg), publicKey };
+    }
+  }
 }
 
 describe("kms key configuration", () => {
@@ -442,23 +478,16 @@ describe("issuance with a KMS key", () => {
     expect(JSON.stringify(cert)).not.toContain(ACCOUNT);
     expect(Buffer.from(cert.signature, "base64url").length).toBe(64);
 
-    const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as {
-      active_key_id: string;
-      keys: Array<{ key_id: string; public_key: string }>;
-      signatures: Array<{ key_id: string; signature: string }>;
-    };
+    const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as TrustDocumentV1;
     expect(trust.active_key_id).toBe("kms-es-1");
     const text = JSON.stringify(trust);
     expect(text).not.toContain("arn:");
     expect(text).not.toContain(ACCOUNT);
     const { signatures, ...signed } = trust;
     const sig = signatures.find((s) => s.key_id === "kms-es-1")!;
-    verifyBytes(loadPublicKey(trust.keys.find((k) => k.key_id === "kms-es-1")!.public_key), sig.signature, canonicalize(signed), "capcert");
-    const parties = (trust as unknown as { party_id: string; keys: Array<{ key_id: string; alg: string; public_key: string; epoch: number; revoked: boolean }> }).keys.map(
-      (key) => new PartyIssuerKey(PARTY_ID, key.public_key, key.epoch, { alg: key.alg, keyId: key.key_id, revoked: key.revoked }),
-    );
+    verifyBytes(loadPublicKey(trust.delegations.find((k) => k.key_id === "kms-es-1")!.public_key), sig.signature, canonicalize(signed), "capcert");
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const verified = verifyCapcert(cert as any, new TrustAnchorRegistry([new TenTrustBackend(null, { parties })]));
+    const verified = verifyCapcert(cert as any, new TrustAnchorRegistry([rootedTenBackend(trust, rootKeyOf(fixture.root), { partyId: PARTY_ID })]));
     expect(verified.subject_id).toBe("adapter-1");
     expect(fixture.logs.join("\n")).not.toContain("arn:");
   });

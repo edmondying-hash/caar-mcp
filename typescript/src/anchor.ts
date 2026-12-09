@@ -20,6 +20,8 @@ import {
   CapCertEpochMismatch,
   CapCertKeyMismatch,
   CapCertRevoked,
+  DelegationExpired,
+  DelegationInvalid,
   IssuerPartyMismatch,
   Malformed,
   UnknownKeyId,
@@ -36,7 +38,7 @@ import {
   publicKeyB64u,
   samePublicKey,
 } from "./keys.js";
-import { ensureUtc } from "./timeutil.js";
+import { ensureUtc, parseTime } from "./timeutil.js";
 
 export const ANCHOR_TEN = "ten";
 export const CHAIN_PREFIX = "chain:";
@@ -208,12 +210,22 @@ export class PartyIssuerKey {
   readonly alg: string;
   readonly keyId: string | null;
   readonly revoked: boolean;
+  /** Start of the root delegation window, or null for a key pinned directly. */
+  readonly notBefore: Date | null;
+  /** End of the root delegation window (exclusive). A CapCert may not outlive it. */
+  readonly notAfter: Date | null;
 
   constructor(
     partyId: string,
     publicKey: string,
     epoch: number,
-    options: { alg?: string | null; keyId?: string | null; revoked?: boolean } = {},
+    options: {
+      alg?: string | null;
+      keyId?: string | null;
+      revoked?: boolean;
+      notBefore?: Date | null;
+      notAfter?: Date | null;
+    } = {},
   ) {
     if (typeof partyId !== "string" || !partyId) {
       throw new Malformed("party_id must be a non-empty string");
@@ -247,6 +259,33 @@ export class PartyIssuerKey {
     this.alg = alg;
     this.keyId = keyId;
     this.revoked = options.revoked ?? false;
+    const notBefore = options.notBefore ?? null;
+    const notAfter = options.notAfter ?? null;
+    this.notBefore = notBefore === null ? null : ensureUtc(notBefore, "delegation not_before");
+    this.notAfter = notAfter === null ? null : ensureUtc(notAfter, "delegation not_after");
+    if (this.notBefore !== null && this.notAfter !== null && this.notAfter.getTime() <= this.notBefore.getTime()) {
+      throw new Malformed("delegation not_after must be after not_before");
+    }
+  }
+}
+
+function certEnd(cert: Record<string, unknown>): Date {
+  const raw = cert.not_after ?? cert.expires_at;
+  return parseTime(raw, "not_after");
+}
+
+/** Enforce a delegated issuing key's validity window at `now`. */
+function checkDelegationWindow(selected: PartyIssuerKey, now: Date, cert: Record<string, unknown>): void {
+  if (selected.notBefore !== null && now.getTime() < selected.notBefore.getTime()) {
+    throw new DelegationExpired("issuer key delegation is not yet valid");
+  }
+  if (selected.notAfter !== null) {
+    if (now.getTime() >= selected.notAfter.getTime()) {
+      throw new DelegationExpired("issuer key delegation has expired");
+    }
+    if (certEnd(cert).getTime() > selected.notAfter.getTime()) {
+      throw new DelegationInvalid("CapCert outlives its issuer key delegation");
+    }
   }
 }
 
@@ -358,6 +397,7 @@ export class TenTrustBackend implements TrustAnchorBackend {
     if (selected.revoked) {
       throw new CapCertRevoked("issuer key is revoked");
     }
+    checkDelegationWindow(selected, ensureUtc(query.now, "now"), query.cert);
     if (query.cert.epoch !== selected.epoch) {
       throw new CapCertEpochMismatch(
         `CapCert epoch ${String(query.cert.epoch)} does not match anchor epoch ${selected.epoch}`,

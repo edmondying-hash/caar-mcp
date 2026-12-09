@@ -67,11 +67,9 @@ export async function issueCertificate(
   if (keyId !== runtime.activeKeyId) {
     throw new HttpError(403, "key_not_active", "only the active issuer key signs new certificates");
   }
-  const signer = runtime.signers.get(keyId);
-  if (signer === undefined) {
-    throw new HttpError(503, "unavailable", "active issuer key is not loaded");
-  }
-  const now = new Date();
+  const now = runtime.clock();
+  // Fail closed: the active key must hold a root delegation valid now.
+  const { signer, delegation } = await runtime.issuingKey(now);
   let requestedStart = now;
   if (request.notBefore !== null) {
     try {
@@ -84,7 +82,10 @@ export async function issueCertificate(
     }
   }
   const notBefore = floorSeconds(requestedStart);
-  const notAfter = new Date(notBefore.getTime() + request.ttlSeconds * 1000);
+  // A CapCert never outlives the delegation of the key that signs it.
+  const notAfter = new Date(
+    Math.min(notBefore.getTime() + request.ttlSeconds * 1000, delegation.notAfter.getTime()),
+  );
   if (notAfter.getTime() <= now.getTime()) {
     throw new HttpError(400, "malformed", "certificate would already be expired");
   }

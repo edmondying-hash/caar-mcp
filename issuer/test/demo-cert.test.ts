@@ -17,8 +17,7 @@ import {
   DEMO_SERVER_CERT_TTL_MS,
   createDemoState,
 } from "../src/demo.js";
-import { registryFromPublished } from "../src/trust.js";
-import { publishKey, startFixture } from "./helpers.js";
+import { publishKey, registryFromPublished, startFixture } from "./helpers.js";
 
 describe("demo server certificate", () => {
   it("renews before expiry on a fake clock and outlives the issuer max TTL", async () => {

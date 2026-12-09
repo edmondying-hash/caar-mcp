@@ -28,6 +28,8 @@ from caar_mcp.errors import (
     CapCertEpochMismatch,
     CapCertKeyMismatch,
     CapCertRevoked,
+    DelegationExpired,
+    DelegationInvalid,
     IssuerPartyMismatch,
     Malformed,
     UnknownKeyId,
@@ -36,7 +38,7 @@ from caar_mcp.errors import (
     ScopeViolation,
 )
 from caar_mcp.keys import ALG_ES256, SUPPORTED_ALGS, algorithm_of_public_key, load_public_key, public_key_b64u, same_public_key
-from caar_mcp.timeutil import ensure_utc
+from caar_mcp.timeutil import ensure_utc, parse_time
 
 ANCHOR_TEN = "ten"
 CHAIN_PREFIX = "chain:"
@@ -150,6 +152,9 @@ class PartyIssuerKey:
     alg: str = ALG_EDDSA
     key_id: str | None = None
     revoked: bool = False
+    #: Root delegation window. ``None`` for a key pinned directly. ``not_after`` is exclusive.
+    not_before: datetime | None = None
+    not_after: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.party_id, str) or not self.party_id:
@@ -169,6 +174,23 @@ class PartyIssuerKey:
         if algorithm_of_public_key(loaded) != self.alg:
             raise Malformed("issuer key alg does not match the public key")
         object.__setattr__(self, "public_key", public_key_b64u(loaded))
+        if self.not_before is not None:
+            object.__setattr__(self, "not_before", ensure_utc(self.not_before, what="delegation not_before"))
+        if self.not_after is not None:
+            object.__setattr__(self, "not_after", ensure_utc(self.not_after, what="delegation not_after"))
+        if self.not_before is not None and self.not_after is not None and self.not_after <= self.not_before:
+            raise Malformed("delegation not_after must be after not_before")
+
+
+def _check_delegation_window(selected: PartyIssuerKey, now: datetime, cert: Mapping[str, Any]) -> None:
+    if selected.not_before is not None and now < selected.not_before:
+        raise DelegationExpired("issuer key delegation is not yet valid")
+    if selected.not_after is not None:
+        if now >= selected.not_after:
+            raise DelegationExpired("issuer key delegation has expired")
+        end = parse_time(cert.get("not_after", cert.get("expires_at")), what="not_after")
+        if end > selected.not_after:
+            raise DelegationInvalid("CapCert outlives its issuer key delegation")
 
 
 @dataclass(frozen=True)
@@ -278,7 +300,6 @@ class TenTrustBackend:
         now: datetime,
         cert: Mapping[str, Any],
     ) -> Any:
-        del now
         _query_matches_cert(
             cert,
             issuer_public_key=issuer_public_key,
@@ -291,6 +312,7 @@ class TenTrustBackend:
         selected = self._select_key(party_id, cert)
         if selected.revoked:
             raise CapCertRevoked("issuer key is revoked")
+        _check_delegation_window(selected, ensure_utc(now, what="now"), cert)
         if cert.get("epoch") != selected.epoch:
             raise CapCertEpochMismatch(
                 f"CapCert epoch {cert.get('epoch')} does not match anchor epoch {selected.epoch}"

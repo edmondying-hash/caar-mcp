@@ -1,7 +1,8 @@
 /**
  * Process configuration. Production refuses to start unless issuer keys,
- * an admin credential, and Postgres are set, and unless every signing key is
- * held in a KMS. A local encrypted PKCS#8 key in production needs
+ * the pinned root and a valid root delegation for every issuing key, an
+ * admin credential with a TOTP secret, and Postgres are set, and unless every
+ * signing key is held in a KMS. A local encrypted PKCS#8 key in production needs
  * `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1`. Messages thrown from here do not include
  * secret values, key ARNs, or account ids.
  */
@@ -19,9 +20,14 @@ import {
 import type { KmsApiFactory } from "./kms.js";
 import type { Logger } from "./log.js";
 import { pgSslOption } from "./store.js";
+import { describeWindow, parseAdminWindow, type AdminWindow } from "./admin-window.js";
+import { alertUrlFromEnv } from "./alert.js";
+import { parseDeception, type DeceptionConfig } from "./deception.js";
+import { loadRootChain, requireDelegatedSigners, type RootChain } from "./root-chain.js";
+import { TotpVerifier, base32Decode } from "./totp.js";
 
 export const SERVICE_NAME = "caar-issuer";
-export const SERVICE_VERSION = "0.1.0";
+export const SERVICE_VERSION = "0.7.0";
 export const LISTEN_HOST = "0.0.0.0";
 
 const PARTY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -55,6 +61,13 @@ export interface ServiceConfig {
   databaseUrl: string | null;
   /** `CAAR_ISSUER_ALLOW_LOCAL_KEYS`: production accepted a key held in process memory. */
   allowLocalKeys: boolean;
+  /** Pinned root, root-signed delegations and revocations. */
+  chain: RootChain;
+  adminWindow: AdminWindow;
+  /** RFC 6238 secret for admin calls. Required in production. */
+  adminTotpSecret: Buffer | null;
+  deception: DeceptionConfig;
+  alerts: { url: string | null; maxPerMinute: number; timeoutMs: number };
   pgSsl: false | { rejectUnauthorized: boolean } | undefined;
   demoClientKeyHash: string | null;
   port: number;
@@ -106,6 +119,8 @@ function requireToken(value: string | undefined, name: string): string {
 export interface LoadConfigOptions {
   /** Test hook for the KMS client. Defaults to the optional AWS SDK. */
   kmsApiFactory?: KmsApiFactory;
+  /** Test clock for delegation checks. */
+  now?: Date;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger, options: LoadConfigOptions = {}): ServiceConfig {
@@ -190,11 +205,56 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger, options: Load
   if (storeRaw === "postgres" && databaseUrl === null) {
     throw new ConfigError("postgres store requires DATABASE_URL");
   }
+  const now = options.now ?? new Date();
+  const chain = loadRootChain(env, { mode, partyId, epoch, keys, now });
+  // Fail closed: every issuing key needs a matching root delegation valid now.
+  const active = requireDelegatedSigners(chain, keys, now).get(keys.activeKeyId);
+  if (active === undefined) {
+    throw new ConfigError("active issuing key has no root delegation");
+  }
+  const daysLeft = Math.floor((active.notAfter.getTime() - now.getTime()) / 86_400_000);
+  logger.info(chain.softwareRoot === null ? "issuer_root_loaded" : "issuer_root_ephemeral", {
+    root_key_id: chain.root.keyId,
+    root_alg: chain.root.alg,
+    root_public_key: chain.root.publicKey,
+    delegations: chain.delegations.length,
+    root_revocations: chain.revocations.length,
+    active_key_id: keys.activeKeyId,
+    active_delegation_not_after: active.notAfter.toISOString(),
+    active_delegation_days_left: daysLeft,
+    ...(chain.softwareRoot === null
+      ? {}
+      : { warning: "demo mode generated an in-memory software root; this process is not a production issuer" }),
+  });
+  const adminWindow = parseAdminWindow(env, mode);
+  const totpRaw = env.CAAR_ISSUER_ADMIN_TOTP_SECRET;
+  let adminTotpSecret: Buffer | null = null;
+  if (totpRaw !== undefined && totpRaw !== "") {
+    adminTotpSecret = base32Decode(totpRaw);
+    new TotpVerifier(adminTotpSecret);
+  } else if (mode === "production") {
+    throw new ConfigError("production mode requires CAAR_ISSUER_ADMIN_TOTP_SECRET (base32, 16+ bytes)");
+  } else {
+    logger.info("admin_totp_unset", { warning: "demo mode: admin calls need only the admin key inside the window" });
+  }
   const adminKey = requireToken(env.CAAR_ISSUER_ADMIN_KEY, "CAAR_ISSUER_ADMIN_KEY");
   const pepper = env.CAAR_ISSUER_KEY_PEPPER ?? "";
   if (pepper.length > 256 || pepper.includes("\n") || pepper.includes("\0")) {
     throw new ConfigError("CAAR_ISSUER_KEY_PEPPER was rejected");
   }
+  const deception = parseDeception(env, mode, (token) => hashApiKey(token, pepper));
+  if (deception.decoyAdminKeyHash !== null && deception.decoyAdminKeyHash.equals(hashApiKey(adminKey, pepper))) {
+    throw new ConfigError("CAAR_ISSUER_DECOY_ADMIN_KEY must differ from CAAR_ISSUER_ADMIN_KEY");
+  }
+  const alertUrl = alertUrlFromEnv(env, mode);
+  logger.info("deception_configured", {
+    decoy: deception.decoyUrl === null ? "unset (404)" : "set",
+    decoy_admin_key: deception.decoyAdminKeyHash !== null,
+    bait_paths: deception.baitPaths.size,
+    failure_threshold: deception.failureThreshold,
+    alert_webhook: alertUrl !== null,
+    admin_window: describeWindow(adminWindow),
+  });
   if (mode === "production" && pepper.length === 0) {
     logger.info("pepper_unset", {
       warning: "CAAR_ISSUER_KEY_PEPPER is unset; set a stable pepper before creating clients",
@@ -248,6 +308,15 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger, options: Load
     storeKind: storeRaw,
     databaseUrl,
     allowLocalKeys: mode === "production" && allowLocalKeys,
+    chain,
+    adminWindow,
+    adminTotpSecret,
+    deception,
+    alerts: {
+      url: alertUrl,
+      maxPerMinute: intEnv(env, "CAAR_ISSUER_ALERT_MAX_PER_MINUTE", 10, 1, 600),
+      timeoutMs: intEnv(env, "CAAR_ISSUER_ALERT_TIMEOUT_MS", 3_000, 100, 30_000),
+    },
     pgSsl: pgSslOption(env.CAAR_ISSUER_PGSSL),
     demoClientKeyHash,
     port,
