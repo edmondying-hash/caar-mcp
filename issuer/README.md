@@ -23,7 +23,23 @@ The trust document published there at the time of this note (0.6.x, before the r
 
 A separate demo issuer is at [https://demo.caar-mcp.dev](https://demo.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production deployment above. It only serves the toy tools.
 
-Fetch [https://demo.caar-mcp.dev/v1/trust](https://demo.caar-mcp.dev/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
+The demo's issuer key and its root (`demo-root`) are ephemeral: they are minted in memory and change on every restart. Since 0.7.0 the trust document is `caar.ten-trust/v1`, and the examples check it against a root pin (`CAAR_ROOT_PIN`).
+
+**Getting the root pin.**
+
+* `GET /v1/trust`: the `root` object is `{ "key_id", "alg", "public_key" }`. Copy it whole.
+* The issuer's startup log line `issuer_root_ephemeral` (demo) or `issuer_root_loaded` (configured root) has `root_key_id`, `root_alg`, and `root_public_key_sha256`. That is SHA-256 of the decoded root public key, unpadded base64url. The log does not carry the key itself, because a post-quantum root key is about 2.6 KB and log systems may cut long values.
+* Compute the fingerprint yourself and compare it with the log:
+  * `curl -s https://demo.caar-mcp.dev/v1/trust | jq -r .root.public_key | tr -- '-_' '+/' | base64 -d 2>/dev/null | openssl dgst -sha256 -binary | basenc --base64url | tr -d =`
+  * or `npm run ceremony -- verify --pin root.json`, which prints `root_public_key_sha256` for a pin file `root.json`.
+
+For the public demos there is no out-of-band channel, so this comparison only shows that the served document and the running process agree; it is not a pin. A real party gets its root pin from the operator out of band (see [What TEN configures](#what-ten-configures)). Without `CAAR_ROOT_PIN` the examples trust the root they were just served (trust on first use) and print a warning with that root's fingerprint:
+
+```text
+warning: no CAAR_ROOT_PIN; trust on first use of the root served by this issuer (demo-root EdDSA sha256=...)
+```
+
+A `CAAR_ROOT_PIN` that differs from the served root stops the example (`root pin mismatch`, exit 1).
 
 Certificates from this demo use party `caar-demo`, epoch `1`, subject `demo-caller`, tools `echo`, `time`, and `add`, scope `demo.echo`, a TTL of at most 600 seconds, and audience `caar-demo-server`.
 
@@ -47,10 +63,13 @@ npx tsx examples/demo-call.ts
 `demo-call.ts` should print:
 
 ```text
-success 200 {"text":"hello"}
+warning: no CAAR_ROOT_PIN; trust on first use of the root served by this issuer (demo-root EdDSA sha256=...)
+success 200 {"text":"hello"} (X-CAAR-Hop 543 B, X-CAAR-Present 859 B in header)
 replay 400 replay
 tamper 400 args_digest_mismatch
 ```
+
+The header sizes vary by a few bytes between runs. To use a pin, save the root first: `curl -s https://demo.caar-mcp.dev/v1/trust | jq .root > root.json && CAAR_ROOT_PIN="$(cat root.json)" npx tsx examples/demo-call.ts`. The warning line is then absent.
 
 Then, in the same `issuer/` directory:
 
@@ -69,6 +88,22 @@ This is a separate Railway environment and a separate service from production an
 `GET /version` and `GET /demo` report `issuer_alg`, `subject_alg`, `x_caar_hop_bytes`, and `x_caar_present_bytes`. They measure one sample `caar.hop/v1` token with an Ed25519 subject (`X-CAAR-Hop`, about 540 bytes for any issuer alg, since the token references the CapCert by digest) and the one-time `X-CAAR-Present` that carries that CapCert (about 1 KB for an EdDSA issuer, about 7 KB for `ML-DSA-65-Ed25519`). A post-quantum subject key is rejected unless demo mode has `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` (below); `/version` reports `pq_subjects`.
 
 `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` is demo-only. Demo mode then certifies `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subject keys. Production mode ignores the variable and logs a warning; subject keys stay Ed25519 or P-256. The request must name the alg in `subject_alg`; a PQ key is never typed by its length. Client policies may then pin PQ subject keys. `X-CAAR-PoP` is signed by the PQ subject key and its length cap follows the declared alg (4412, 4498, and 10475 characters; 512 for Ed25519 and P-256). An `ML-DSA-65` or hybrid subject makes a hop of about 4.9 KB, which fits one header line. An `SLH-DSA-SHA2-128s` subject makes a hop of about 11 KB. The HTTP header path refuses those hops. Use MCP `_meta` or the function-call body. `SLH-DSA-SHA2-128f` is not offered.
+
+**PQ subjects end to end.** The presentation (the CapCert by value) for a PQ subject, or under a PQ issuer, can be larger than one header line (about 7.6 KB for an `ML-DSA-65` subject on the hybrid preview). Send it first as the JSON body of `POST /demo/present`, then call `POST /demo/call` with only `X-CAAR-Hop`. `demo-call.ts` does this automatically when `requestHeaders` leaves `X-CAAR-Present` out, and it can certify a PQ subject with `SUBJECT_ALG`:
+
+```bash
+# post-quantum preview, ML-DSA-65 subject (Node 24.7+)
+ISSUER_URL=https://pq-demo.caar-mcp.dev API_KEY=<preview demo client key> SUBJECT_ALG=ML-DSA-65 npx tsx examples/demo-call.ts
+```
+
+```text
+warning: no CAAR_ROOT_PIN; trust on first use of the root served by this issuer (demo-root ML-DSA-65-Ed25519 sha256=...)
+success 200 {"text":"hello"} (X-CAAR-Hop 4875 B, X-CAAR-Present body 7638 B via POST /demo/present)
+replay 400 replay
+tamper 400 args_digest_mismatch
+```
+
+`SUBJECT_ALG` accepts `EdDSA` (default), `ML-DSA-65`, and `ML-DSA-65-Ed25519`. A PQ subject on an issuer without `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` is refused at issuance.
 
 `issuer/Dockerfile` uses `node:24-bookworm-slim` for the build and the runtime. ML-DSA in `node:crypto` needs Node 24.7 or later. `package.json` still allows Node >= 22.13, and a classical issuer still runs there. On Node 22 a post-quantum `CAAR_ISSUER_DEMO_ALG` fails closed at startup. The Dockerfile is shared, so the production service moves to Node 24 on its next build. That build does not turn on the preview algorithm and does not change the production keys.
 
@@ -633,7 +668,7 @@ Disabling an already disabled key is harmless, so the net also fires after norma
 | `pin --root kms:<ARN> --key-id root-2026 --alg EdDSA --out root.json` | Enable → GetPublicKey → disable. Writes `{key_id, alg, public_key}` for `CAAR_ISSUER_ROOT` and for TEN. Compare it out of band before publishing. |
 | `delegate --root kms:<ARN> --pin root.json --party <party> --epoch <n> --key-id <id> --alg <alg> --public-key <b64u> [--days 30] [--not-before <RFC 3339>] [--append delegations.json]` | DescribeKey (must be Disabled, or Enabled with a loud warning) → EnableKey → wait for Enabled → verify the key against the pin (spec, usage, probe signature) → sign → **`finally`: DisableKey, retried, confirmed by DescribeKey**. `--append` keeps only still-valid delegations and adds the new one. |
 | `revoke --root kms:<ARN> --pin root.json --party <party> --key-id <id> --alg <alg> --public-key <b64u> --reason <text> [--out revocation.json]` | Same enable/sign/disable flow for a `caar.root-revocation/v1`. |
-| `verify --pin root.json [--delegations f] [--revocations f] [--trust f] [--party p]` | Offline check of documents (no AWS). Shows `valid_now` and `days_left`. |
+| `verify --pin root.json [--delegations f] [--revocations f] [--trust f] [--party p]` | Offline check of documents (no AWS). Shows `root_public_key_sha256` (the log's root fingerprint), `valid_now`, and `days_left`. |
 | `keygen --out root.pem [--alg EdDSA\|ES256\|ML-DSA-65]` | **Software root** for tests and demos only: an encrypted PKCS#8 file, passphrase in `CAAR_ROOT_PASSPHRASE`. Use `--root software:root.pem` with the other commands. Never for production. |
 
 If the CLI cannot confirm the root is disabled it exits with status 3 and prints the `aws kms disable-key` command to run; the safety net disables it within five minutes anyway.

@@ -24,7 +24,7 @@ import {
   verifyHop,
   type CapCert,
 } from "caar-mcp";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, rootKeyFingerprint } from "../src/config.js";
 import { createLogger } from "../src/log.js";
 import { NGINX_HEADER_LIMIT } from "../src/preview.js";
 import { createServer } from "../src/server.js";
@@ -478,3 +478,20 @@ async function adminCreate(url: string, clientId: string, policy: Record<string,
   }
   return body.api_key;
 }
+
+describe.skipIf(!pq)("root fingerprint in the startup log", () => {
+  it("logs root_public_key_sha256 of a hybrid demo root, never the truncated key", async () => {
+    const demo = await startDemo("ML-DSA-65-Ed25519");
+    try {
+      const line = demo.lines.map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.event === "issuer_root_ephemeral");
+      expect(line).toBeDefined();
+      const trust = (await (await fetch(`${demo.url}/v1/trust`)).json()) as { root: { public_key: string } };
+      expect(trust.root.public_key.length).toBeGreaterThan(2_000); // the logger cuts strings over 2,000 chars
+      expect(line!.root_public_key).toBeUndefined();
+      expect(line!.root_public_key_sha256).toBe(rootKeyFingerprint(trust.root.public_key));
+      expect(String(line!.root_public_key_sha256)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    } finally {
+      await demo.close();
+    }
+  });
+});

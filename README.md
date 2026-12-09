@@ -227,7 +227,7 @@ Up to 0.6.x, `GET /v1/trust` was the trust anchor. From 0.7.0 the anchor is the 
 
 A separate demo issuer is at [https://demo.caar-mcp.dev](https://demo.caar-mcp.dev). If that name does not resolve, the same service is at [https://caar-issuer-demo-production.up.railway.app](https://caar-issuer-demo-production.up.railway.app). It is not the production issuer above. It only serves the toy tools.
 
-Fetch [https://demo.caar-mcp.dev/v1/trust](https://demo.caar-mcp.dev/v1/trust) every time you pin the issuer. The demo signing key is ephemeral and changes on every restart. Do not pin a key copied from this README.
+The demo's issuer key and its root (`demo-root`, in the `root` object of [https://demo.caar-mcp.dev/v1/trust](https://demo.caar-mcp.dev/v1/trust)) are ephemeral and change on every restart. Since 0.7.0 the examples check the `caar.ten-trust/v1` trust document against a root pin in `CAAR_ROOT_PIN` (JSON `{ "key_id", "alg", "public_key" }`, copied from `.root` in `GET /v1/trust`). Leaving it unset means trust on first use: the example trusts the root it was just served and prints a warning with that root's SHA-256 fingerprint. The fingerprint is also in the issuer's startup log (`issuer_root_ephemeral`, `root_public_key_sha256`), so you can compare the two. The [issuer README](issuer/README.md#try-it-public-demo-issuer) has the details.
 
 Certificates from this demo use:
 
@@ -258,13 +258,16 @@ export API_KEY=demo-public-mVjFxEtoHBWoQQbSbVZCLBEULWetDbo2FIJ_7FOJyDI
 npx tsx examples/demo-call.ts
 ```
 
-`demo-call.ts` should print a successful echo, then a rejected replay, then a rejected tamper:
+`demo-call.ts` should print a successful echo, then a rejected replay, then a rejected tamper. The first line also shows the header sizes:
 
 ```text
-success 200 {"text":"hello"}
+warning: no CAAR_ROOT_PIN; trust on first use of the root served by this issuer (demo-root EdDSA sha256=...)
+success 200 {"text":"hello"} (X-CAAR-Hop 543 B, X-CAAR-Present 859 B in header)
 replay 400 replay
 tamper 400 args_digest_mismatch
 ```
+
+On the post-quantum preview, presentations for PQ subjects are too large for one header line; `demo-call.ts` then sends them first to `POST /demo/present` (`SUBJECT_ALG=ML-DSA-65`).
 
 The same shell can ask for a short caller CapCert and verify it against the trust document just fetched:
 

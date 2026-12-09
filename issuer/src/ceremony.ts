@@ -23,6 +23,7 @@
  * progress goes to stderr. Secrets and the key ARN are never printed.
  */
 
+import { rootKeyFingerprint } from "./config.js";
 import { createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject } from "node:crypto";
 import fs from "node:fs";
 import { parseArgs } from "node:util";
@@ -492,7 +493,7 @@ export async function runCeremony(argv: string[], io: CeremonyIo): Promise<numbe
       case "verify": {
         const pin = loadPin(values);
         const maxSeconds = days(values["max-days"], HARD_MAX_DELEGATION_SECONDS / 86_400, "max-days");
-        const report: Record<string, unknown> = { root: pin.toJson() };
+        const report: Record<string, unknown> = { root: pin.toJson(), root_public_key_sha256: rootKeyFingerprint(pin.publicKey) };
         if (values.delegations !== undefined) {
           report.delegations = listOf(readJsonFile(values.delegations, "--delegations"), "delegations").map((item) => {
             const d = verifyDelegation(item, pin, { maxLifetimeSeconds: maxSeconds, partyId: values.party ?? null });
