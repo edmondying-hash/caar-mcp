@@ -577,7 +577,7 @@ The root `alg` is pluggable: any supported signature algorithm verifies through 
 
 ### Root key in KMS
 
-Create an asymmetric `SIGN_VERIFY` key (`ECC_NIST_EDWARDS25519` for an `EdDSA` root, or `ECC_NIST_P256` for `ES256`) in the party's AWS account, in a region you will remember. Then disable it (`aws kms disable-key`). Give it this key policy (replace the account id, the ceremony role, and the safety-net role):
+Create an asymmetric `SIGN_VERIFY` key (`ECC_NIST_EDWARDS25519` for an `EdDSA` root, or `ECC_NIST_P256` for `ES256`) in the party's AWS account, in a region you will remember. Then disable it (`aws kms disable-key`). Give it this key policy (replace the account id and the role names). It is the policy that was tested in a real AWS setup on Dec 9, 2026:
 
 ```json
 {
@@ -587,7 +587,12 @@ Create an asymmetric `SIGN_VERIFY` key (`ECC_NIST_EDWARDS25519` for an `EdDSA` r
       "Sid": "AccountAdminsManageButNeverSign",
       "Effect": "Allow",
       "Principal": { "AWS": "arn:aws:iam::111122223333:root" },
-      "Action": ["kms:Describe*", "kms:Get*", "kms:List*", "kms:PutKeyPolicy", "kms:TagResource", "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion"],
+      "Action": [
+        "kms:Describe*", "kms:Get*", "kms:List*", "kms:PutKeyPolicy", "kms:UpdateKeyDescription",
+        "kms:TagResource", "kms:UntagResource", "kms:DisableKey",
+        "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion",
+        "kms:CreateAlias", "kms:UpdateAlias", "kms:DeleteAlias"
+      ],
       "Resource": "*"
     },
     {
@@ -595,11 +600,7 @@ Create an asymmetric `SIGN_VERIFY` key (`ECC_NIST_EDWARDS25519` for an `EdDSA` r
       "Effect": "Allow",
       "Principal": { "AWS": "arn:aws:iam::111122223333:role/caar-root-ceremony" },
       "Action": ["kms:EnableKey", "kms:DisableKey", "kms:Sign", "kms:GetPublicKey", "kms:DescribeKey"],
-      "Resource": "*",
-      "Condition": {
-        "Bool": { "aws:MultiFactorAuthPresent": "true" },
-        "NumericLessThan": { "aws:MultiFactorAuthAge": "900" }
-      }
+      "Resource": "*"
     },
     {
       "Sid": "SafetyNetMayOnlyDisable",
@@ -607,36 +608,63 @@ Create an asymmetric `SIGN_VERIFY` key (`ECC_NIST_EDWARDS25519` for an `EdDSA` r
       "Principal": { "AWS": "arn:aws:iam::111122223333:role/caar-root-safety-net" },
       "Action": ["kms:DisableKey", "kms:DescribeKey"],
       "Resource": "*"
-    },
-    {
-      "Sid": "NobodyElseUsesTheRoot",
-      "Effect": "Deny",
-      "NotPrincipal": { "AWS": ["arn:aws:iam::111122223333:role/caar-root-ceremony", "arn:aws:iam::111122223333:root"] },
-      "Action": ["kms:Sign", "kms:EnableKey", "kms:CreateGrant"],
-      "Resource": "*"
-    },
-    {
-      "Sid": "NoUseWithoutMfa",
-      "Effect": "Deny",
-      "Principal": { "AWS": "*" },
-      "Action": ["kms:Sign", "kms:EnableKey"],
-      "Resource": "*",
-      "Condition": { "BoolIfExists": { "aws:MultiFactorAuthPresent": "false" } }
     }
   ]
 }
 ```
 
+The policy has no explicit `Deny`. It only names who may do what, and KMS denies anything that no statement allows. `kms:EnableKey` and `kms:Sign` appear in exactly one statement, the one for `caar-root-ceremony`. So only that role can enable the root or sign with it. The account admins keep management, including `DisableKey` and the alias actions, but they cannot enable or sign. No issuer IAM user, Railway variable, or CI secret is granted anything on this key.
+
+**Where the MFA check lives.** The key policy does not check MFA. The ceremony role's **trust policy** does. It lets only one dedicated IAM user assume the role, and only with MFA present and less than 15 minutes old:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CeremonyUserWithFreshMfa",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::111122223333:user/ceremony-operator" },
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "Bool": { "aws:MultiFactorAuthPresent": "true" },
+        "NumericLessThan": { "aws:MultiFactorAuthAge": "900" }
+      }
+    }
+  ]
+}
+```
+
+That user (`ceremony-operator` here) has no console password and no other permissions. Its only policy is `sts:AssumeRole` on `arn:aws:iam::111122223333:role/caar-root-ceremony`, and it has a virtual MFA device. Ceremony sessions are requested with `--duration-seconds 900`, so they expire after 15 minutes:
+
+```bash
+eval "$(aws sts assume-role --profile ceremony-user \
+  --role-arn arn:aws:iam::111122223333:role/caar-root-ceremony \
+  --role-session-name "ceremony-$(date +%Y%m%dT%H%M)" --duration-seconds 900 \
+  --serial-number arn:aws:iam::111122223333:mfa/ceremony-operator --token-code 123456 \
+  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text |
+  awk '{printf "export AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s AWS_SESSION_TOKEN=%s\n",$1,$2,$3}')"
+```
+
+The role itself needs no IAM policies, because its KMS rights come from the key policy. The key-policy statement for the role keeps the name `CeremonyRoleWithFreshMfa` from the earlier version, but the statement itself has no MFA condition.
+
+**Why not MFA conditions or denies in the key policy.** An earlier version of this page had an Allow for the ceremony role conditioned on `aws:MultiFactorAuthPresent` and `aws:MultiFactorAuthAge < 900`, plus two explicit denies: `NobodyElseUsesTheRoot` and `NoUseWithoutMfa`. In the Dec 9, 2026 setup, that version refused `kms:EnableKey` from a ceremony session that had been assumed with a fresh MFA code:
+
+1. The deny `NobodyElseUsesTheRoot` used `NotPrincipal` with the role ARN. An assumed-role session is a different principal (`arn:aws:sts::...:assumed-role/caar-root-ceremony/<session>`), so `NotPrincipal` did not recognize the role's own sessions and denied them.
+2. Rewriting that deny as `Principal: "*"` with `ArnNotEquals`/`ArnNotLike` on `aws:PrincipalArn` did not help. The explicit denies and the MFA-conditioned Allow still refused the role session. KMS did not see the session's MFA context when it evaluated the key policy, so no statement with an MFA condition matched.
+
+The fix was to drop both denies and every MFA condition from the key policy, and to enforce MFA where it is evaluated reliably: in the role's trust policy, together with the 15-minute session length. Do not add `NotPrincipal` denies or MFA conditions back to this key policy.
+
 Notes:
 
-* The ceremony role's trust policy should require MFA too (`"Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}}` on `sts:AssumeRole`) and allow only Edmond's IAM identity. `aws:MultiFactorAuthAge` (seconds since the MFA sign-in) of 900 means a session older than 15 minutes cannot sign.
-* The account root principal can still change the key policy (that is how AWS prevents an unmanageable key), but it cannot sign or enable through the explicit `Deny` for missing MFA. Protect the account root with hardware MFA and alert on `PutKeyPolicy`.
-* No issuer IAM user, Railway variable, or CI secret is ever granted anything on this key.
-* `kms:Sign` on a disabled key fails (`DisabledException`), so a leaked ceremony credential without a fresh MFA session still cannot sign.
+* The account root principal can change the key policy, which is how AWS prevents an unmanageable key. A changed policy could grant `EnableKey` or `Sign` to someone else, so alert on `PutKeyPolicy` (below). Protect the account root with hardware MFA and do not use it day to day.
+* `kms:Sign` on a disabled key fails (`DisabledException`), so a leaked ceremony credential still cannot sign unless the root has been enabled, and the safety net disables it again within five minutes.
 
 ### Safety net: auto-disable after any EnableKey
 
-If a ceremony is interrupted after `EnableKey`, the root must not stay enabled. Add a CloudTrail-driven net (needs a trail recording KMS management events in the root key's region):
+If a ceremony is interrupted after `EnableKey`, the root must not stay enabled. Add a CloudTrail-driven net:
+
+**A CloudTrail trail is required.** EventBridge only receives "AWS API Call via CloudTrail" events when a trail is logging management events in the account. If the account has no trail, create one (multi-region, management events read and write) before you create the rules.
 
 1. EventBridge rule on the default bus:
 
@@ -647,17 +675,22 @@ If a ceremony is interrupted after `EnableKey`, the root must not stay enabled. 
   "detail": {
     "eventSource": ["kms.amazonaws.com"],
     "eventName": ["EnableKey"],
-    "resources": { "ARN": ["arn:aws:kms:us-east-1:111122223333:key/<root-key-id>"] }
+    "$or": [
+      { "resources": { "ARN": ["arn:aws:kms:us-east-1:111122223333:key/<root-key-id>"] } },
+      { "requestParameters": { "keyId": ["arn:aws:kms:us-east-1:111122223333:key/<root-key-id>", "<root-key-id>", "alias/caar-root"] } }
+    ]
   }
 }
 ```
 
-  If `resources` is empty in your trail's events, match `"requestParameters": {"keyId": ["<root key ARN>", "<root key id>"]}` instead.
+  The `$or` matches the root key whether the event carries it in `resources` or in `requestParameters.keyId` (by ARN, key id, or alias).
 
-2. Target: a Step Functions state machine running as `caar-root-safety-net`: a `Wait` of 300 seconds, then the SDK integration `arn:aws:states:::aws-sdk:kms:disableKey` with `{"KeyId": "<root key ARN>"}` (retry 3 times), then `arn:aws:states:::sns:publish` to an alert topic ("root key auto-disabled; was a ceremony running?"). A Lambda with the same three steps works as well (`kms:DisableKey` on that ARN only, plus `sns:Publish`).
-3. A second rule on `Sign` for the root ARN that only publishes to SNS, so every root signature is announced.
+2. Target: a Step Functions state machine running as `caar-root-safety-net`. It does a `Wait` of 300 seconds, then calls the SDK integration `arn:aws:states:::aws-sdk:kms:disableKey` with `{"KeyId": "<root key ARN>"}` (retry 3 times), then `arn:aws:states:::sns:publish` to an alert topic ("root key auto-disabled; was a ceremony running?"). If `DisableKey` still fails after the retries, it publishes an URGENT alert instead. The role `caar-root-safety-net` is trusted by `states.amazonaws.com` and may only `kms:DisableKey`/`kms:DescribeKey` on the root key and `sns:Publish` to the alert topic. EventBridge starts the state machine through its own role, which may only `states:StartExecution` on that state machine. A Lambda with the same three steps works as well.
+3. A second rule, the alert rule, publishes to the SNS alert topic on `EnableKey`, `PutKeyPolicy`, `ScheduleKeyDeletion`, `CancelKeyDeletion`, `DisableKey`, and `Sign` for the root key, using the same `$or` match. Create this rule with state `ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS`. `Sign` is a read-only management event, and a rule in the normal `ENABLED` state does not receive read-only events, so `Sign` alerts would never arrive.
 
-Disabling an already disabled key is harmless, so the net also fires after normal ceremonies. A root that is enabled for more than five minutes is either a ceremony in progress or an incident.
+This setup was tested end to end on Dec 9, 2026. The ceremony role enabled the root at 2:26:54 PM EST, the alert emails arrived, and the safety net disabled the root at 2:31:55 PM EST and sent its own "auto-disabled" alert.
+
+Disabling an already disabled key is harmless, so the net also fires after normal ceremonies. A root that is enabled for more than five minutes is either a ceremony in progress or an incident. A root alert that you did not expect, especially `PutKeyPolicy` or `Sign`, is an incident.
 
 ### Ceremony CLI
 
@@ -679,7 +712,7 @@ A demo issuer with no `CAAR_ISSUER_ROOT` mints an in-memory software root (key i
 
 Delegations last 30 days. Renew every month, a few days before the current one ends (the issuer alerts `delegation_expiring` from 7 days out and `/v1/trust` shows `not_after`). Plan the session to overlap the admin window if you also need admin calls.
 
-1. Shortly before 12:00 America/New_York, start an MFA session for `caar-root-ceremony` (under 15 minutes old when you sign).
+1. Shortly before 12:00 America/New_York, start a 15-minute MFA session for `caar-root-ceremony` from the ceremony-operator user: `eval "$(aws sts assume-role ... --duration-seconds 900 --serial-number ... --token-code CODE ...)"`, as in [Root key in KMS](#root-key-in-kms). The session expires after 15 minutes, so finish the signing before then.
 2. Fetch the live trust document and the issuing key's public key from it, or from `CAAR_ISSUER_KEYS` (`public_key` of the kms entry). Confirm `party_id` and `epoch`.
 3. `npm run ceremony -- verify --pin root.json --trust <(curl -s https://issuer.caar-mcp.dev/v1/trust)`. It must verify.
 4. `npm run ceremony -- delegate --root kms:$ROOT_ARN --pin root.json --party <party> --epoch <epoch> --key-id <issuing key id> --alg <alg> --public-key <b64u> --not-before <current not_after minus 3 days> --append delegations.json`. Starting the new window inside the old one keeps the published window continuous.
@@ -758,7 +791,7 @@ The decoy is a separate Railway service in the same project (root directory `dec
 
 0.7.0 changes the trust document to `caar.ten-trust/v1`. **Production cannot run 0.7.0 until a root ceremony has happened.** Do these in order; until step 6 the running 0.6.x service is untouched.
 
-1. Create the root KMS key with the policy above, disable it, and create the ceremony role (MFA required) and the safety-net rule and role. Confirm the safety net by enabling and watching it disable the key within five minutes.
+1. Create the root KMS key with the policy above, disable it, and create the ceremony-operator user (MFA device) and the ceremony role (trust policy requires fresh MFA), plus the CloudTrail trail, the alert rule and the safety-net rule and roles. Confirm the safety net by enabling and watching it disable the key within five minutes.
 2. `pin` the root; send `root.json` to TEN out of band (TEN pins it instead of the issuing key).
 3. `delegate` the current issuing key (key id and public key from `/v1/trust` or `CAAR_ISSUER_KEYS`), `--party caar-issuer --epoch 0` for the hosted party. Keep `delegations.json`.
 4. Generate `CAAR_ISSUER_ADMIN_TOTP_SECRET` and enroll it in an authenticator.
