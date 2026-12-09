@@ -1,9 +1,13 @@
-import { generatePrivateKey } from "caar-mcp";
+import {
+  generatePrivateKey,
+  rootedTenBackend,
+  TrustAnchorRegistry,
+  verifyCapcert,
+  type TrustDocumentV1,
+} from "caar-mcp";
 import { afterAll, describe, expect, it } from "vitest";
-import { verifyCapcert, PartyIssuerKey, TenTrustBackend, TrustAnchorRegistry } from "caar-mcp";
-import { ADMIN_KEY } from "./helpers.js";
-import { callerPolicy, postIssue, startFixture } from "./helpers.js";
 import { openStore, truncateIssuerTables } from "../src/store.js";
+import { ADMIN_KEY, PARTY_ID, callerPolicy, postIssue, rootKeyOf, startFixture } from "./helpers.js";
 
 const databaseUrl = process.env.DATABASE_URL;
 
@@ -57,21 +61,9 @@ describe.skipIf(databaseUrl === undefined)("postgres persistence", () => {
         await second.migrate();
         const ids = await second.revokedIds(10);
         expect(ids).toContain(certId);
-        const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as {
-          party_id: string;
-          keys: Array<{ key_id: string; alg: string; public_key: string; epoch: number; revoked: boolean }>;
-        };
+        const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as TrustDocumentV1;
         const registry = new TrustAnchorRegistry([
-          new TenTrustBackend(null, {
-            parties: trust.keys.map(
-              (key) =>
-                new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, {
-                  alg: key.alg,
-                  keyId: key.key_id,
-                  revoked: key.revoked,
-                }),
-            ),
-          }),
+          rootedTenBackend(trust, rootKeyOf(fixture.root), { partyId: PARTY_ID }),
         ]);
         expect(() => verifyCapcert(issued.json.capcert, registry, { revoked: new Set(ids) })).toThrow();
       } finally {
