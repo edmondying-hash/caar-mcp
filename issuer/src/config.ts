@@ -7,6 +7,7 @@
  * secret values, key ARNs, or account ids.
  */
 
+import { createHash } from "node:crypto";
 import { ALG_EDDSA, ALG_MLDSA65, ALG_MLDSA65_ED25519 } from "caar-mcp";
 import { hashApiKey } from "./api-key.js";
 import { ConfigError } from "./http-error.js";
@@ -25,6 +26,16 @@ import { alertUrlFromEnv } from "./alert.js";
 import { parseDeception, type DeceptionConfig } from "./deception.js";
 import { loadRootChain, requireDelegatedSigners, type RootChain } from "./root-chain.js";
 import { TotpVerifier, base32Decode } from "./totp.js";
+
+/**
+ * SHA-256 (unpadded base64url) of the decoded root public key. Logged instead
+ * of the key itself: a post-quantum root key is about 2.6 KB and log
+ * pipelines may cut long values. Compute the same value from the pin or from
+ * `root.public_key` in `GET /v1/trust` and compare it out of band.
+ */
+export function rootKeyFingerprint(publicKeyB64u: string): string {
+  return createHash("sha256").update(Buffer.from(publicKeyB64u, "base64url")).digest("base64url");
+}
 
 export const SERVICE_NAME = "caar-issuer";
 export const SERVICE_VERSION = "0.7.0";
@@ -216,7 +227,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger, options: Load
   logger.info(chain.softwareRoot === null ? "issuer_root_loaded" : "issuer_root_ephemeral", {
     root_key_id: chain.root.keyId,
     root_alg: chain.root.alg,
-    root_public_key: chain.root.publicKey,
+    root_public_key_sha256: rootKeyFingerprint(chain.root.publicKey),
     delegations: chain.delegations.length,
     root_revocations: chain.revocations.length,
     active_key_id: keys.activeKeyId,
