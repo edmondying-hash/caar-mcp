@@ -1,0 +1,12 @@
+# caar-decoy as its own Railway project. Set the service root directory to
+# decoy/ and the config-as-code path to /decoy/railway.toml.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
+numReplicas = 1

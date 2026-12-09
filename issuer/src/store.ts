@@ -74,6 +74,9 @@ export interface Store {
   isRevoked(certId: string): Promise<boolean>;
   audit(event: AuditEvent): Promise<void>;
   recentAudit(limit: number): Promise<AuditEvent[]>;
+  /** Store a verified root-signed revocation. Idempotent on `revocation_id`. */
+  saveRootRevocation(input: { revocationId: string; keyId: string; document: unknown }): Promise<"created" | "exists">;
+  rootRevocations(limit: number): Promise<unknown[]>;
 }
 
 const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../migrations");
@@ -272,6 +275,20 @@ export class MemoryStore implements Store {
 
   async recentAudit(limit: number): Promise<AuditEvent[]> {
     return this.events.slice(-limit).reverse();
+  }
+
+  private readonly rootRevoked = new Map<string, unknown>();
+
+  async saveRootRevocation(input: { revocationId: string; keyId: string; document: unknown }): Promise<"created" | "exists"> {
+    if (this.rootRevoked.has(input.revocationId)) {
+      return "exists";
+    }
+    this.rootRevoked.set(input.revocationId, structuredClone(input.document));
+    return "created";
+  }
+
+  async rootRevocations(limit: number): Promise<unknown[]> {
+    return [...this.rootRevoked.values()].slice(0, limit).map((item) => structuredClone(item));
   }
 }
 
@@ -588,6 +605,24 @@ export class PgStore implements Store {
         detail: typeof row.detail === "object" && row.detail !== null ? (row.detail as Record<string, unknown>) : {},
       }),
     );
+  }
+
+  async saveRootRevocation(input: { revocationId: string; keyId: string; document: unknown }): Promise<"created" | "exists"> {
+    const result = await this.pool.query(
+      `INSERT INTO root_revocations (revocation_id, revoked_key_id, document)
+       VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (revocation_id) DO NOTHING`,
+      [input.revocationId, input.keyId, JSON.stringify(input.document)],
+    );
+    return result.rowCount === 1 ? "created" : "exists";
+  }
+
+  async rootRevocations(limit: number): Promise<unknown[]> {
+    const result = await this.pool.query(
+      `SELECT document FROM root_revocations ORDER BY created_at, revocation_id LIMIT $1`,
+      [limit],
+    );
+    return result.rows.map((row: { document: unknown }) => row.document);
   }
 }
 

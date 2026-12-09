@@ -3,7 +3,7 @@
  * manifests for MCP tool calls and plain LLM function calls.
  */
 
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 
 export {
   BINDING_VERSION,
@@ -65,6 +65,38 @@ export {
   parseAnchorId,
 } from "./anchor.js";
 export type { AnchorConfig, AnchorPolicy, TrustAnchorBackend, TrustQuery } from "./anchor.js";
+export {
+  DEFAULT_MAX_DELEGATION_SECONDS,
+  DELEGATION_VERSION,
+  HARD_MAX_DELEGATION_SECONDS,
+  ROOT_REVOCATION_VERSION,
+  ROOT_SIGNING_PREFIX,
+  RootKey,
+  TRUST_DOCUMENT_VERSION,
+  revocationCovers,
+  rootSigningBytes,
+  rootedTenBackend,
+  signDelegation,
+  signDelegationAsync,
+  signRootRevocation,
+  signRootRevocationAsync,
+  verifyDelegation,
+  verifyRootRevocation,
+  verifyTrustDocument,
+} from "./root.js";
+export type {
+  DelegationOptions,
+  IssuingDelegation,
+  RootRevocation,
+  RootRevocationOptions,
+  TrustDocumentSignature,
+  TrustDocumentV1,
+  VerifiedDelegation,
+  VerifiedRootRevocation,
+  VerifiedTrustDocument,
+  VerifyDelegationOptions,
+  VerifyTrustDocumentOptions,
+} from "./root.js";
 
 export {
   AlgMismatch,
@@ -99,6 +131,8 @@ export {
   ReplayError,
   RoleViolation,
   ScopeViolation,
+  DelegationExpired,
+  DelegationInvalid,
   UnknownKeyId,
   UnsupportedAlg,
   ToolPoisoned,

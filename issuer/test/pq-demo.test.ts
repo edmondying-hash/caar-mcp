@@ -5,9 +5,11 @@ import {
   ALG_MLDSA65,
   ALG_MLDSA65_ED25519,
   MemoryNonceStore,
-  PartyIssuerKey,
-  TenTrustBackend,
+  RootKey,
   TrustAnchorRegistry,
+  rootedTenBackend,
+  verifyDelegation,
+  type TrustDocumentV1,
   canonicalize,
   CTX_MCP,
   ALG_SLHDSA_SHA2_128S,
@@ -28,7 +30,7 @@ import { NGINX_HEADER_LIMIT } from "../src/preview.js";
 import { createServer } from "../src/server.js";
 import { MemoryStore } from "../src/store.js";
 import { buildRuntime } from "../src/runtime.js";
-import { ADMIN_KEY, callerPolicy, postIssue } from "./helpers.js";
+import { ADMIN_KEY, callerPolicy, postIssue, rootEnv } from "./helpers.js";
 
 const pq = pqSupported(ALG_MLDSA65) && pqSupported(ALG_MLDSA65_ED25519);
 
@@ -50,6 +52,7 @@ async function startDemo(alg: string, demoTools = false, extraEnv: Record<string
       CAAR_ISSUER_ADMIN_KEY: ADMIN_KEY,
       CAAR_ISSUER_STORE: "memory",
       CAAR_ISSUER_DEMO_ALG: alg,
+      CAAR_ISSUER_ADMIN_WINDOW: "always",
       ...(demoTools ? { CAAR_ISSUER_DEMO_TOOLS: "1" } : {}),
       ...extraEnv,
     },
@@ -79,21 +82,7 @@ async function startDemo(alg: string, demoTools = false, extraEnv: Record<string
   };
 }
 
-interface TrustBody {
-  v: string;
-  party_id: string;
-  epoch: number;
-  active_key_id: string;
-  keys: Array<{
-    key_id: string;
-    alg: string;
-    public_key: string;
-    public_key_pem?: string;
-    epoch: number;
-    revoked: boolean;
-  }>;
-  signatures: Array<{ key_id: string; alg: string; signature: string }>;
-}
+type TrustBody = TrustDocumentV1;
 
 describe.skipIf(!pq)("post-quantum demo issuer", () => {
   for (const alg of [ALG_MLDSA65, ALG_MLDSA65_ED25519]) {
@@ -118,19 +107,17 @@ describe.skipIf(!pq)("post-quantum demo issuer", () => {
         expect(version.x_caar_hop_bytes).toBeLessThan(NGINX_HEADER_LIMIT);
 
         const trust = (await (await fetch(`${demo.url}/v1/trust`)).json()) as TrustBody;
-        expect(trust.v).toBe("caar.ten-trust/v0");
+        expect(trust.v).toBe("caar.ten-trust/v1");
         expect(trust.active_key_id).toBe("ephemeral");
-        expect(trust.keys).toHaveLength(1);
-        const published = trust.keys[0];
+        // Demo mode mints an in-memory software root of the same alg (the PQ preview root).
+        expect(trust.root.key_id).toBe("demo-root");
+        expect(trust.root.alg).toBe(alg);
+        expect(trust.delegations).toHaveLength(1);
+        const published = trust.delegations[0];
         expect(published?.key_id).toBe("ephemeral");
         expect(published?.alg).toBe(alg);
-        expect(published?.revoked).toBe(false);
         expect(published?.public_key.length).toBeGreaterThan(32);
-        if (alg === ALG_MLDSA65) {
-          expect(published?.public_key_pem).toMatch(/BEGIN PUBLIC KEY/);
-        } else {
-          expect(published?.public_key_pem).toBeUndefined();
-        }
+        expect(trust.revocations).toEqual([]);
         expect(trust.signatures).toEqual([
           expect.objectContaining({ key_id: "ephemeral", alg }),
         ]);
@@ -141,6 +128,10 @@ describe.skipIf(!pq)("post-quantum demo issuer", () => {
           canonicalize(signed),
           "capcert",
         );
+        // A real verifier pins the root out of band; this test pins what the demo published.
+        const pinnedRoot = RootKey.fromJson(trust.root);
+        const delegation = verifyDelegation(published, pinnedRoot);
+        expect(delegation.alg).toBe(alg);
 
         if (alg === ALG_MLDSA65_ED25519) {
           const demoDoc = (await (await fetch(`${demo.url}/demo`)).json()) as {
@@ -169,15 +160,7 @@ describe.skipIf(!pq)("post-quantum demo issuer", () => {
         expect(cert.subject_alg).toBe(ALG_EDDSA);
         expect(cert.issuer_key_id).toBe("ephemeral");
 
-        const parties = trust.keys.map(
-          (key) =>
-            new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, {
-              alg: key.alg,
-              keyId: key.key_id,
-              revoked: key.revoked,
-            }),
-        );
-        const anchor = new TrustAnchorRegistry([new TenTrustBackend(null, { parties })]);
+        const anchor = new TrustAnchorRegistry([rootedTenBackend(trust, pinnedRoot)]);
         const now = new Date();
         const hop = signHop({
           privateKey: subject,
@@ -293,11 +276,7 @@ describe.skipIf(!pq)("CAAR_ISSUER_ALLOW_PQ_SUBJECTS", () => {
 
         const trust = (await (await fetch(`${demo.url}/v1/trust`)).json()) as TrustBody;
         const anchor = new TrustAnchorRegistry([
-          new TenTrustBackend(null, {
-            parties: trust.keys.map(
-              (key) => new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, { alg: key.alg, keyId: key.key_id }),
-            ),
-          }),
+          rootedTenBackend(trust, RootKey.fromJson(trust.root)),
         ]);
         const now = new Date();
         const hop = signHop({
@@ -388,7 +367,7 @@ describe.skipIf(!pq)("CAAR_ISSUER_ALLOW_PQ_SUBJECTS", () => {
 describe("CAAR_ISSUER_DEMO_ALG", () => {
   it("is ignored in production, which still requires CAAR_ISSUER_KEYS", () => {
     const { logger } = capture();
-    const { privateKey } = encryptedEd25519();
+    const { privateKey, publicKey } = encryptedEd25519();
     expect(() =>
       loadConfig(
         {
@@ -413,6 +392,7 @@ describe("CAAR_ISSUER_DEMO_ALG", () => {
         CAAR_ISSUER_DEMO_ALG: ALG_MLDSA65_ED25519,
         CAAR_ISSUER_KEYS: privateKey,
         CAAR_ISSUER_ALLOW_LOCAL_KEYS: "1",
+        ...rootEnv([{ keyId: "ed-2026", alg: ALG_EDDSA, publicKey }]),
       },
       logger,
     );
@@ -456,8 +436,8 @@ describe("CAAR_ISSUER_DEMO_ALG", () => {
   });
 });
 
-function encryptedEd25519(): { privateKey: string } {
-  const { privateKey } = generateKeyPairSync("ed25519");
+function encryptedEd25519(): { privateKey: string; publicKey: string } {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const pem = privateKey.export({
     type: "pkcs8",
     format: "pem",
@@ -468,6 +448,7 @@ function encryptedEd25519(): { privateKey: string } {
     throw new Error("pem export failed");
   }
   return {
+    publicKey: publicKeyB64u(publicKey),
     privateKey: JSON.stringify({
       active_key_id: "ed-2026",
       keys: [

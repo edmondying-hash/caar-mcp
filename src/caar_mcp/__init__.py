@@ -27,7 +27,36 @@ from caar_mcp.capcert import (
     load_revocation_list,
     verify_capcert,
 )
-from caar_mcp.errors import AlgMismatch, ArtifactUnknown, UnknownKeyId, UnsupportedAlg
+from caar_mcp.errors import (
+    AlgMismatch,
+    ArtifactUnknown,
+    DelegationExpired,
+    DelegationInvalid,
+    UnknownKeyId,
+    UnsupportedAlg,
+)
+from caar_mcp.root import (
+    DEFAULT_MAX_DELEGATION_SECONDS,
+    DELEGATION_VERSION,
+    HARD_MAX_DELEGATION_SECONDS,
+    ROOT_REVOCATION_VERSION,
+    ROOT_SIGNING_PREFIX,
+    TRUST_DOCUMENT_VERSION,
+    RootKey,
+    VerifiedDelegation,
+    VerifiedRootRevocation,
+    VerifiedTrustDocument,
+    revocation_covers,
+    root_signing_bytes,
+    rooted_ten_backend,
+    sign_delegation,
+    sign_delegation_async,
+    sign_root_revocation,
+    sign_root_revocation_async,
+    verify_delegation,
+    verify_root_revocation,
+    verify_trust_document,
+)
 from caar_mcp.hop import (
     CTX_FUNCTIONS,
     CTX_MCP,
@@ -151,6 +180,28 @@ __all__ = [
     "TrustAnchorKey",
     "TrustAnchorRegistry",
     "UnknownKeyId",
+    "DelegationExpired",
+    "DelegationInvalid",
+    "DEFAULT_MAX_DELEGATION_SECONDS",
+    "DELEGATION_VERSION",
+    "HARD_MAX_DELEGATION_SECONDS",
+    "ROOT_REVOCATION_VERSION",
+    "ROOT_SIGNING_PREFIX",
+    "TRUST_DOCUMENT_VERSION",
+    "RootKey",
+    "VerifiedDelegation",
+    "VerifiedRootRevocation",
+    "VerifiedTrustDocument",
+    "revocation_covers",
+    "root_signing_bytes",
+    "rooted_ten_backend",
+    "sign_delegation",
+    "sign_delegation_async",
+    "sign_root_revocation",
+    "sign_root_revocation_async",
+    "verify_delegation",
+    "verify_root_revocation",
+    "verify_trust_document",
     "UnsupportedAlg",
     "VALID_ROLES",
     "VerifiedHop",
@@ -211,4 +262,4 @@ __all__ = [
     "write_issuer_keypair",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

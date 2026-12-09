@@ -5,11 +5,29 @@
  * hash) and `X-CAAR-PoP` (a signature over the raw body by the subject key).
  * Policy denies anything the client's rules do not list. Unexpected failures
  * return `internal` or `unavailable` with no stack and no request body.
+ *
+ * Admin calls (`/v1/admin/*`, or the admin key anywhere) are accepted only
+ * inside the admin window and need the admin key plus `X-CAAR-Admin-TOTP`
+ * (or an `X-CAAR-Admin-Session` from `POST /v1/admin/session`). Outside the
+ * window, with the decoy admin key, on bait paths, or from a source over the
+ * failure threshold, the request goes to the decoy (deception.ts) and an
+ * alert fires. `POST /v1/root/revocations` (break-glass) needs no credential:
+ * the body must verify under the pinned root. CapCert issuance is 24/7.
  */
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
-import { ArtifactUnknown, CaarError, MAX_TOKEN_CHARS, verifyBytes, loadPublicKey } from "caar-mcp";
+import {
+  ArtifactUnknown,
+  CaarError,
+  MAX_TOKEN_CHARS,
+  VERSION as CAAR_VERSION,
+  loadPublicKey,
+  verifyBytes,
+  verifyRootRevocation,
+} from "caar-mcp";
+import { windowOpen } from "./admin-window.js";
+import { isBaitPath, proxyToDecoy, tokenFingerprint } from "./deception.js";
 import { apiKeyMatches, bearerToken, generateApiKey, hashApiKey } from "./api-key.js";
 import { SERVICE_NAME } from "./config.js";
 import { ConfigError, HttpError, clientErrorBody } from "./http-error.js";
@@ -23,6 +41,43 @@ const CERT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CLIENT_ID_RE = CERT_ID_RE;
 
 type Actor = { kind: "admin" } | { kind: "client"; client: ClientRecord };
+
+/** Thrown to hand the request to the decoy; `body` is set once it was read. */
+class DecoyRoute extends Error {
+  constructor(
+    readonly reason: string,
+    readonly body: Buffer | null = null,
+  ) {
+    super(reason);
+  }
+}
+
+function requestBearer(req: http.IncomingMessage): string | null {
+  const header = req.headers.authorization;
+  return bearerToken(Array.isArray(header) ? undefined : header);
+}
+
+/** Count a failure for `key`; alert once when it crosses the threshold. */
+function noteFailure(runtime: Runtime, key: string, reason: string): void {
+  const now = runtime.clock().getTime();
+  if (runtime.failures.record(key, now)) {
+    runtime.alerts.notify("failure_threshold", {
+      source: key,
+      reason,
+      threshold: runtime.deception.failureThreshold,
+      action: "routed to decoy",
+    });
+  }
+}
+
+const PUBLIC_GET = new Set(["/", "/health", "/version", "/v1/trust", "/v1/revocations"]);
+
+function isPublic(method: string, path: string): boolean {
+  if (method === "GET" && (PUBLIC_GET.has(path) || path.startsWith("/v1/revocations/"))) {
+    return true;
+  }
+  return path === "/demo" || path.startsWith("/demo/");
+}
 
 export function createServer(runtime: Runtime): http.Server {
   const limits = runtime.limits;
@@ -44,8 +99,20 @@ export function createServer(runtime: Runtime): http.Server {
       }
       req.destroy();
     }, limits.requestTimeoutMs);
+    const ip = clientAddress(req, runtime.trustProxy);
     void handle(runtime, req, res, requestId, { ipRead, ipWrite, clientWrite })
-      .catch((err: unknown) => {
+      .catch(async (err: unknown) => {
+        if (err instanceof DecoyRoute) {
+          await routeToDecoy(runtime, req, res, requestId, ip, err);
+          return;
+        }
+        // Failed auth (and a client key on an admin route) counts toward the threshold.
+        if (
+          err instanceof HttpError &&
+          (err.status === 401 || (err.status === 403 && (req.url ?? "").startsWith("/v1/admin")))
+        ) {
+          noteFailure(runtime, `ip:${ip}`, err.status === 401 ? err.code : "admin_auth_failed");
+        }
         const mapped = mapError(err);
         if (!(err instanceof HttpError) && !(err instanceof CaarError)) {
           runtime.logger.error("request_failed", {
@@ -64,6 +131,41 @@ export function createServer(runtime: Runtime): http.Server {
         clearTimeout(timer);
       });
   });
+}
+
+async function routeToDecoy(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  ip: string,
+  route: DecoyRoute,
+): Promise<void> {
+  const bearer = requestBearer(req);
+  const path = (req.url ?? "/").split("?")[0]!.slice(0, 200);
+  runtime.logger.info("decoy_routed", { request_id: requestId, reason: route.reason, ip, path, method: req.method });
+  runtime.alerts.notify("decoy_routed", {
+    reason: route.reason,
+    ip,
+    method: req.method,
+    path,
+    user_agent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
+    auth_fp: tokenFingerprint(bearer),
+    decoy: runtime.deception.decoyUrl === null ? "unset (404)" : "proxied",
+    request_id: requestId,
+  });
+  try {
+    await proxyToDecoy(runtime.deception, req, res, {
+      requestId,
+      reason: route.reason,
+      ip,
+      bearer,
+      body: route.body,
+      maxBody: runtime.limits.maxBodyBytes,
+    });
+  } catch {
+    sendJson(res, 404, { ok: false, error: "not_found", message: "not found", request_id: requestId });
+  }
 }
 
 function cryptoRandom(): string {
@@ -214,13 +316,49 @@ function parseJsonObject(raw: Buffer): unknown {
   return parsed;
 }
 
-async function authenticate(runtime: Runtime, req: http.IncomingMessage): Promise<Actor> {
-  const header = req.headers.authorization;
-  const token = bearerToken(Array.isArray(header) ? undefined : header);
+function isAdminKey(runtime: Runtime, token: string | null): boolean {
+  return token !== null && apiKeyMatches(token, runtime.adminKeyHash.toString("hex"), runtime.pepper);
+}
+
+function isDecoyAdminKey(runtime: Runtime, token: string | null): boolean {
+  const decoy = runtime.deception.decoyAdminKeyHash;
+  return token !== null && decoy !== null && apiKeyMatches(token, decoy.toString("hex"), runtime.pepper);
+}
+
+/**
+ * Second factor for the admin key: a fresh TOTP code, or (unless
+ * `totpOnly`) a session from `POST /v1/admin/session`. A replayed code is
+ * refused and alerted.
+ */
+function requireAdminFactor(runtime: Runtime, req: http.IncomingMessage, ip: string, totpOnly: boolean): void {
+  if (runtime.totp === null) {
+    return;
+  }
+  const now = runtime.clock();
+  const session = singleHeader(req, "x-caar-admin-session");
+  if (!totpOnly && session !== undefined && runtime.adminSessionValid(session, now)) {
+    return;
+  }
+  const outcome = runtime.totp.verify(singleHeader(req, "x-caar-admin-totp"), now);
+  if (outcome === "ok") {
+    return;
+  }
+  runtime.alerts.notify(outcome === "replayed" ? "admin_totp_replayed" : "admin_second_factor_failed", { ip });
+  throw new HttpError(401, "unauthorized", "unauthorized");
+}
+
+async function authenticate(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  options: { totpOnly?: boolean } = {},
+): Promise<Actor> {
+  const token = requestBearer(req);
   if (token === null) {
     throw new HttpError(401, "unauthorized", "unauthorized");
   }
-  if (apiKeyMatches(token, runtime.adminKeyHash.toString("hex"), runtime.pepper)) {
+  if (isAdminKey(runtime, token)) {
+    // handle() already sent out-of-window admin use to the decoy.
+    requireAdminFactor(runtime, req, clientAddress(req, runtime.trustProxy), options.totpOnly === true);
     return { kind: "admin" };
   }
   const client = await runtime.store.clientByKeyHash(hashApiKey(token, runtime.pepper).toString("hex"));
@@ -341,6 +479,29 @@ async function handle(
     assertAllowed(limiters.ipRead.take(ip));
   }
 
+  // Break-glass: a root-signed revocation is accepted at any time.
+  if (method === "POST" && path === "/v1/root/revocations") {
+    await handleRootRevocation(runtime, req, res, requestId, ip, limiters.ipWrite);
+    return;
+  }
+  // Deception, in order: bait path, flagged source, decoy admin key, admin
+  // use outside the window.
+  if (isBaitPath(runtime.deception, path)) {
+    throw new DecoyRoute("bait_path");
+  }
+  const now = runtime.clock();
+  if (!isPublic(method, path) && runtime.failures.isFlagged(`ip:${ip}`, now.getTime())) {
+    throw new DecoyRoute("flagged_source");
+  }
+  const bearer = requestBearer(req);
+  if (isDecoyAdminKey(runtime, bearer)) {
+    throw new DecoyRoute("decoy_admin_key");
+  }
+  const adminPath = path === "/v1/admin" || path.startsWith("/v1/admin/");
+  if ((adminPath || isAdminKey(runtime, bearer)) && !windowOpen(runtime.adminWindow, now)) {
+    throw new DecoyRoute("admin_outside_window");
+  }
+
   if (method === "GET" && path === "/health") {
     const ok = await runtime.store.ready();
     if (!ok) {
@@ -354,7 +515,7 @@ async function handle(
     sendJson(res, 200, {
       service: SERVICE_NAME,
       version: runtime.serviceVersion,
-      caar: "0.6.0",
+      caar: CAAR_VERSION,
       mode: runtime.mode,
       party_id: runtime.partyId,
       epoch: runtime.epoch,
@@ -370,13 +531,14 @@ async function handle(
   if (method === "GET" && path === "/") {
     sendJson(res, 200, {
       service: SERVICE_NAME,
-      caar: "0.6.0",
+      caar: CAAR_VERSION,
       mode: runtime.mode,
       endpoints: {
         health: "/health",
         version: "/version",
         trust: "/v1/trust",
         revocations: "/v1/revocations",
+        root_revocations: "POST /v1/root/revocations",
         issue: "POST /v1/capcerts",
         ...(runtime.demo === null ? {} : { demo: "/demo" }),
       },
@@ -384,7 +546,7 @@ async function handle(
     return;
   }
   if (method === "GET" && path === "/v1/trust") {
-    sendJson(res, 200, runtime.trustDocument, { "cache-control": "public, max-age=60" });
+    sendJson(res, 200, await runtime.currentTrust(), { "cache-control": "public, max-age=60" });
     return;
   }
   if (method === "GET" && path === "/v1/revocations") {
@@ -415,6 +577,10 @@ async function handle(
   }
   if (method === "POST" && path === "/v1/revocations") {
     await handleRevoke(runtime, req, res, requestId, ip, limiters);
+    return;
+  }
+  if (method === "POST" && path === "/v1/admin/session") {
+    await handleAdminSession(runtime, req, res, requestId, ip, limiters.ipWrite);
     return;
   }
   if (path === "/v1/admin/clients" && (method === "GET" || method === "POST")) {
@@ -521,6 +687,9 @@ async function handleIssue(
     throw new HttpError(403, "policy_denied", "admin credentials cannot issue certificates");
   }
   const client = actor.client;
+  if (runtime.failures.isFlagged(`client:${client.clientId}`, runtime.clock().getTime())) {
+    throw new DecoyRoute("flagged_client", raw);
+  }
   if (client.disabled) {
     await recordDenial(runtime, requestId, client.clientId, "client_disabled");
     throw new HttpError(403, "client_disabled", "client is disabled");
@@ -540,6 +709,7 @@ async function handleIssue(
     await recordDenial(runtime, requestId, client.clientId, "pop_invalid", {
       subject_id: parsed.subjectId,
     });
+    noteFailure(runtime, `client:${client.clientId}`, "pop_invalid");
     throw err;
   }
   try {
@@ -750,6 +920,89 @@ async function handleAudit(
       cert_id: event.certId,
       detail: event.detail,
     })),
+    request_id: requestId,
+  });
+}
+
+async function handleAdminSession(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  ip: string,
+  ipWrite: FixedWindowLimiter,
+): Promise<void> {
+  assertAllowed(ipWrite.take(ip));
+  await readBody(req, 1_024);
+  const actor = await authenticate(runtime, req, { totpOnly: true });
+  if (actor.kind !== "admin") {
+    throw new HttpError(403, "policy_denied", "admin credentials are required");
+  }
+  const session = runtime.openAdminSession(runtime.clock());
+  await runtime.store.audit({ event: "admin_session", clientId: null, certId: null, detail: { request_id: requestId } });
+  runtime.alerts.notify("admin_session_opened", { ip, expires_at: session.expiresAt.toISOString() });
+  sendJson(res, 200, {
+    ok: true,
+    session: session.token,
+    expires_at: session.expiresAt.toISOString(),
+    header: "X-CAAR-Admin-Session",
+    request_id: requestId,
+  });
+}
+
+/**
+ * Break-glass: accept a root-signed `caar.root-revocation/v1` at any time,
+ * with no credential. It must verify under the pinned root for this party.
+ * It is stored, applied to the trust document at once, and alerted.
+ */
+async function handleRootRevocation(
+  runtime: Runtime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  requestId: string,
+  ip: string,
+  ipWrite: FixedWindowLimiter,
+): Promise<void> {
+  assertAllowed(ipWrite.take(ip));
+  requireJson(req);
+  const raw = await readBody(req, Math.min(runtime.limits.maxBodyBytes, 16_384));
+  let verified;
+  try {
+    verified = verifyRootRevocation(parseJsonObject(raw), runtime.chain.root, { partyId: runtime.partyId });
+  } catch {
+    noteFailure(runtime, `ip:${ip}`, "root_revocation_invalid");
+    throw new HttpError(400, "malformed", "root revocation did not verify under the pinned root");
+  }
+  const stored = await runtime.store.saveRootRevocation({
+    revocationId: verified.revocationId,
+    keyId: verified.keyId,
+    document: verified.document,
+  });
+  await runtime.applyRootRevocation(verified);
+  if (stored === "created") {
+    await runtime.store.audit({
+      event: "root_revocation",
+      clientId: null,
+      certId: null,
+      detail: { request_id: requestId, revocation_id: verified.revocationId, key_id: verified.keyId },
+    });
+    runtime.logger.info("root_revocation_applied", {
+      revocation_id: verified.revocationId,
+      key_id: verified.keyId,
+      active_key_id: runtime.activeKeyId,
+    });
+    runtime.alerts.notify("root_revocation_applied", {
+      revocation_id: verified.revocationId,
+      key_id: verified.keyId,
+      active_key_revoked: verified.keyId === runtime.activeKeyId,
+      ip,
+    });
+  }
+  sendJson(res, 200, {
+    ok: true,
+    revocation_id: verified.revocationId,
+    key_id: verified.keyId,
+    already: stored === "exists",
     request_id: requestId,
   });
 }

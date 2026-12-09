@@ -4,12 +4,24 @@ import {
   ES256Signer,
   generateEs256PrivateKey,
   generatePrivateKey,
+  PartyIssuerKey,
   publicKeyB64u,
+  RootKey,
+  TenTrustBackend,
+  TrustAnchorRegistry,
   signBytes,
+  signDelegation,
+  signRootRevocation,
+  verifyDelegation,
+  verifyRootRevocation,
   type Signer,
   type SyncSigner,
 } from "caar-mcp";
+import type { AdminWindow } from "../src/admin-window.js";
+import type { AlertSink } from "../src/alert.js";
 import type { ServiceConfig } from "../src/config.js";
+import { DEFAULT_BAIT_PATHS, type DeceptionConfig } from "../src/deception.js";
+import type { RootChain } from "../src/root-chain.js";
 import { hashApiKey } from "../src/api-key.js";
 import { asClassicalAlg, asClassicalKey, type PublishedKey } from "../src/keys.js";
 import { createLogger, type Logger } from "../src/log.js";
@@ -41,6 +53,8 @@ export interface KeySet {
   ed: Ed25519Signer;
   p256: ES256Signer;
   retired: Ed25519Signer;
+  /** Software root (tests only). Production keeps the root in KMS, disabled. */
+  root: Ed25519Signer;
 }
 
 export function makeKeys(): KeySet {
@@ -48,10 +62,93 @@ export function makeKeys(): KeySet {
     ed: new Ed25519Signer(generatePrivateKey(), "ed-1"),
     p256: new ES256Signer(generateEs256PrivateKey(), "p256-1"),
     retired: new Ed25519Signer(generatePrivateKey(), "ed-retired"),
+    root: new Ed25519Signer(generatePrivateKey(), "root-test"),
   };
 }
 
+export function rootKeyOf(root: SyncSigner): RootKey {
+  return new RootKey(root.keyId, root.publicKeyB64u(), root.alg);
+}
+
+/** Delegate `keys` (signer or bare published key) under `root`; revoke `revoke`. */
+export function makeChain(
+  root: SyncSigner,
+  keys: Array<{ keyId: string; alg: string; publicKey: string }>,
+  options: { now?: Date; lifetimeSeconds?: number; revoke?: Array<{ keyId: string; publicKey: string; alg: string }> } = {},
+): RootChain {
+  const now = options.now ?? new Date();
+  const rootKey = rootKeyOf(root);
+  const delegations = keys.map((key) =>
+    verifyDelegation(
+      signDelegation(root, {
+        rootKeyId: root.keyId,
+        partyId: PARTY_ID,
+        epoch: EPOCH,
+        keyId: key.keyId,
+        alg: key.alg,
+        publicKey: key.publicKey,
+        notBefore: new Date(now.getTime() - 60_000),
+        lifetimeSeconds: options.lifetimeSeconds ?? 30 * 86_400,
+      }),
+      rootKey,
+    ),
+  );
+  const revocations = (options.revoke ?? []).map((key) =>
+    verifyRootRevocation(
+      signRootRevocation(root, {
+        rootKeyId: root.keyId,
+        partyId: PARTY_ID,
+        keyId: key.keyId,
+        publicKey: key.publicKey,
+        alg: key.alg,
+        reason: "retired",
+        revokedAt: now,
+      }),
+      rootKey,
+    ),
+  );
+  return {
+    root: rootKey,
+    softwareRoot: null,
+    delegations,
+    revocations,
+    maxDelegationSeconds: 30 * 86_400,
+    partyId: PARTY_ID,
+    epoch: EPOCH,
+  };
+}
+
+export const ALWAYS_OPEN: AdminWindow = { startSeconds: null, durationSeconds: 60, skewSeconds: 15, timeZone: "America/New_York" };
+
+export function testDeception(overrides: Partial<DeceptionConfig> = {}): DeceptionConfig {
+  return {
+    decoyUrl: null,
+    relayToken: null,
+    timeoutMs: 2_000,
+    baitPaths: new Set(DEFAULT_BAIT_PATHS),
+    decoyAdminKeyHash: null,
+    failureThreshold: 10,
+    failureWindowMs: 600_000,
+    flagMs: 3_600_000,
+    maxTracked: 1_000,
+    ...overrides,
+  };
+}
+
+/** Records alerts in memory. */
+export class MemoryAlerts implements AlertSink {
+  readonly events: Array<{ event: string; fields: Record<string, unknown> }> = [];
+  notify(event: string, fields: Record<string, unknown>): void {
+    this.events.push({ event, fields });
+  }
+  async idle(): Promise<void> {}
+  named(event: string): Array<Record<string, unknown>> {
+    return this.events.filter((item) => item.event === event).map((item) => item.fields);
+  }
+}
+
 export interface Fixture extends KeySet {
+  alerts: AlertSink;
   runtime: Runtime;
   store: Store;
   logs: string[];
@@ -71,8 +168,17 @@ export async function startFixture(options: {
   /** Extra signing key (for example a KMS signer). Becomes active unless activeKeyId is set. */
   remote?: { signer: Signer; published: PublishedKey };
   logs?: string[];
+  /** Replace the generated chain (root + delegations + revocations). */
+  chain?: RootChain;
+  delegationSeconds?: number;
+  adminWindow?: AdminWindow;
+  adminTotpSecret?: Buffer | null;
+  deception?: Partial<DeceptionConfig>;
+  alerts?: AlertSink;
+  clock?: () => Date;
 } = {}): Promise<Fixture> {
-  const { ed, p256, retired } = options.keys ?? makeKeys();
+  const keySet = options.keys ?? makeKeys();
+  const { ed, p256, retired, root } = keySet;
   const activeKeyId = options.activeKeyId ?? options.remote?.signer.keyId ?? "ed-1";
   const signers = new Map<string, Signer>();
   if (activeKeyId === "ed-1" || activeKeyId === "p256-1" || options.remote !== undefined) {
@@ -94,6 +200,23 @@ export async function startFixture(options: {
     a.keyId < b.keyId ? -1 : 1,
   );
   const store = options.store ?? new MemoryStore(86_400);
+  const clock = options.clock ?? ((): Date => new Date());
+  const chain =
+    options.chain ??
+    makeChain(
+      root,
+      [...[...signers.values()], retired].map((signer) => ({
+        keyId: signer.keyId,
+        alg: signer.alg,
+        publicKey: signer.publicKeyB64u(),
+      })),
+      {
+        now: clock(),
+        lifetimeSeconds: options.delegationSeconds,
+        revoke: [{ keyId: retired.keyId, publicKey: retired.publicKeyB64u(), alg: retired.alg }],
+      },
+    );
+  const alerts = options.alerts ?? new MemoryAlerts();
   const logs: string[] = options.logs ?? [];
   const logger: Logger = createLogger((line) => {
     logs.push(line);
@@ -126,8 +249,13 @@ export async function startFixture(options: {
     pgSsl: undefined,
     demoClientKeyHash: null,
     port: 0,
+    chain,
+    adminWindow: options.adminWindow ?? ALWAYS_OPEN,
+    adminTotpSecret: options.adminTotpSecret ?? null,
+    deception: testDeception(options.deception),
+    alerts: { url: null, maxPerMinute: 10, timeoutMs: 1_000 },
   };
-  const runtime = await buildRuntime(config, store, logger);
+  const runtime = await buildRuntime(config, store, logger, { clock, alerts });
   const server = createServer(runtime);
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -144,6 +272,8 @@ export async function startFixture(options: {
     ed,
     p256,
     retired,
+    root,
+    alerts,
     runtime,
     store,
     logs,
@@ -243,3 +373,40 @@ export async function postIssue(
   const response = await fetch(`${url}/v1/capcerts`, { method: "POST", headers, body: raw });
   return { status: response.status, json: (await response.json()) as IssueResult["json"] };
 }
+
+/** A TEN registry pinned directly to issuing keys (no root), for unit tests. */
+export function registryFromPublished(partyId: string, published: readonly PublishedKey[]): TrustAnchorRegistry {
+  const parties = published.map(
+    (key) => new PartyIssuerKey(partyId, key.publicKey, key.epoch, { alg: key.alg, keyId: key.keyId, revoked: key.revoked }),
+  );
+  return new TrustAnchorRegistry([new TenTrustBackend(null, { parties })]);
+}
+
+/** Production env for a test root: pinned root, delegations, and a TOTP secret. */
+export function rootEnv(
+  keys: Array<{ keyId: string; alg: string; publicKey: string }>,
+  options: { root?: SyncSigner; partyId?: string; epoch?: number; lifetimeSeconds?: number; now?: Date } = {},
+): Record<string, string> {
+  const root = options.root ?? new Ed25519Signer(generatePrivateKey(), "root-test");
+  const now = options.now ?? new Date();
+  const delegations = keys.map((key) =>
+    signDelegation(root, {
+      rootKeyId: root.keyId,
+      partyId: options.partyId ?? "pty_caar",
+      epoch: options.epoch ?? 1,
+      keyId: key.keyId,
+      alg: key.alg,
+      publicKey: key.publicKey,
+      notBefore: new Date(now.getTime() - 60_000),
+      lifetimeSeconds: options.lifetimeSeconds ?? 30 * 86_400,
+    }),
+  );
+  return {
+    CAAR_ISSUER_ROOT: JSON.stringify(rootKeyOf(root).toJson()),
+    CAAR_ISSUER_DELEGATIONS: JSON.stringify(delegations),
+    CAAR_ISSUER_ADMIN_TOTP_SECRET: TEST_TOTP_SECRET,
+  };
+}
+
+/** RFC 6238 test secret ("12345678901234567890"), base32. */
+export const TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

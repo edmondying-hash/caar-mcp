@@ -95,3 +95,18 @@ jobs:
         env:
           DATABASE_URL: postgres://caar:caar@localhost:5432/caar_issuer
         run: npm ci && npm run typecheck && npm test && npm run build
+
+  decoy:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Test the decoy (no dependencies)
+        working-directory: decoy
+        run: npm test

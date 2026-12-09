@@ -2,10 +2,9 @@ import type { KeyObject } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CapCertRevoked,
-  PartyIssuerKey,
+  DelegationInvalid,
   ScopeViolation,
   TenRelationship,
-  TenTrustBackend,
   TrustAnchorRegistry,
   canonicalize,
   buildPresentation,
@@ -20,6 +19,9 @@ import {
   verifyCapcert,
   verifyReceipt,
   resultDigestFromWire,
+  rootedTenBackend,
+  verifyTrustDocument,
+  type TrustDocumentV1,
 } from "caar-mcp";
 import { demoCallerPolicy } from "../src/demo.js";
 import { policyToJson } from "../src/policy.js";
@@ -31,6 +33,7 @@ import {
   callerPolicy,
   makeKeys,
   postIssue,
+  rootKeyOf,
   startFixture,
   type Fixture,
 } from "./helpers.js";
@@ -103,26 +106,16 @@ describe("issuance", () => {
 
     const trustResponse = await fetch(`${fixture.url}/v1/trust`);
     expect(trustResponse.status).toBe(200);
-    const trust = (await trustResponse.json()) as {
-      v: string;
-      party_id: string;
-      epoch: number;
-      active_key_id: string;
-      keys: Array<{
-        key_id: string;
-        alg: string;
-        public_key: string;
-        epoch: number;
-        revoked: boolean;
-      }>;
-      signatures: Array<{ key_id: string; signature: string }>;
-    };
-    expect(trust.v).toBe("caar.ten-trust/v0");
+    const trust = (await trustResponse.json()) as TrustDocumentV1;
+    expect(trust.v).toBe("caar.ten-trust/v1");
     expect(trust.party_id).toBe(PARTY_ID);
     expect(trust.active_key_id).toBe("ed-1");
+    expect(trust.root).toEqual(rootKeyOf(fixture.root).toJson());
+    expect(trust.delegations.map((item) => item.key_id)).toEqual(["ed-1", "ed-retired", "p256-1"]);
+    expect(trust.revocations.map((item) => item.key_id)).toEqual(["ed-retired"]);
     const { signatures, ...signed } = trust;
     const bytes = canonicalize(signed);
-    const active = trust.keys.find((key) => key.key_id === "ed-1");
+    const active = trust.delegations.find((item) => item.key_id === "ed-1");
     const signature = signatures.find((item) => item.key_id === "ed-1");
     expect(active).toBeDefined();
     expect(signature).toBeDefined();
@@ -131,17 +124,16 @@ describe("issuance", () => {
     expect(() =>
       verifyBytes(loadPublicKey(active?.public_key), signature?.signature ?? "", canonicalize(tampered), "capcert"),
     ).toThrow();
-
-    const parties = trust.keys.map(
-      (key) =>
-        new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, {
-          alg: key.alg,
-          keyId: key.key_id,
-          revoked: key.revoked,
-        }),
-    );
-    const registry = new TrustAnchorRegistry([new TenTrustBackend(null, { parties })]);
+    // TEN pins only the root; the issuing keys come from root delegations.
+    const pinned = rootKeyOf(fixture.root);
+    const doc = verifyTrustDocument(trust, pinned, { partyId: PARTY_ID });
+    expect(doc.activeKeyId).toBe("ed-1");
+    // Another root does not verify the document.
+    expect(() => verifyTrustDocument(trust, rootKeyOf(makeKeys().root))).toThrow(DelegationInvalid);
+    const registry = new TrustAnchorRegistry([rootedTenBackend(trust, pinned, { partyId: PARTY_ID })]);
     const verified = verifyCapcert(cert, registry);
+    // The certificate does not outlive the delegation of the key that signed it.
+    expect(Date.parse((cert as unknown as { not_after: string }).not_after)).toBeLessThanOrEqual(Date.parse(active!.not_after));
     expect(verified.subject_id).toBe("adapter-1");
     expect(verified.role).toBe("caller");
     expect(verified.alg).toBe("EdDSA");
@@ -150,8 +142,8 @@ describe("issuance", () => {
     expect(verified.anchor).toBe("ten");
 
     const narrowed = new TrustAnchorRegistry([
-      new TenTrustBackend(null, {
-        parties,
+      rootedTenBackend(trust, pinned, {
+        partyId: PARTY_ID,
         relationships: [
           new TenRelationship(
             PARTY_ID,
@@ -184,7 +176,7 @@ describe("issuance", () => {
     expect(() => verifyCapcert(wide, narrowed)).toThrow(ScopeViolation);
 
     const version = (await (await fetch(`${fixture.url}/version`)).json()) as { caar: string; active_key_id: string };
-    expect(version.caar).toBe("0.6.0");
+    expect(version.caar).toBe("0.7.0");
     expect(version.active_key_id).toBe("ed-1");
     const health = await fetch(`${fixture.url}/health`);
     expect(health.status).toBe(200);
@@ -279,21 +271,11 @@ describe("issuance", () => {
     expect(edCert?.issuer_key_id).toBe("ed-1");
     expect(p256Cert?.issuer_key_id).toBe("p256-1");
 
-    const trust = (await (await fetch(`${next.url}/v1/trust`)).json()) as {
-      party_id: string;
-      keys: Array<{ key_id: string; alg: string; public_key: string; epoch: number; revoked: boolean }>;
-    };
-    const retired = trust.keys.find((key) => key.key_id === "ed-retired");
-    expect(retired?.revoked).toBe(true);
-    const parties = trust.keys.map(
-      (key) =>
-        new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, {
-          alg: key.alg,
-          keyId: key.key_id,
-          revoked: key.revoked,
-        }),
-    );
-    const registry = new TrustAnchorRegistry([new TenTrustBackend(null, { parties })]);
+    const trust = (await (await fetch(`${next.url}/v1/trust`)).json()) as TrustDocumentV1;
+    expect(trust.active_key_id).toBe("p256-1");
+    const retired = trust.revocations.find((item) => item.key_id === "ed-retired");
+    expect(retired?.reason).toBe("retired");
+    const registry = new TrustAnchorRegistry([rootedTenBackend(trust, rootKeyOf(keys.root), { partyId: PARTY_ID })]);
     verifyCapcert(edCert, registry);
     const verifiedP256 = verifyCapcert(p256Cert, registry);
     expect(verifiedP256.alg).toBe("ES256");
@@ -331,22 +313,8 @@ describe("issuance", () => {
     const issued = await postIssue(fixture.url, apiKey, subject, {});
     const cert = issued.json.capcert;
     expect(cert).toBeDefined();
-    const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as {
-      party_id: string;
-      keys: Array<{ key_id: string; alg: string; public_key: string; epoch: number; revoked: boolean }>;
-    };
-    const registry = new TrustAnchorRegistry([
-      new TenTrustBackend(null, {
-        parties: trust.keys.map(
-          (key) =>
-            new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, {
-              alg: key.alg,
-              keyId: key.key_id,
-              revoked: key.revoked,
-            }),
-        ),
-      }),
-    ]);
+    const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as TrustDocumentV1;
+    const registry = new TrustAnchorRegistry([rootedTenBackend(trust, rootKeyOf(fixture.root), { partyId: PARTY_ID })]);
     verifyCapcert(cert, registry);
 
     const hidden = await fetch(`${fixture.url}/v1/revocations`, {
@@ -427,22 +395,8 @@ describe("demo tools", () => {
     };
     const echo = demo.tools.find((tool) => tool.name === "echo");
     expect(echo).toBeDefined();
-    const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as {
-      party_id: string;
-      keys: Array<{ key_id: string; alg: string; public_key: string; epoch: number; revoked: boolean }>;
-    };
-    const anchor = new TrustAnchorRegistry([
-      new TenTrustBackend(null, {
-        parties: trust.keys.map(
-          (key) =>
-            new PartyIssuerKey(trust.party_id, key.public_key, key.epoch, {
-              alg: key.alg,
-              keyId: key.key_id,
-              revoked: key.revoked,
-            }),
-        ),
-      }),
-    ]);
+    const trust = (await (await fetch(`${fixture.url}/v1/trust`)).json()) as TrustDocumentV1;
+    const anchor = new TrustAnchorRegistry([rootedTenBackend(trust, rootKeyOf(fixture.root), { partyId: PARTY_ID })]);
     const raw = Buffer.from(JSON.stringify({ text: "hello" }));
     const hop = signRequestHop({
       privateKey: subject,

@@ -223,7 +223,7 @@ Limits that are specific to this path: `FunctionRegistry` supports synchronous c
 
 The issuer service signs the CapCert document above. It does not add a version. Every certificate it issues sets `anchor` to `ten`, `issuer_id` and `issuer_party_id` to the configured party, `epoch` to the configured epoch, `alg` (including explicit `EdDSA`), `subject_alg`, and `issuer_key_id`. The signature is `issueCapcertAsync` under the active key. Only that key signs. Other published keys remain on `GET /v1/trust` so TEN can still verify certificates from the previous key.
 
-`GET /v1/trust` is `caar.ten-trust/v0`: `party_id`, `epoch`, `active_key_id`, and `keys[]` (`key_id`, `alg`, `public_key` as the same unpadded base64url encoding `PartyIssuerKey` accepts, `public_key_pem` when the key has a single SPKI, `epoch`, `revoked`). `public_key_pem` is present for Ed25519, P-256, and ML-DSA-65. The composite `ML-DSA-65-Ed25519` key omits it. `signatures[]` is outside the signed bytes. Each non-revoked key signs the RFC 8785 encoding of the rest. A signing key is either an encrypted PKCS#8 PEM or an AWS KMS key (`ES256` on `ECC_NIST_P256`, `EdDSA` on `ECC_NIST_EDWARDS25519`). A KMS entry carries a pinned `public_key`; at startup the issuer checks the key ARN, `KeySpec`, `KeyUsage`, signing algorithm, and public key against the pin and signs a probe, and refuses to start on any mismatch. Every KMS signature is verified under the pin and ES256 output is converted from DER to low-S `r‖s` before use. A KMS failure during issuance is `503` with nothing stored. `key_id` stays a short local id; the ARN is never in a signed document or a log line. Production refuses PEM signing keys unless `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1`. TEN pins keys; a signature from a key it already trusts detects tampering of the document, including a flipped `revoked` flag. A new `key_id` in the document is not enrolled by the signature. Demo mode may publish an ephemeral `ML-DSA-65` or `ML-DSA-65-Ed25519` issuer when `CAAR_ISSUER_DEMO_ALG` is set. Production ignores that variable and still loads `CAAR_ISSUER_KEYS`. Subject keys are Ed25519 or P-256. `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` is demo-only: demo mode then also accepts `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subjects. Production mode ignores the variable and logs a warning. A PQ subject must declare `subject_alg` (its key is never typed by length), client policies may then pin PQ keys, and the `X-CAAR-PoP` length cap follows the declared alg (512 characters classical; 4412, 4498, and 10475 for the three PQ algs). `SLH-DSA-SHA2-128f` is not offered: its 17 KB signature fits neither the PoP nor the hop header.
+From 0.7.0 `GET /v1/trust` is `caar.ten-trust/v1` (see [Two-tier root](#two-tier-root-070)): the pinned root, root-signed delegations for the issuing keys, root revocations, and signatures by the delegated issuing keys. (0.6.x published `caar.ten-trust/v0` with a flat `keys[]` list and a `revoked` flag; v0 is no longer produced or read.) A signing key is either an encrypted PKCS#8 PEM or an AWS KMS key (`ES256` on `ECC_NIST_P256`, `EdDSA` on `ECC_NIST_EDWARDS25519`). A KMS entry carries a pinned `public_key`; at startup the issuer checks the key ARN, `KeySpec`, `KeyUsage`, signing algorithm, and public key against the pin and signs a probe, and refuses to start on any mismatch. Every KMS signature is verified under the pin and ES256 output is converted from DER to low-S `r‖s` before use. A KMS failure during issuance is `503` with nothing stored. `key_id` stays a short local id; the ARN is never in a signed document or a log line. Production refuses PEM signing keys unless `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1`. TEN pins the root; a new issuing key is enrolled only by a root delegation, never by the trust document's own signatures. Demo mode may publish an ephemeral `ML-DSA-65` or `ML-DSA-65-Ed25519` issuer when `CAAR_ISSUER_DEMO_ALG` is set. Production ignores that variable and still loads `CAAR_ISSUER_KEYS`. Subject keys are Ed25519 or P-256. `CAAR_ISSUER_ALLOW_PQ_SUBJECTS=1` is demo-only: demo mode then also accepts `ML-DSA-65`, `ML-DSA-65-Ed25519`, and `SLH-DSA-SHA2-128s` subjects. Production mode ignores the variable and logs a warning. A PQ subject must declare `subject_alg` (its key is never typed by length), client policies may then pin PQ keys, and the `X-CAAR-PoP` length cap follows the declared alg (512 characters classical; 4412, 4498, and 10475 for the three PQ algs). `SLH-DSA-SHA2-128f` is not offered: its 17 KB signature fits neither the PoP nor the hop header.
 
 `GET /v1/revocations` is `{ "v": "caar.revocations/v0", "revoked": ["<cert_id>"] }`, the same object `loadRevocationList` reads. `verifyCapcert(..., { revoked })` is what enforces it. The issuer does not push revocations.
 
@@ -231,7 +231,45 @@ Issuance authentication is not a CapCert. The client sends `Authorization: Beare
 
 Relationships stay on TEN's `TenTrustBackend`. This service does not publish them. See `issuer/README.md` for the operator steps and the threat-model notes in `SECURITY.md`.
 
-The hosted issuer is `https://issuer.caar-mcp.dev`. Its public reads are `/health`, `/version`, `/v1/trust`, and `/v1/revocations`. A snapshot of the published anchor is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk`. Verifiers pin from the live `/v1/trust` document and check its signature. The snapshot in this file is not the pin.
+The hosted issuer is `https://issuer.caar-mcp.dev`. Its public reads are `/health`, `/version`, `/v1/trust`, and `/v1/revocations`. A snapshot of the 0.6.x anchor is party `caar-issuer`, epoch `0`, key id `ed-2026-11`, `EdDSA`, public key `PYQkT519shx-JbQY6Tna7d_etkbjw3Q2bXu8IaU-9xk`. From 0.7.0 verifiers pin the party's root key, obtained out of band, and verify the live `/v1/trust` document against it. The snapshot in this file is not the pin.
+
+## Two-tier root (0.7.0)
+
+### Problem
+
+Up to 0.6.x a TEN verifier pinned the issuer's online signing key. That key lives on an internet-facing service (in KMS or as an encrypted PEM). Anyone who could make it sign could mint grants until TEN re-pinned, and every rotation needed TEN to re-pin by hand.
+
+### Design
+
+* A **root key** per party, normally an AWS KMS key that is disabled at rest and can be enabled, used, and disabled only by an MFA'd human role. TEN pins the root (`RootKey`: `key_id`, `alg`, `public_key`) once.
+* The root signs `"caar.root-signed/v1\n" || JCS(document without signature)`, where the document is:
+  * `caar.issuing-delegation/v1`: `{v, delegation_id, root_key_id, party_id, epoch, key_id, alg, public_key, not_before, not_after, signature}`. Default 30 days, refused above 90 days by every verifier (and above the issuer's configured cap).
+  * `caar.root-revocation/v1`: `{v, revocation_id, root_key_id, party_id, key_id, public_key, revoked_at, reason, signature}`. `alg` canonicalizes the public key when signing; it is not in the document.
+* The domain prefix keeps root signatures disjoint from CapCert, hop, receipt, manifest, and trust-document signatures. Fields are exact (unknown fields are `delegation_invalid`), ids are short ASCII, times are whole seconds.
+* `caar.ten-trust/v1` = `{v, party_id, epoch, issued_at, root, active_key_id, delegations[], revocations[], signatures[]}`. `delegations` are the unexpired delegations; `revocations` are all root revocations. Each issuing key that holds a published delegation and is not revoked adds a signature over the RFC 8785 encoding without `signatures`. These signatures prove freshness and bind `active_key_id`; only the root enrolls keys.
+* `verifyTrustDocument` / `verify_trust_document` checks the pinned root, each delegation and revocation signature, party, epoch, the lifetime cap, and that at least one valid delegated key signed the body. `rootedTenBackend` / `rooted_ten_backend` turns each delegated, non-revoked key into a `PartyIssuerKey` with a validity window (`notBefore`, `notAfter`). Overlapping or adjacent delegations for the same key merge into one window. `verifyCapcert` then refuses a cert verified outside the window (`delegation_expired`) and a cert whose `not_after` passes the window (`delegation_invalid`), and a root-revoked key yields `revoked`.
+* `alg` agility: root and issuing keys can be `EdDSA`, `ES256`, `ML-DSA-65`, or `ML-DSA-65-Ed25519`, independently. Tests cover an ML-DSA-65-Ed25519 root in both languages and Python↔TypeScript interop for delegations, revocations, and trust documents.
+* The issuer refuses to start unless every held signing key has a valid delegation, refuses a key the root revoked, clamps a CapCert's `not_after` to the delegation, and returns `503` once the active delegation lapses or the key is revoked at runtime (`POST /v1/root/revocations`, accepted at any time, verified under the root, stored in Postgres).
+
+### Sizes (measured)
+
+Nothing on the request path changes: the delegation is resolved by the verifier from the trust document, never carried in a hop. One Ed25519-subject hop, measured against main (`1128425`) and this branch, with the demo root in the same alg as the issuer key and one delegation:
+
+| Issuer alg | `X-CAAR-Hop` | `X-CAAR-Present` | CapCert JSON | `/v1/trust` before | `/v1/trust` after |
+| --- | --- | --- | --- | --- | --- |
+| EdDSA | 530 (same) | 970 (same) | 608 (same) | 505 | 823 |
+| ML-DSA-65 | 530 (same) | 6,743 (same) | 4,938 (same) | 10,053 | 14,607 |
+| ML-DSA-65-Ed25519 | 530 (same) | 6,868 (same) | 5,032 (same) | 7,408 | 14,889 |
+
+Each further Ed25519-root delegation or revocation adds about 330 bytes to the trust document. The trust document is fetched by TEN, not sent per call. An `EdDSA` key in AWS KMS signs at most 4,096 raw bytes, so an issuer using one fits about nine delegations plus revocations; use `ES256` (prehashed) beyond that, or with a post-quantum root.
+
+### Operations
+
+The ceremony CLI (`issuer/src/ceremony.ts`) enables the KMS root, verifies it against the pin, signs, and disables it again in `finally` with retries and a confirming `DescribeKey`. An EventBridge rule on CloudTrail `EnableKey` disables the root again after five minutes as a safety net. A software root (`keygen`, `software:<pem>`) exists for tests and demo, and demo mode mints an in-memory root that renews its own delegations. The issuer README has the key policy, the monthly runbook, break-glass revocation, and deploy prerequisites.
+
+### Admin window and deception
+
+Admin calls are accepted only at 12:00 America/New_York for one minute (DST-aware, configurable skew), with the admin key plus a single-use RFC 6238 TOTP code (or a short session opened with both). Outside the window, the decoy admin key, bait paths, and sources over a failure threshold (bounded tracker) are proxied server-side to a separate decoy service with no real keys, or get the ordinary 404, and alert an asynchronous, rate-limited Slack/Discord webhook. Issuance and public reads run 24/7. Log and report only; nothing probes back.
 
 ## Post-quantum upgrade path
 

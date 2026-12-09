@@ -76,7 +76,7 @@ function pythonAvailable(): boolean {
     env: { ...process.env, PYTHONPATH: PY_SRC },
     encoding: "utf-8",
   });
-  return res.status === 0 && res.stdout.trim() === "0.6.0";
+  return res.status === 0 && res.stdout.trim() === "0.7.0";
 }
 
 describe.runIf(pythonAvailable())("Python <-> TypeScript cross-language interoperability", () => {

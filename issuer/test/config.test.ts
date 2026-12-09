@@ -1,7 +1,14 @@
-import { generateKeyPairSync } from "node:crypto";
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { publicKeyB64u } from "caar-mcp";
 import { loadConfig } from "../src/config.js";
 import { createLogger } from "../src/log.js";
+import { rootEnv } from "./helpers.js";
+
+function rootFor(pem: string, passphrase: string, keyId = "ed-2026"): Record<string, string> {
+  const pub = createPublicKey(createPrivateKey({ key: pem, passphrase }));
+  return rootEnv([{ keyId, alg: "EdDSA", publicKey: publicKeyB64u(pub) }]);
+}
 
 const ADMIN = "admin-test-key-0123456789-abcdef";
 
@@ -70,6 +77,7 @@ describe("loadConfig", () => {
           ],
         }),
         CAAR_ISSUER_KEY_PEPPER: "pepper-value-not-logged",
+        ...rootFor(pem, passphrase),
       }),
       logger,
     );
@@ -98,6 +106,7 @@ describe("loadConfig", () => {
               },
             ],
           }),
+          ...rootFor(pem, passphrase),
         }),
         badLogger,
       ),
@@ -111,7 +120,10 @@ describe("loadConfig", () => {
       keys: [{ key_id: "ed-2026", alg: "EdDSA", encrypted_pkcs8_pem: pem, passphrase: "correct-horse-battery" }],
     });
     const { logger, lines } = capture();
-    const production = loadConfig(baseEnv({ CAAR_ISSUER_KEYS: keys, CAAR_ISSUER_ALLOW_PQ_SUBJECTS: "1" }), logger);
+    const production = loadConfig(
+      baseEnv({ CAAR_ISSUER_KEYS: keys, CAAR_ISSUER_ALLOW_PQ_SUBJECTS: "1", ...rootFor(pem, "correct-horse-battery") }),
+      logger,
+    );
     expect(production.mode).toBe("production");
     expect(production.allowPqSubjects).toBe(false);
     expect(lines.join("\n")).toMatch(/CAAR_ISSUER_ALLOW_PQ_SUBJECTS is demo-only/);

@@ -544,6 +544,10 @@ def load_issuer_public_key(path: str | Path) -> PublicKey:
 
 
 def _raise_sig(kind: str) -> None:
+    if kind == "root":
+        from caar_mcp.errors import DelegationInvalid
+
+        raise DelegationInvalid("root signature did not verify under the pinned root key")
     if kind == "capcert":
         raise CapCertSignatureInvalid("CapCert signature did not verify under the trust anchor")
     if kind == "hop":
