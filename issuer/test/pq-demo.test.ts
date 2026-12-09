@@ -412,6 +412,7 @@ describe("CAAR_ISSUER_DEMO_ALG", () => {
         DATABASE_URL: "postgres://issuer:secret@127.0.0.1:5432/caar",
         CAAR_ISSUER_DEMO_ALG: ALG_MLDSA65_ED25519,
         CAAR_ISSUER_KEYS: privateKey,
+        CAAR_ISSUER_ALLOW_LOCAL_KEYS: "1",
       },
       logger,
     );

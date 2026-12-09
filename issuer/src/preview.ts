@@ -12,9 +12,9 @@ import {
   CTX_MCP,
   Ed25519Signer,
   encodePresentHeader,
-  issueCapcert,
+  issueCapcertAsync,
   signHop,
-  type SyncSigner,
+  type Signer,
 } from "caar-mcp";
 
 export const NGINX_HEADER_LIMIT = 8 * 1024;
@@ -28,16 +28,16 @@ export interface IssuerPreview {
   xCaarPresentBytes: number;
 }
 
-export function measureSampleHop(options: {
+export async function measureSampleHop(options: {
   partyId: string;
   epoch: number;
-  issuer: SyncSigner;
+  issuer: Signer;
   anchor: unknown;
-}): IssuerPreview {
+}): Promise<IssuerPreview> {
   const subject = new Ed25519Signer(null, "sample-subject");
   const now = new Date();
   const notBefore = new Date(Math.floor(now.getTime() / 1000) * 1000);
-  const cert = issueCapcert({
+  const cert = await issueCapcertAsync({
     issuerPrivateKey: options.issuer,
     issuerId: options.partyId,
     issuerPartyId: options.partyId,

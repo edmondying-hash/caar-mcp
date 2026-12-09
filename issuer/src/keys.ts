@@ -1,9 +1,12 @@
 /**
  * Issuer keys.
  *
- * Production loads encrypted PKCS#8 PEMs from `CAAR_ISSUER_KEYS` or
- * `CAAR_ISSUER_KEYS_FILE`. A revoked key is public-only, so a compromised
- * private key is not decrypted into this process. Demo mode may generate one
+ * `CAAR_ISSUER_KEYS` or `CAAR_ISSUER_KEYS_FILE` lists the keys. A signing key
+ * is either held in AWS KMS (`kms`, with a pinned `public_key`; see kms.ts) or
+ * an encrypted PKCS#8 PEM decrypted into this process. Production refuses a
+ * local PEM unless `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1` (config.ts). A revoked key
+ * is public-only, so a compromised private key is not decrypted into this
+ * process. Demo mode may generate one
  * ephemeral key when no material is configured. That path is refused in
  * production. Demo mode may set `CAAR_ISSUER_DEMO_ALG` to mint ML-DSA-65 or
  * ML-DSA-65-Ed25519 instead of Ed25519. Production ignores that variable.
@@ -24,9 +27,17 @@ import {
   pqSupported,
   publicKeyB64u,
   type PublicKeyLike,
+  type Signer,
   type SyncSigner,
 } from "caar-mcp";
 import { ConfigError } from "./http-error.js";
+import {
+  AwsKmsSigner,
+  DEFAULT_KMS_TIMEOUT_MS,
+  isRemoteSigner,
+  parseKeyArn,
+  type KmsApiFactory,
+} from "./kms.js";
 
 /** Algorithms this process will publish. Configured PEMs stay EdDSA or ES256. */
 export type IssuerAlg = "EdDSA" | "ES256" | "ML-DSA-65" | "ML-DSA-65-Ed25519";
@@ -75,9 +86,61 @@ export interface PublishedKey {
 
 export interface LoadedIssuerKeys {
   activeKeyId: string;
-  signers: Map<string, SyncSigner>;
+  /** In-process (`SyncSigner`) or remote (`AwsKmsSigner`) signers, by local key_id. */
+  signers: Map<string, Signer>;
   published: PublishedKey[];
   ephemeral: boolean;
+}
+
+export interface LoadKeyOptions {
+  mode: "production" | "demo";
+  epoch: number;
+  demoAlg?: IssuerAlg;
+  /** Test hook. Defaults to the optional AWS SDK. */
+  kmsApiFactory?: KmsApiFactory;
+}
+
+/** Signing keys whose private key is in this process memory (PEM or ephemeral). */
+export function localSigningKeyIds(keys: LoadedIssuerKeys): string[] {
+  return [...keys.signers.entries()].filter(([, signer]) => !isRemoteSigner(signer)).map(([id]) => id).sort();
+}
+
+/** Where each key lives, for logs. Never includes a PEM, passphrase, ARN, or account id. */
+export function describeIssuerKeys(keys: LoadedIssuerKeys): Array<Record<string, unknown>> {
+  return keys.published.map((key) => {
+    const signer = keys.signers.get(key.keyId);
+    const source = key.revoked
+      ? "public-only"
+      : signer !== undefined && isRemoteSigner(signer)
+        ? signer.provider
+        : keys.ephemeral
+          ? "ephemeral"
+          : "local-pkcs8";
+    return {
+      key_id: key.keyId,
+      alg: key.alg,
+      revoked: key.revoked,
+      source,
+      ...(signer !== undefined && isRemoteSigner(signer) ? { kms_key: signer.reference } : {}),
+      public_key: key.publicKey,
+    };
+  });
+}
+
+/**
+ * Check every KMS-held key against its pin and sign a probe. Must complete
+ * before the trust document is signed or any certificate is issued; a
+ * `ConfigError` here means the process must exit.
+ */
+export async function verifyRemoteSigners(keys: LoadedIssuerKeys): Promise<number> {
+  let count = 0;
+  for (const signer of keys.signers.values()) {
+    if (isRemoteSigner(signer)) {
+      await signer.verify();
+      count += 1;
+    }
+  }
+  return count;
 }
 
 interface SigningKeySpec {
@@ -157,6 +220,48 @@ function publishedKey(
   };
 }
 
+function kmsSigningKey(
+  item: Record<string, unknown>,
+  keyId: string,
+  alg: "EdDSA" | "ES256",
+  factory: KmsApiFactory | undefined,
+): AwsKmsSigner {
+  const kms = item.kms;
+  if (!isPlainObject(kms)) {
+    throw new ConfigError(`issuer key '${keyId}' kms must be an object`);
+  }
+  const kmsAllowed = new Set(["provider", "key_arn", "timeout_ms"]);
+  for (const key of Object.keys(kms)) {
+    if (!kmsAllowed.has(key)) {
+      throw new ConfigError(`issuer key '${keyId}' kms has unknown fields`);
+    }
+  }
+  if (kms.provider !== "aws") {
+    throw new ConfigError(`issuer key '${keyId}' kms.provider must be aws`);
+  }
+  const arn = parseKeyArn(kms.key_arn);
+  if (arn === null) {
+    throw new ConfigError(`issuer key '${keyId}' kms.key_arn must be a KMS key ARN (aliases are not accepted)`);
+  }
+  let timeoutMs = DEFAULT_KMS_TIMEOUT_MS;
+  if (kms.timeout_ms !== undefined) {
+    if (typeof kms.timeout_ms !== "number" || !Number.isInteger(kms.timeout_ms) || kms.timeout_ms < 100 || kms.timeout_ms > 30_000) {
+      throw new ConfigError(`issuer key '${keyId}' kms.timeout_ms must be an integer from 100 to 30000`);
+    }
+    timeoutMs = kms.timeout_ms;
+  }
+  if (item.public_key === undefined) {
+    throw new ConfigError(`issuer key '${keyId}' needs a pinned public_key for its KMS key`);
+  }
+  let pin: KeyObject;
+  try {
+    pin = asClassicalKey(loadPublicKey(item.public_key, alg));
+  } catch {
+    throw new ConfigError(`issuer key '${keyId}' public_key was rejected`);
+  }
+  return new AwsKmsSigner({ keyId, alg, arn, publicKey: pin, timeoutMs, ...(factory ? { apiFactory: factory } : {}) });
+}
+
 function decryptSigningKey(spec: SigningKeySpec, env: NodeJS.ProcessEnv): SyncSigner {
   if (typeof spec.encrypted_pkcs8_pem !== "string" || spec.encrypted_pkcs8_pem.length > 32_768) {
     throw new ConfigError(`issuer key '${spec.key_id}' PEM is missing`);
@@ -196,7 +301,12 @@ function decryptSigningKey(spec: SigningKeySpec, env: NodeJS.ProcessEnv): SyncSi
   }
 }
 
-function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedIssuerKeys {
+function parseSpec(
+  raw: unknown,
+  env: NodeJS.ProcessEnv,
+  epoch: number,
+  factory: KmsApiFactory | undefined,
+): LoadedIssuerKeys {
   if (!isPlainObject(raw)) {
     throw new ConfigError("CAAR_ISSUER_KEYS must be a JSON object");
   }
@@ -210,7 +320,7 @@ function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedI
   if (!Array.isArray(raw.keys) || raw.keys.length === 0 || raw.keys.length > 8) {
     throw new ConfigError("CAAR_ISSUER_KEYS needs between 1 and 8 keys");
   }
-  const signers = new Map<string, SyncSigner>();
+  const signers = new Map<string, Signer>();
   const published: PublishedKey[] = [];
   for (const item of raw.keys) {
     if (!isPlainObject(item)) {
@@ -239,6 +349,18 @@ function parseSpec(raw: unknown, env: NodeJS.ProcessEnv, epoch: number): LoadedI
     }
     if (item.revoked !== undefined && item.revoked !== false) {
       throw new ConfigError(`issuer key '${keyId}' revoked must be a boolean`);
+    }
+    if (item.kms !== undefined) {
+      const kmsAllowed = new Set(["key_id", "alg", "revoked", "public_key", "kms"]);
+      for (const key of Object.keys(item)) {
+        if (!kmsAllowed.has(key)) {
+          throw new ConfigError(`kms issuer key '${keyId}' has unknown fields (no PEM or passphrase with kms)`);
+        }
+      }
+      const signer = kmsSigningKey(item, keyId, alg, factory);
+      signers.set(keyId, signer);
+      published.push(publishedKey(signer.publicKey(), { keyId, alg, epoch, revoked: false }));
+      continue;
     }
     const signingAllowed = new Set([
       "key_id",
@@ -286,10 +408,7 @@ function ephemeralSigner(alg: IssuerAlg): SyncSigner {
   return generatePqSigner(alg, "ephemeral");
 }
 
-export function loadIssuerKeys(
-  env: NodeJS.ProcessEnv,
-  options: { mode: "production" | "demo"; epoch: number; demoAlg?: IssuerAlg },
-): LoadedIssuerKeys {
+export function loadIssuerKeys(env: NodeJS.ProcessEnv, options: LoadKeyOptions): LoadedIssuerKeys {
   const inline = env.CAAR_ISSUER_KEYS;
   const file = env.CAAR_ISSUER_KEYS_FILE;
   if (inline !== undefined && inline !== "" && file !== undefined && file !== "") {
@@ -343,7 +462,7 @@ export function loadIssuerKeys(
   } catch {
     throw new ConfigError("issuer key configuration is not valid JSON");
   }
-  return parseSpec(parsed, env, options.epoch);
+  return parseSpec(parsed, env, options.epoch, options.kmsApiFactory);
 }
 
 export function ephemeralDemoKeys(epoch: number, alg: IssuerAlg = ALG_EDDSA): LoadedIssuerKeys {

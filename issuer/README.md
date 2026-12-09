@@ -99,6 +99,7 @@ export CAAR_ISSUER_ADMIN_KEY='replace-with-32-plus-url-safe-chars'
 export CAAR_ISSUER_KEY_PEPPER='replace-with-a-stable-pepper'
 export DATABASE_URL='postgres://caar:caar@127.0.0.1:5432/caar_issuer'
 export CAAR_ISSUER_KEYS="$(cat /tmp/issuer-keys.json)"
+export CAAR_ISSUER_ALLOW_LOCAL_KEYS=1   # PEM keys; not needed when every signing key is in KMS
 export PORT=8080
 node dist/index.js
 ```
@@ -255,6 +256,9 @@ const anchor = new TrustAnchorRegistry([new TenTrustBackend(null, { parties, rel
 | `CAAR_ISSUER_EPOCH` | production | Non-negative integer. Demo defaults to 1. |
 | `CAAR_ISSUER_KEYS` | production | JSON key set. Secret. See below. Mutually exclusive with the file form. |
 | `CAAR_ISSUER_KEYS_FILE` | production, alternative | Path to that JSON. Mode `0600` on the host. |
+| `CAAR_ISSUER_ALLOW_LOCAL_KEYS` | production with PEM keys | `1` allows encrypted PKCS#8 signing keys in production. Without it, production requires every signing key to be in KMS. Logs a warning when used. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | with kms keys, on a host without a role | Read by the AWS SDK default chain. Secret. Never in `CAAR_ISSUER_KEYS`. |
+| `CAAR_ISSUER_AWS_KMS_SDK` | Docker build argument | Exact `@aws-sdk/client-kms` version to add to the image. Unset: no AWS SDK in the image. |
 | `CAAR_ISSUER_ADMIN_KEY` | yes | 32–256 URL-safe characters (`A-Za-z0-9._~+-`), at least 8 distinct. Admin bearer token. |
 | `CAAR_ISSUER_KEY_PEPPER` | recommended | Mixed into API-key hashes. Stable for the life of the clients. Rotating it invalidates every client key. |
 | `DATABASE_URL` or `CAAR_ISSUER_DATABASE_URL` | production | Postgres. The second name wins if both are set. |
@@ -305,15 +309,198 @@ const anchor = new TrustAnchorRegistry([new TenTrustBackend(null, { parties, rel
 }
 ```
 
-Signing keys must be encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`) with a passphrase of at least 8 characters. Unencrypted keys are rejected. Revoked entries must not include a private key; the process will not decrypt one. At most 8 keys. `active_key_id` must name a non-revoked key. Private keys and passphrases are never logged. Startup logs key ids, algorithms, and public keys.
+Signing keys are AWS KMS keys (see [Issuer keys in AWS KMS](#issuer-keys-in-aws-kms)) or encrypted PKCS#8 (`BEGIN ENCRYPTED PRIVATE KEY`) with a passphrase of at least 8 characters. Production accepts PKCS#8 keys only with `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1`. Unencrypted keys are rejected. Revoked entries must not include a private key; the process will not decrypt one. At most 8 keys. `active_key_id` must name a non-revoked key. Private keys and passphrases are never logged. Startup logs key ids, algorithms, and public keys.
+
+## Issuer keys in AWS KMS
+
+A signing entry can name an AWS KMS asymmetric key instead of a PEM. The private key never leaves KMS. The issuer calls `kms:GetPublicKey` once at startup and `kms:Sign` once per signature. Production mode expects this: a local PEM key in production needs `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1` (see [Local keys in production](#local-keys-in-production)).
+
+| `alg` | KMS `KeySpec` | KMS `SigningAlgorithm` | `MessageType` | Notes |
+| --- | --- | --- | --- | --- |
+| `ES256` | `ECC_NIST_P256` | `ECDSA_SHA_256` | `DIGEST` (the issuer sends SHA-256 of the document) | KMS returns DER. The issuer converts it to the 64-byte low-S `r‖s` that every CAAR verifier requires. Recommended. |
+| `EdDSA` | `ECC_NIST_EDWARDS25519` | `ED25519_SHA_512` | `RAW` | KMS signs at most 4096 bytes in `RAW` mode. A larger document is refused, not truncated or prehashed: issuance returns `503`, and a trust document over the limit stops startup. Use `ES256` if your trust document can grow past 4 KB (several post-quantum keys, for example). |
+
+ML-DSA and hybrid issuer keys in KMS are not in this release. Use a PEM or the demo ephemeral key for those.
+
+### Key set entry
+
+```json
+{
+  "active_key_id": "p256-kms-2026-01",
+  "keys": [
+    {
+      "key_id": "p256-kms-2026-01",
+      "alg": "ES256",
+      "public_key": "<65-byte uncompressed P-256 point, unpadded base64url>",
+      "kms": {
+        "provider": "aws",
+        "key_arn": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "timeout_ms": 5000
+      }
+    }
+  ]
+}
+```
+
+* `key_id` is the short local id that goes into `/v1/trust` and into every CapCert as `issuer_key_id`. It cannot contain `:` or `/`, so an ARN cannot be used as one. The ARN is never written into a signed document.
+* `key_arn` must be a full key ARN. Aliases (`alias/...`) are refused: an alias can be repointed to another key without a configuration change.
+* `public_key` is required. It is the pin. At startup the issuer checks that `GetPublicKey` returns the same ARN, the expected `KeySpec`, `KeyUsage` `SIGN_VERIFY`, the expected signing algorithm, and exactly the pinned public key. Then it signs a probe and verifies it under the pin. Any mismatch, or KMS being unreachable, stops the process (`issuer_config_rejected`).
+* `timeout_ms` (100–30000, default 5000) bounds each KMS call. The SDK makes at most three attempts within that budget.
+* A kms entry takes only `key_id`, `alg`, `public_key`, and `kms`. A PEM, a passphrase, or AWS credentials in the entry are refused. To revoke a KMS key, replace the entry with the usual public-only form (`key_id`, `alg`, `"revoked": true`, `public_key`) and drop `kms`.
+* Every signature KMS returns is verified under the pin before it is used. If KMS is down, times out, or returns something that does not verify, issuance returns `503 unavailable`, nothing is stored, no `issued` audit row is written, and the log line is `signer_unavailable` with the local key id and a code (`kms_unavailable`, `kms_bad_response`, `kms_message_too_large`). A retry with the same `Idempotency-Key` is safe.
+* Startup logs show `source: "aws-kms"` and a reference of the form `aws-kms:<region>:<hash>` (a SHA-256 prefix of the ARN), never the ARN or the account id. Any ARN that reaches a log line is rewritten to `arn:aws:kms:<region>:[account]:[redacted]`.
+
+Get the pin from KMS (run this yourself with the AWS CLI; the issuer does not need it):
+
+```bash
+ARN='arn:aws:kms:us-east-1:111122223333:key/1234abcd-...'
+# ES256: last 65 bytes of the SPKI DER are the uncompressed point. EdDSA: use tail -c 32.
+aws kms get-public-key --key-id "$ARN" --query PublicKey --output text \
+  | base64 -d | tail -c 65 | basenc --base64url | tr -d '=\n'; echo
+```
+
+Create the key with `aws kms create-key --key-spec ECC_NIST_P256 --key-usage SIGN_VERIFY --policy file://key-policy.json` (or `ECC_NIST_EDWARDS25519`). Compare the pin with a second person before you put it in `CAAR_ISSUER_KEYS` and before TEN pins it.
+
+### SDK and credentials
+
+The AWS SDK is not part of the default install or image, so a PEM-only issuer has no AWS dependency. Build the image with the build argument `CAAR_ISSUER_AWS_KMS_SDK` set to an exact `@aws-sdk/client-kms` version (for example `3.1187.0`). On Railway, a service variable with that name is passed to the Docker build. Locally: `npm install --no-save @aws-sdk/client-kms@3.1187.0`. A kms entry without the package fails at startup with a clear error.
+
+Credentials come from the SDK's default chain: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` as service variables on a host without a role (Railway), or the container or instance role elsewhere. The region comes from the ARN. Never put credentials in `CAAR_ISSUER_KEYS`. The issuer does not log the environment.
+
+### IAM policy (issuer principal)
+
+Give the issuer its own IAM user or role, used for nothing else. It needs two actions on one key:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CaarIssuerSign",
+      "Effect": "Allow",
+      "Action": "kms:Sign",
+      "Resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+      "Condition": {
+        "StringEquals": {
+          "kms:SigningAlgorithm": "ECDSA_SHA_256",
+          "kms:MessageType": "DIGEST"
+        }
+      }
+    },
+    {
+      "Sid": "CaarIssuerReadPublicKey",
+      "Effect": "Allow",
+      "Action": "kms:GetPublicKey",
+      "Resource": "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+    }
+  ]
+}
+```
+
+For an `EdDSA` key use `ED25519_SHA_512` and `RAW`. `kms:GetPublicKey` is a separate statement because the signing conditions do not exist on that call. No wildcards, no `kms:Decrypt`, `kms:CreateGrant`, or key administration.
+
+### KMS key policy
+
+The key policy is the outer boundary. This one lets a named admin role manage the key but not sign, and lets only the issuer principal sign:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "KeyAdministration",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::111122223333:role/caar-kms-admin" },
+      "Action": [
+        "kms:Describe*", "kms:List*", "kms:Get*", "kms:PutKeyPolicy", "kms:UpdateKeyDescription",
+        "kms:EnableKey", "kms:DisableKey", "kms:TagResource", "kms:UntagResource",
+        "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CaarIssuerSign",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::111122223333:user/caar-issuer" },
+      "Action": "kms:Sign",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": { "kms:SigningAlgorithm": "ECDSA_SHA_256", "kms:MessageType": "DIGEST" }
+      }
+    },
+    {
+      "Sid": "CaarIssuerReadPublicKey",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::111122223333:user/caar-issuer" },
+      "Action": "kms:GetPublicKey",
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+In a key policy `"Resource": "*"` means this key. This policy has no `arn:aws:iam::111122223333:root` statement, so IAM policies alone cannot grant use of the key; the admin role must keep `kms:PutKeyPolicy` or the key becomes unmanageable (KMS warns about this when you set the policy). If you keep AWS's default root statement instead, the IAM policy above is what grants the issuer access, and any other IAM policy in the account that allows `kms:*` also does. The admin role should require MFA and should not be the role your CI uses.
+
+### Restricting to Railway's static outbound IPs
+
+By default a Railway service has no fixed outbound address. Railway's **Static Outbound IPs** (Pro plan; service **Settings → Networking**, or `railway outbound-network static-ip enable --service <service>`, then redeploy) give the service a fixed set of IPv4 addresses (currently three, load balanced). With those, deny signing from anywhere else. Add this statement to the key policy:
+
+```json
+{
+  "Sid": "DenyIssuerOutsideRailwayEgress",
+  "Effect": "Deny",
+  "Principal": { "AWS": "arn:aws:iam::111122223333:user/caar-issuer" },
+  "Action": ["kms:Sign", "kms:GetPublicKey"],
+  "Resource": "*",
+  "Condition": {
+    "NotIpAddress": { "aws:SourceIp": ["203.0.113.10/32", "203.0.113.11/32", "203.0.113.12/32"] }
+  }
+}
+```
+
+Copy all of the addresses Railway shows for the service. Caveats:
+
+* Railway documents that these addresses may be shared with other Railway customers. The condition stops a stolen access key from being used from a laptop or another cloud. It does not stop another Railway tenant on the same addresses; credentials are still the control.
+* The addresses change if the service moves to another region, and are tied to that one service. Update the policy first, or startup will fail closed.
+* A Deny like this is evaluated before any Allow, so it also holds if someone later widens the IAM policy. `aws:SourceIp` only applies to calls over the public KMS endpoint (it is what Railway uses); a call through a VPC endpoint carries no public source IP.
+* Enabling static IPs can keep the service from sleeping. That is fine for an issuer.
+
+### CloudTrail and CloudWatch alerting
+
+KMS `Sign` and `GetPublicKey` are recorded by CloudTrail as management events. Make sure the trail does not exclude AWS KMS events, and send it to CloudWatch Logs. Then add metric filters and alarms:
+
+* Sign volume. Filter `{ ($.eventSource = "kms.amazonaws.com") && ($.eventName = "Sign") && ($.requestParameters.keyId = "<key ARN>") }`, metric sum over 5 minutes. One issuance is one `Sign`; each restart adds two (the probe and the trust document). Alarm above a small multiple of the policy's write rate (`CAAR_ISSUER_CLIENT_WRITE_LIMIT`), and treat a burst outside your issuance pattern as a possible compromise.
+* Unexpected source. Filter `{ ($.eventSource = "kms.amazonaws.com") && ($.userIdentity.arn = "<issuer principal ARN>") && ($.sourceIPAddress != "203.0.113.10") && ($.sourceIPAddress != "203.0.113.11") && ($.sourceIPAddress != "203.0.113.12") }`, alarm on any match. Without static IPs, alarm on any source that is not an AWS address range your provider documents, or at least on any `AccessDenied` (`$.errorCode = "AccessDenied*"`) for that principal.
+* Key changes. Alarm on `PutKeyPolicy`, `DisableKey`, `ScheduleKeyDeletion`, and `CreateGrant` for the key ARN, and on `CreateAccessKey` for the issuer user.
+* On the issuer side, alert on the `signer_unavailable` and `issuer_config_rejected` log events.
+
+A `Sign` you cannot match to an `issued` audit row means someone else signed with the issuer key. Any CapCert from that window could be forged: rotate the KMS key (below), mark the old `key_id` revoked, and have TEN re-pin.
+
+### Credential rotation
+
+The access key is not the issuer key. Rotating it does not change any certificate or pin.
+
+1. Create a second access key for the issuer user (an IAM user can hold two).
+2. Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` on the service to the new pair and redeploy. Confirm `issuer_kms_verified` in the startup log and one successful issuance.
+3. Check the old key's "last used" time in IAM stops moving, then deactivate it. Delete it after a few days.
+
+Rotate on a schedule (90 days is common) and at once on any suspicion. To cut off a leaked key immediately, deactivate it first: issuance then fails closed with `503` until step 2 is done. Never paste the secret into chat, tickets, or `CAAR_ISSUER_KEYS`.
+
+Rotating the KMS key itself is a key rotation in CAAR terms. KMS automatic rotation does not apply to asymmetric keys. Create a new KMS key, add it as a new kms entry with a new `key_id` and pin, and follow step 7 of [What TEN configures](#what-ten-configures). After the overlap, replace the old entry with its public-only revoked form, remove the issuer's `kms:Sign` permission on the old key, and schedule its deletion only after every certificate it signed has expired.
+
+### Local keys in production
+
+`CAAR_ISSUER_ALLOW_LOCAL_KEYS=1` lets production start with encrypted PKCS#8 keys held in process memory. Without it, production refuses any signing key that is not in KMS. When it is set, startup logs a warning (`issuer_local_keys_allowed`) naming the local key ids. A service that already runs on PEM keys must set the variable before it is redeployed on this version, or it will not start.
 
 ## Railway
 
 Do not deploy until this change is reviewed. Nothing in this repo auto-deploys.
 
+An existing production service on PEM keys must have `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1` set before it is redeployed with this version, or it will refuse to start.
+
 1. In the Railway project, create a service from this GitHub repository. Leave **Root Directory** empty (the repository root). The config file is `railway.toml` at that root. It selects `issuer/Dockerfile`, health check `GET /health`, and **one replica**. A second replica would not share the in-memory rate limit; revocations and audit rows are shared through Postgres. The image is Node 24. The next production build uses that image. It does not set `CAAR_ISSUER_DEMO_ALG`. A post-quantum preview belongs in its own Railway environment and service, with fresh secrets, and must not reuse this service's keys or `DATABASE_URL`. See [Post-quantum preview](#post-quantum-preview).
 2. Add a Postgres plugin. On the issuer service, set `DATABASE_URL` to the plugin's `DATABASE_URL` reference (Railway's private URL, no TLS). Do not set `CAAR_ISSUER_PGSSL` for that URL. If you use the public proxy URL instead, set `CAAR_ISSUER_PGSSL=require` (or `require-insecure` if the proxy presents a certificate Node will not chain).
-3. Set the production variables from the table: `CAAR_ISSUER_MODE=production`, `CAAR_ISSUER_PARTY_ID`, `CAAR_ISSUER_EPOCH`, `CAAR_ISSUER_ADMIN_KEY`, `CAAR_ISSUER_KEY_PEPPER`, `CAAR_ISSUER_KEYS` (or mount `CAAR_ISSUER_KEYS_FILE`), and one passphrase variable per `passphrase_env`. Set `CAAR_ISSUER_TRUST_PROXY=1`. Do not set `CAAR_ISSUER_STORE=memory`, `CAAR_ISSUER_DEMO_TOOLS`, or `CAAR_ISSUER_DEMO_CLIENT_KEY`. Railway sets `PORT`.
+3. Set the production variables from the table: `CAAR_ISSUER_MODE=production`, `CAAR_ISSUER_PARTY_ID`, `CAAR_ISSUER_EPOCH`, `CAAR_ISSUER_ADMIN_KEY`, `CAAR_ISSUER_KEY_PEPPER`, `CAAR_ISSUER_KEYS` (or mount `CAAR_ISSUER_KEYS_FILE`). For KMS keys, set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and the build variable `CAAR_ISSUER_AWS_KMS_SDK`, and consider [static outbound IPs](#restricting-to-railways-static-outbound-ips). For PEM keys, set one passphrase variable per `passphrase_env` and `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1`. Set `CAAR_ISSUER_TRUST_PROXY=1`. Do not set `CAAR_ISSUER_STORE=memory`, `CAAR_ISSUER_DEMO_TOOLS`, or `CAAR_ISSUER_DEMO_CLIENT_KEY`. Railway sets `PORT`.
 4. Deploy. Confirm `https://<domain>/health` is `{"ok":true}` and `https://<domain>/v1/trust` shows the party and key ids you expect. The image listens on `0.0.0.0` and `process.env.PORT`.
 5. Create the TEN client with `POST /v1/admin/clients` over HTTPS, using the admin key. Give TEN the API key, the pinned keys, the party id, and the epoch, as in [What TEN configures](#what-ten-configures).
 
@@ -321,7 +508,7 @@ Migrations run on startup (`issuer/migrations/001_init.sql`) under a Postgres ad
 
 ## Threat model (short)
 
-The issuer key is the ability to mint grants for this party. It is an encrypted PKCS#8 PEM plus a passphrase, both only in the environment or a `0600` file, decrypted into process memory at boot. A memory read forges certificates. The database stores client-key hashes (SHA-256 of pepper and key), policies, certificate JSON, the revocation list, and an audit log. It does not store API keys, passphrases, or private keys. A database read does not let someone issue. A database write can change a policy or delete a revocation; treat Postgres as trusted for that state and keep it on Railway's private network.
+The issuer key is the ability to mint grants for this party. With a KMS key, the private key stays in KMS: a memory or environment read yields AWS credentials that can sign until they are revoked (bound them with the key policy, source-IP condition, and alerting above), but not the key itself, and every signature is logged by CloudTrail. With a PEM key, it is an encrypted PKCS#8 PEM plus a passphrase, both only in the environment or a `0600` file, decrypted into process memory at boot, and a memory read forges certificates for as long as the key is trusted. The database stores client-key hashes (SHA-256 of pepper and key), policies, certificate JSON, the revocation list, and an audit log. It does not store API keys, passphrases, or private keys. A database read does not let someone issue. A database write can change a policy or delete a revocation; treat Postgres as trusted for that state and keep it on Railway's private network.
 
 Stolen API keys can request only what that client's rules allow, and only for a subject key the thief can sign with (`X-CAAR-PoP`). Pin subject public keys in the rule when you know them. `allow_any_subject_key` means any key the caller can prove, bound to that subject id.
 

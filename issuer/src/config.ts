@@ -1,13 +1,22 @@
 /**
  * Process configuration. Production refuses to start unless issuer keys,
- * an admin credential, and Postgres are set. Messages thrown from here do
- * not include secret values.
+ * an admin credential, and Postgres are set, and unless every signing key is
+ * held in a KMS. A local encrypted PKCS#8 key in production needs
+ * `CAAR_ISSUER_ALLOW_LOCAL_KEYS=1`. Messages thrown from here do not include
+ * secret values, key ARNs, or account ids.
  */
 
 import { ALG_EDDSA, ALG_MLDSA65, ALG_MLDSA65_ED25519 } from "caar-mcp";
 import { hashApiKey } from "./api-key.js";
 import { ConfigError } from "./http-error.js";
-import { loadIssuerKeys, type IssuerAlg, type LoadedIssuerKeys } from "./keys.js";
+import {
+  describeIssuerKeys,
+  loadIssuerKeys,
+  localSigningKeyIds,
+  type IssuerAlg,
+  type LoadedIssuerKeys,
+} from "./keys.js";
+import type { KmsApiFactory } from "./kms.js";
 import type { Logger } from "./log.js";
 import { pgSslOption } from "./store.js";
 
@@ -44,6 +53,8 @@ export interface ServiceConfig {
   revocationListCap: number;
   storeKind: "memory" | "postgres";
   databaseUrl: string | null;
+  /** `CAAR_ISSUER_ALLOW_LOCAL_KEYS`: production accepted a key held in process memory. */
+  allowLocalKeys: boolean;
   pgSsl: false | { rejectUnauthorized: boolean } | undefined;
   demoClientKeyHash: string | null;
   port: number;
@@ -92,7 +103,12 @@ function requireToken(value: string | undefined, name: string): string {
   return value;
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfig {
+export interface LoadConfigOptions {
+  /** Test hook for the KMS client. Defaults to the optional AWS SDK. */
+  kmsApiFactory?: KmsApiFactory;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger, options: LoadConfigOptions = {}): ServiceConfig {
   const modeRaw = env.CAAR_ISSUER_MODE ?? "production";
   if (modeRaw !== "production" && modeRaw !== "demo") {
     throw new ConfigError("CAAR_ISSUER_MODE must be production or demo");
@@ -146,9 +162,30 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
     }
   }
   const demoAlg = demoAlgFromEnv(env, mode);
-  const keys = loadIssuerKeys(env, { mode, epoch, demoAlg });
+  const keys = loadIssuerKeys(env, {
+    mode,
+    epoch,
+    demoAlg,
+    ...(options.kmsApiFactory ? { kmsApiFactory: options.kmsApiFactory } : {}),
+  });
   if (mode === "production" && keys.ephemeral) {
     throw new ConfigError("production mode cannot use ephemeral issuer keys");
+  }
+  if (keys.signers.size === 0 || !keys.signers.has(keys.activeKeyId)) {
+    throw new ConfigError("issuer has no signing key for active_key_id");
+  }
+  const allowLocalKeys = flag(env.CAAR_ISSUER_ALLOW_LOCAL_KEYS);
+  const localKeys = localSigningKeyIds(keys);
+  if (mode === "production" && localKeys.length > 0) {
+    if (!allowLocalKeys) {
+      throw new ConfigError(
+        "production mode requires KMS-held issuer keys; set CAAR_ISSUER_ALLOW_LOCAL_KEYS=1 to accept an encrypted PKCS#8 key held in process memory",
+      );
+    }
+    logger.info("issuer_local_keys_allowed", {
+      key_ids: localKeys,
+      warning: "CAAR_ISSUER_ALLOW_LOCAL_KEYS=1: these production signing keys are decrypted into process memory",
+    });
   }
   if (storeRaw === "postgres" && databaseUrl === null) {
     throw new ConfigError("postgres store requires DATABASE_URL");
@@ -182,12 +219,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
   } else {
     logger.info("issuer_keys_loaded", {
       active_key_id: keys.activeKeyId,
-      keys: keys.published.map((key) => ({
-        key_id: key.keyId,
-        alg: key.alg,
-        revoked: key.revoked,
-        public_key: key.publicKey,
-      })),
+      keys: describeIssuerKeys(keys),
     });
   }
   const port = intEnv(env, "PORT", 8080, 1, 65_535);
@@ -215,6 +247,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, logger: Logger): ServiceConfi
     revocationListCap: intEnv(env, "CAAR_ISSUER_REVOCATION_CAP", 10_000, 1, 100_000),
     storeKind: storeRaw,
     databaseUrl,
+    allowLocalKeys: mode === "production" && allowLocalKeys,
     pgSsl: pgSslOption(env.CAAR_ISSUER_PGSSL),
     demoClientKeyHash,
     port,
