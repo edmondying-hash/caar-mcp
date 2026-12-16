@@ -13,6 +13,7 @@ import {
   type CapCert,
   type TrustDocumentV1,
 } from "caar-mcp";
+import { windowOpen } from "../src/admin-window.js";
 import { loadConfig } from "../src/config.js";
 import { createLogger } from "../src/log.js";
 import { buildRuntime } from "../src/runtime.js";
@@ -260,12 +261,18 @@ describe("delegation window while running", () => {
 describe("break-glass root revocation", () => {
   it("is accepted at any time without credentials, applied at once, stored, and alerted", async () => {
     const alerts = new MemoryAlerts();
-    // Admin window closed for this whole test.
+    // Admin window closed for this whole test. The clock stays near the wall
+    // clock: the fixture delegation is minted here, and sample-hop measurement
+    // checks that delegation at the real time.
+    const adminWindow = { startSeconds: 0, durationSeconds: 10, skewSeconds: 0, timeZone: "Pacific/Kiritimati" };
+    let frozen = Date.now() - 60_000;
+    if (windowOpen(adminWindow, new Date(frozen))) {
+      frozen -= 60_000;
+    }
     const fixture = await boot({
       alerts,
-      adminWindow: { startSeconds: 0, durationSeconds: 10, skewSeconds: 0, timeZone: "Pacific/Kiritimati" },
-      clock: () => new Date("2026-12-09T15:00:00Z"),
-      chain: undefined,
+      adminWindow,
+      clock: () => new Date(frozen),
     });
     const subject = generatePrivateKey();
     const before = await postIssue(fixture.url, "cak_unknown-client-key-000000", subject, {});

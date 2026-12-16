@@ -23,7 +23,7 @@ describe("demo server certificate", () => {
   it("renews before expiry on a fake clock and outlives the issuer max TTL", async () => {
     const issuer = new Ed25519Signer(generatePrivateKey(), "ed-1");
     const anchor = registryFromPublished("pty_demo", [publishKey(issuer)]);
-    let nowMs = Date.parse("2026-11-30T12:00:00.000Z");
+    let nowMs = Date.now();
     const clock = (): Date => new Date(nowMs);
     const demo = await createDemoState({
       partyId: "pty_demo",

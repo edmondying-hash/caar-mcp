@@ -231,7 +231,10 @@ describe("software root (tests and demos)", () => {
 
 describe("demo software root", () => {
   it("renews delegations before they expire and keeps issuing", async () => {
-    let nowMs = Date.parse("2026-12-09T12:00:00Z");
+    // buildRuntime measures a sample hop on the wall clock (preview.ts). The
+    // software root's one-day delegation is minted at this instant, so the
+    // fake clock has to start inside that window and then move only by offsets.
+    let nowMs = Date.now() - 5_000;
     const env = {
       CAAR_ISSUER_MODE: "demo",
       CAAR_ISSUER_PARTY_ID: "pty_demo",

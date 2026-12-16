@@ -35,6 +35,66 @@ async function boot(options: Parameters<typeof startFixture>[0] = {}): Promise<F
 const NOON = DEFAULT_ADMIN_WINDOW;
 const at = (iso: string): Date => new Date(iso);
 
+function zoneParts(instant: Date, timeZone: string): { y: number; m: number; d: number; h: number; min: number; s: number } {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const bag: Record<string, string> = {};
+  for (const part of fmt.formatToParts(instant)) {
+    if (part.type !== "literal") {
+      bag[part.type] = part.value;
+    }
+  }
+  return {
+    y: Number(bag.year),
+    m: Number(bag.month),
+    d: Number(bag.day),
+    h: Number(bag.hour) % 24,
+    min: Number(bag.minute),
+    s: Number(bag.second),
+  };
+}
+
+/** UTC milliseconds of a civil time in `timeZone`. */
+function utcOfLocal(timeZone: string, y: number, m: number, d: number, hour: number, minute: number, second: number): number {
+  const civilAsUtc = Date.UTC(y, m - 1, d, hour, minute, second);
+  const offsetAt = (guess: number): number => {
+    const seen = zoneParts(new Date(guess), timeZone);
+    return Date.UTC(seen.y, seen.m - 1, seen.d, seen.h, seen.min, seen.s) - guess;
+  };
+  // Treating the civil time as UTC is off by the zone offset. Recompute the
+  // offset at the corrected instant in case that guess crossed a DST change.
+  const corrected = civilAsUtc - offsetAt(civilAsUtc);
+  return civilAsUtc - offsetAt(corrected);
+}
+
+/**
+ * The latest `timeZone` civil time that is already in the past.
+ *
+ * A booted fixture mints its issuer delegation at the test clock, then
+ * measures a sample hop on the wall clock. The frozen instant has to stay
+ * inside that delegation, so calendar-sensitive tests pick a recent local
+ * time instead of a fixed date.
+ */
+function recentLocal(timeZone: string, hour: number, minute: number, second: number): number {
+  const now = Date.now();
+  for (let back = 0; back < 4; back++) {
+    const day = zoneParts(new Date(now - back * 86_400_000), timeZone);
+    const instant = utcOfLocal(timeZone, day.y, day.m, day.d, hour, minute, second);
+    if (instant <= now - 2_000) {
+      return instant;
+    }
+  }
+  throw new Error(`no recent ${timeZone} local time`);
+}
+
 describe("admin window (12:00 America/New_York, 60 s, 15 s skew)", () => {
   it("follows the wall clock across DST", () => {
     // Summer (EDT, UTC-4): noon is 16:00Z.
@@ -127,7 +187,8 @@ function adminHeaders(extra: Record<string, string> = {}): Record<string, string
 
 describe("admin gate", () => {
   it("needs the admin key plus a fresh TOTP code inside the window, and supports a session", async () => {
-    let nowMs = Date.parse("2026-12-09T17:00:05Z");
+    const noon = recentLocal("America/New_York", 12, 0, 0);
+    let nowMs = noon + 5_000;
     const alerts = new MemoryAlerts();
     const fixture = await boot({
       adminWindow: NOON,
@@ -168,7 +229,7 @@ describe("admin gate", () => {
     expect(noKey.status).toBe(401);
 
     // After the window closes the same key, code and session go to the decoy.
-    nowMs = Date.parse("2026-12-09T17:05:00Z");
+    nowMs = noon + 5 * 60_000;
     const closed = await fetch(`${fixture.url}/v1/admin/clients`, {
       headers: adminHeaders({ "x-caar-admin-session": token, "x-caar-admin-totp": totpAt(secret, new Date(nowMs)) }),
     });
@@ -178,11 +239,11 @@ describe("admin gate", () => {
 
   it("keeps CapCert issuance open 24/7 and decoys admin-key use outside the window", async () => {
     const alerts = new MemoryAlerts();
-    let nowMs = Date.parse("2026-12-09T17:00:20Z");
+    let nowMs = recentLocal("America/New_York", 12, 0, 20);
     const fixture = await boot({ adminWindow: NOON, clock: () => new Date(nowMs), alerts });
     const subject = generatePrivateKey();
     const apiKey = await adminCreateClient(fixture.url, "ten-exchange", callerPolicy(subject));
-    nowMs = Date.parse("2026-12-10T03:00:00Z");
+    nowMs += 10 * 3_600_000;
     expect((await postIssue(fixture.url, apiKey, subject, {})).status).toBe(201);
     const revoke = await fetch(`${fixture.url}/v1/revocations`, {
       method: "POST",
