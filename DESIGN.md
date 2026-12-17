@@ -165,7 +165,7 @@ Left out on purpose, because this slice is the middleware and the certificates, 
 * federation across issuers or administrative domains
 * AI self-healing or automatic re-issue
 * An HSM or KMS inside the library. Signing goes through `Signer` (`sign(bytes) -> signature`, algorithm, public key, optional key id) so a remote signer can replace the in-process key. `Ed25519Signer` and `ES256Signer` are in-process. Async signing uses `sign_async` (Python) or `Promise` (TypeScript); the async path takes a signer with no synchronous `sign` and puts ES256 output in the low-S `r‖s` wire form. The libraries ship no KMS client. The issuer service (below) ships an AWS KMS signer for `ES256` and `EdDSA`. Elsewhere the encrypted PKCS#8 PEM remains the default custody for a key that lives on disk, and after load that private key is in process memory.
-* a replay store shared across servers (no Redis, no cluster). SQLite is one file on one machine.
+* a replay store shipped with the library for multi-host deployments. SQLite is one file on one machine; `PostgresNonceStore` takes an injected driver (psycopg 2/3 connection or pool) so operators who need one shared state can supply Postgres, but the library itself stays dependency-minimal and ships no client for any database.
 * signing `tools/list` (the call path re-checks the live tool; the listing itself can still lie)
 
 Scope strings are not hierarchical. The draft's sample code, where a signature was checked against a public key taken from the envelope, is not ported.

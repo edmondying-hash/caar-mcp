@@ -11,13 +11,29 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: caar
+          POSTGRES_PASSWORD: caar
+          POSTGRES_DB: caar_nonce
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U caar"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://caar:caar@localhost:5432/caar_nonce
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,postgres]"
       - name: Test
         run: pytest
       - name: Test optional SLH-DSA backend
@@ -30,6 +46,22 @@ jobs:
       matrix:
         # 22: PQ tests skip (no ML-DSA in node:crypto). 24: PQ tests run (OpenSSL 3.5).
         node-version: ["22", "24"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: caar
+          POSTGRES_PASSWORD: caar
+          POSTGRES_DB: caar_nonce
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U caar"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://caar:caar@localhost:5432/caar_nonce
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

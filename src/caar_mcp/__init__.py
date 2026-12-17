@@ -98,6 +98,7 @@ from caar_mcp.nonce import (
     AsyncSqliteNonceStore,
     MemoryNonceStore,
     NonceCache,
+    PostgresNonceStore,
     SqliteNonceStore,
     SyncNonceStoreAdapter,
 )
@@ -169,6 +170,7 @@ __all__ = [
     "MemoryNonceStore",
     "PartyIssuerKey",
     "NonceCache",
+    "PostgresNonceStore",
     "ROLE_CALLER",
     "ROLE_SERVER",
     "RequireAll",
