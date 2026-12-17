@@ -262,6 +262,7 @@ export {
   AsyncSqliteNonceStore,
   MemoryNonceStore,
   NonceCache,
+  PostgresNonceStore,
   SqliteNonceStore,
   SyncNonceStoreAdapter,
 } from "./nonce.js";
@@ -269,6 +270,9 @@ export type {
   AsyncNonceStore,
   MemoryNonceStoreOptions,
   NonceStore,
+  PostgresNonceStoreOptions,
+  PostgresQueryExecutor,
+  PostgresQueryResult,
   SqliteNonceStoreOptions,
 } from "./nonce.js";
 

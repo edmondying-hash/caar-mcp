@@ -7,9 +7,9 @@ nonces that can still be fresh.
 
 ``MemoryNonceStore`` is process-local. ``SqliteNonceStore`` keeps the same
 contract in a SQLite file (WAL, PRIMARY KEY on nonce) so a new process that
-opens the file still rejects a replay. It is not a multi-server store: two
-hosts do not share the file unless you provide that yourself. Redis is out of
-scope.
+opens the file still rejects a replay. ``PostgresNonceStore`` keeps it in
+Postgres so several hosts share one replay state; the driver is injected, not
+imported. Redis is out of scope.
 
 ``NonceCache`` is the v0 name of the in-memory store. ``remember`` is kept so
 callers of that method still get ``ReplayError`` and ``NonceCacheFull``.
@@ -20,17 +20,34 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from caar_mcp.errors import NonceCacheFull, ReplayError
 from caar_mcp.timeutil import ensure_utc, format_time, utc_now
 
 DEFAULT_FRESHNESS_WINDOW = timedelta(seconds=300)
+
+# SQLSTATEs the Postgres store retries: 40001 serialization_failure,
+# 40P01 deadlock_detected and 23505 unique_violation. The last one only
+# arises when concurrent writers race the one-time CREATE TABLE/INDEX
+# IF NOT EXISTS bootstrap (a catalog composite-type index), never from the
+# nonce INSERT itself, which uses ON CONFLICT DO NOTHING.
+_TRANSIENT_SQLSTATES = frozenset({"40001", "40P01", "23505"})
+_TRANSIENT_ATTEMPTS = 5
+_TRANSIENT_BACKOFF_SECONDS = 0.005
+
+
+def _transient_sqlstate(exc: BaseException) -> bool:
+    """True for psycopg 2/3 errors whose SQLSTATE is retryable."""
+    code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    return isinstance(code, str) and code in _TRANSIENT_SQLSTATES
 
 
 class NonceStore(Protocol):
@@ -212,6 +229,159 @@ class SqliteNonceStore:
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
+
+
+_SQL_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+
+
+class PostgresNonceStore:
+    """Postgres-backed ``NonceStore`` so several hosts share one replay state.
+
+    The driver is injected, not imported: pass a DB-API connection (psycopg 2
+    or psycopg 3) or a psycopg 3 pool whose ``connection()`` method yields a
+    connection. The store never opens a transaction of its own; after each
+    ``check_and_record`` it commits the connection when the driver exposes
+    ``commit`` (psycopg connections do, and a pool context manager commits on
+    exit), so a plain connection works whether or not it is in autocommit.
+
+    Concurrent writers that race the one-time CREATE TABLE/INDEX bootstrap can
+    hit catalog contention (deadlock_detected, serialization_failure, catalog
+    unique_violation); ``check_and_record`` retries those transient SQLSTATEs
+    a bounded number of times with a short backoff.
+
+    ``check_and_record`` runs two statements:
+
+    * ``INSERT ... ON CONFLICT DO NOTHING`` — the PRIMARY KEY on ``nonce``
+      decides exactly one concurrent writer, so a replayed nonce loses the race
+      on every host and returns False.
+    * ``DELETE ... WHERE issued_at < cutoff`` prunes rows that can no longer
+      be fresh, keeping the table bounded.
+
+    The freshness-window reference rule matches ``SqliteNonceStore``: an
+    ``issued_at`` far from the wall clock is its own reference, so an injected
+    test clock does not age rows away.
+    """
+
+    def __init__(
+        self,
+        conn: Any,
+        *,
+        window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+        now: Callable[[], datetime] | None = None,
+        table: str = "caar_nonces",
+    ) -> None:
+        if window <= timedelta(0):
+            raise ValueError("window must be positive")
+        if not isinstance(table, str) or not _SQL_IDENTIFIER.match(table) or len(table) > 63:
+            raise ValueError("table must be a plain SQL identifier of at most 63 characters")
+        self.window = window
+        self.table = table
+        self._index = f"{table}_issued_at_idx"[:63]
+        self._now = now or utc_now
+        self._conn = conn
+        self._lock = threading.Lock()
+        self._ready = False
+
+    def check_and_record(self, nonce: str, issued_at: datetime) -> bool:
+        issued_at = ensure_utc(issued_at, what="issued_at")
+        wall = ensure_utc(self._now(), what="now")
+        reference = issued_at if abs(wall - issued_at) > self.window else wall
+        cutoff = reference - self.window
+        with self._lock:
+            return self._run(lambda conn: self._record_locked(conn, nonce, issued_at, cutoff))
+
+    def _record_locked(
+        self, conn: Any, nonce: str, issued_at: datetime, cutoff: datetime
+    ) -> bool:
+        self._ensure_schema_locked(conn)
+        self._execute(conn, f"DELETE FROM {self.table} WHERE issued_at < %s", (cutoff,))
+        inserted = self._execute(
+            conn,
+            f"INSERT INTO {self.table} (nonce, issued_at) VALUES (%s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (nonce, issued_at),
+        ) == 1
+        commit = getattr(conn, "commit", None)
+        if callable(commit):
+            commit()
+        return inserted
+
+    def _ensure_schema_locked(self, conn: Any) -> None:
+        if self._ready:
+            return
+        self._execute(
+            conn,
+            f"CREATE TABLE IF NOT EXISTS {self.table} "
+            "(nonce TEXT PRIMARY KEY, issued_at TIMESTAMPTZ NOT NULL)",
+            None,
+        )
+        self._execute(
+            conn,
+            f"CREATE INDEX IF NOT EXISTS {self._index} ON {self.table} (issued_at)",
+            None,
+        )
+        self._ready = True
+
+    def _run(self, fn: Callable[[Any], bool]) -> bool:
+        """Run ``fn`` with bounded retries on Postgres transient errors.
+
+        Concurrent writers can race the one-time CREATE TABLE/INDEX bootstrap;
+        the catalog contention surfaces as deadlock_detected,
+        serialization_failure, or a catalog unique_violation. Retrying with a
+        short backoff lets the losers back off instead of failing (the standard
+        Postgres optimistic-concurrency pattern). The nonce INSERT itself uses
+        ON CONFLICT DO NOTHING and never raises unique_violation.
+        """
+        last: BaseException | None = None
+        for attempt in range(_TRANSIENT_ATTEMPTS):
+            try:
+                return self._run_once(fn)
+            except Exception as exc:
+                if not _transient_sqlstate(exc):
+                    raise
+                last = exc
+                self._recover_after_error()
+                time.sleep(_TRANSIENT_BACKOFF_SECONDS * (attempt + 1))
+        assert last is not None
+        raise last
+
+    def _run_once(self, fn: Callable[[Any], bool]) -> bool:
+        conn = self._conn
+        factory = getattr(conn, "connection", None)
+        if callable(factory):
+            # psycopg 3 pool: borrow a connection for this call, then return it.
+            with factory() as pooled:
+                return fn(pooled)
+        return fn(conn)
+
+    def _recover_after_error(self) -> None:
+        """Roll back a failed statement so the connection can be reused.
+
+        A DB-API connection (psycopg 2/3) aborts its transaction after an
+        error, so the retry needs a rollback first. A psycopg 3 pool has no
+        ``rollback`` of its own — it rolls back when its ``connection()``
+        context manager exits after an exception — so this is a no-op there.
+        An autocommit connection needs no rollback either; best effort covers
+        both.
+        """
+        rollback = getattr(self._conn, "rollback", None)
+        if callable(rollback):
+            try:
+                rollback()
+            except Exception:  # the retry loop is the real recovery
+                pass
+
+    def _execute(self, conn: Any, sql: str, params: tuple[Any, ...] | None) -> int:
+        """Run one statement on ``conn`` and return its affected-row count."""
+        cur = conn.cursor()
+        try:
+            if params is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, params)
+            return cur.rowcount
+        finally:
+            cur.close()
 
 
 class AsyncNonceStore(Protocol):

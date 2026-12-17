@@ -18,6 +18,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest==9.2.0"]
+# PostgresNonceStore takes an injected driver, so the library itself stays
+# dependency-minimal; this extra only adds the drivers the test suite needs.
+# psycopg-pool is versioned independently of psycopg (3.3.4, not 3.3.10).
+postgres = ["psycopg[binary]==3.3.10", "psycopg-pool==3.3.4"]
 # ML-DSA-65 and ML-DSA-65-Ed25519 need nothing extra: cryptography >= 48 ships
 # ML-DSA in its OpenSSL 3.5+ wheels. SLH-DSA is optional and experimental.
 slh-dsa = ["pqcrypto==1.0.0"]
