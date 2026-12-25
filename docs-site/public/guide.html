@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>caar-mcp — Implementation guide</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/markdown.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="/">caar-mcp</a>
+      <span class="tagline" id="tagline"></span>
+    </div>
+  </header>
+
+  <main>
+    <div class="breadcrumbs">
+      <a href="/">Home</a> &nbsp;›&nbsp; <span id="crumb">Guide</span>
+    </div>
+
+    <div class="download-bar" id="download-bar" style="display:none">
+      <a class="btn primary" id="download-link" href="#" download>Download this guide (.md)</a>
+      <span class="hint" id="switch-hint"></span>
+    </div>
+
+    <div id="loading">Loading guide…</div>
+    <div id="error-box"></div>
+    <article class="guide" id="guide"></article>
+  </main>
+
+  <footer class="site-footer">
+    caar-mcp 0.7.0 · Apache-2.0 · research prototype — a passing check does not mean a
+    shell command or a database write is safe.
+  </footer>
+
+  <script>
+  (function () {
+    "use strict";
+    var docs = {
+      python: {
+        title: "Implementing caar-mcp in Python",
+        file: "/downloads/caar-mcp-python-implementation-guide.md",
+        tagline: "Python 3.11+ · MCP middleware, function calling, manifest verification",
+        other: { key: "typescript", label: "TypeScript guide" },
+      },
+      typescript: {
+        title: "Implementing caar-mcp in TypeScript",
+        file: "/downloads/caar-mcp-typescript-implementation-guide.md",
+        tagline: "TypeScript · Node.js 22+ · wire-compatible with the Python package",
+        other: { key: "python", label: "Python guide" },
+      },
+    };
+
+    var key = (new URLSearchParams(location.search).get("doc") || "").toLowerCase();
+    var doc = docs[key];
+
+    var loading = document.getElementById("loading");
+    var errorBox = document.getElementById("error-box");
+    var guideEl = document.getElementById("guide");
+
+    function fail(message) {
+      loading.style.display = "none";
+      errorBox.style.display = "block";
+      errorBox.textContent = message;
+    }
+
+    if (!doc) {
+      document.getElementById("tagline").textContent = "";
+      document.getElementById("crumb").textContent = "Unknown guide";
+      fail('Unknown guide. Choose one from the <a href="/">home page</a>.');
+      return;
+    }
+
+    document.title = "caar-mcp — " + doc.title;
+    document.getElementById("tagline").textContent = doc.tagline;
+    document.getElementById("crumb").textContent = doc.title;
+    document.getElementById("download-link").href = doc.file;
+    document.getElementById("download-link").setAttribute(
+      "download",
+      doc.file.split("/").pop()
+    );
+    document.getElementById("switch-hint").innerHTML =
+      'Looking for the other language? <a href="/guide.html?doc=' +
+      doc.other.key + '">' + doc.other.label + "</a>";
+    document.getElementById("download-bar").style.display = "flex";
+
+    fetch(doc.file, { cache: "no-cache" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status + " for " + doc.file);
+        return res.text();
+      })
+      .then(function (text) {
+        loading.style.display = "none";
+        guideEl.innerHTML = window.caarRenderMarkdown(text);
+      })
+      .catch(function (err) {
+        fail("Could not load the guide: " + err.message);
+      });
+  })();
+  </script>
+</body>
+</html>
