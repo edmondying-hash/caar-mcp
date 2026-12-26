@@ -6,10 +6,16 @@
  * than the freshness window are pruned, so the store only has to remember
  * nonces that can still be fresh.
  *
- * `MemoryNonceStore` is process-local. `SqliteNonceStore` keeps the same
- * contract in a SQLite file (WAL, PRIMARY KEY on nonce, `idx_nonces_issued_at`
- * index, `busy_timeout=5000`, `BEGIN IMMEDIATE`) using Node 22's built-in
- * `node:sqlite`, so a new process opening the file still rejects a replay.
+ * `MemoryNonceStore` is process-local and bounded: at capacity it evicts the
+ * oldest `issued_at` entry instead of refusing valid calls (a legitimate burst
+ * should not be a self-DoS). An evicted nonce is no longer replay-protected
+ * within the window, so size it above the expected concurrent hop count; the
+ * shared SQLite and Postgres stores keep every unexpired nonce.
+ *
+ * `SqliteNonceStore` keeps the same contract in a SQLite file (WAL, PRIMARY KEY
+ * on nonce, `idx_nonces_issued_at` index, `busy_timeout=5000`, `BEGIN IMMEDIATE`)
+ * using Node 22's built-in `node:sqlite`, so a new process opening the file
+ * still rejects a replay.
  * `PostgresNonceStore` keeps it in Postgres so several hosts share one replay
  * state; the pg-style executor is injected, not imported. Because node-postgres
  * is async-only, `PostgresNonceStore` is the async shape: its `checkAndRecord`
@@ -34,7 +40,7 @@ export interface MemoryNonceStoreOptions {
   now?: () => Date;
 }
 
-/** In-memory `NonceStore`. Lost on restart. Bounded; full means fail closed. */
+/** In-memory `NonceStore`. Lost on restart; evicts the oldest entry at capacity. */
 export class MemoryNonceStore implements NonceStore {
   readonly maxEntries: number;
   readonly windowMs: number;
@@ -69,9 +75,17 @@ export class MemoryNonceStore implements NonceStore {
       return false;
     }
     if (this._entries.size >= this.maxEntries) {
-      throw new NonceCacheFull(
-        `process-local nonce cache is full (${this.maxEntries} unexpired entries)`,
-      );
+      let oldestKey: string | null = null;
+      let oldestStamp = Number.POSITIVE_INFINITY;
+      for (const [key, value] of this._entries.entries()) {
+        if (value.getTime() <= oldestStamp) {
+          oldestStamp = value.getTime();
+          oldestKey = key;
+        }
+      }
+      if (oldestKey !== null) {
+        this._entries.delete(oldestKey);
+      }
     }
     this._entries.set(nonce, stamp);
     return true;

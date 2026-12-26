@@ -61,3 +61,23 @@ def test_memory_store_rejects_a_duplicate_and_forgets_it_on_a_new_instance() -> 
     assert store.check_and_record("once", NOW) is True
     assert store.check_and_record("once", NOW) is False
     assert MemoryNonceStore(now=lambda: NOW).check_and_record("once", NOW) is True
+
+
+def test_memory_store_evicts_the_oldest_nonce_instead_of_refusing_a_burst() -> None:
+    from datetime import datetime, timezone
+
+    base = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+
+    def at(seconds: int) -> datetime:
+        return datetime.fromtimestamp(base.timestamp() + seconds, tz=timezone.utc)
+
+    store = MemoryNonceStore(max_entries=2, now=lambda: base)
+    assert store.check_and_record("first", at(0)) is True
+    assert store.check_and_record("second", at(1)) is True
+    # A burst beyond the configured bound is accepted, not refused.
+    assert store.check_and_record("third", at(2)) is True
+    assert len(store) == 2
+    # The newest entries still reject replay; the oldest was evicted.
+    assert store.check_and_record("second", at(2)) is False
+    assert store.check_and_record("third", at(2)) is False
+    assert store.check_and_record("first", at(2)) is True

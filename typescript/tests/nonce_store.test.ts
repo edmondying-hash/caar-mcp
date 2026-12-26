@@ -185,4 +185,17 @@ describe("NonceStore (MemoryNonceStore & SqliteNonceStore)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("evicts the oldest entry at capacity instead of refusing a valid burst", () => {
+    const base = NOW.getTime();
+    const at = (seconds: number) => new Date(base + seconds * 1000);
+    const store = new MemoryNonceStore({ maxEntries: 2, now: () => NOW });
+    expect(store.checkAndRecord("first", at(0))).toBe(true);
+    expect(store.checkAndRecord("second", at(1))).toBe(true);
+    expect(store.checkAndRecord("third", at(2))).toBe(true);
+    expect(store.size).toBe(2);
+    expect(store.checkAndRecord("second", at(2))).toBe(false);
+    expect(store.checkAndRecord("third", at(2))).toBe(false);
+    expect(store.checkAndRecord("first", at(2))).toBe(true);
+  });
 });
