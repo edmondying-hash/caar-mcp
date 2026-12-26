@@ -23,6 +23,7 @@ import {
   MAX_TOKEN_CHARS,
   VERSION as CAAR_VERSION,
   loadPublicKey,
+  signRevocationListAsync,
   verifyBytes,
   verifyRootRevocation,
 } from "caar-mcp";
@@ -554,7 +555,16 @@ async function handle(
     if (ids.length > runtime.revocationListCap) {
       throw new HttpError(503, "unavailable", "revocation list is too large");
     }
-    sendJson(res, 200, { v: "caar.revocations/v0", revoked: ids });
+    const now = runtime.clock();
+    const { signer } = await runtime.issuingKey(now);
+    const document = await signRevocationListAsync({
+      privateKey: signer,
+      issuerId: runtime.partyId,
+      revoked: ids,
+      issuedAt: now,
+      issuerKeyId: runtime.activeKeyId,
+    });
+    sendJson(res, 200, document);
     return;
   }
   const oneRevocation = /^\/v1\/revocations\/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})$/.exec(path);

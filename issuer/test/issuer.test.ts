@@ -333,8 +333,14 @@ describe("issuance", () => {
       body: JSON.stringify({ cert_id: cert?.cert_id, reason: "subject key rotated" }),
     });
     expect(revoked.status).toBe(200);
-    const list = (await (await fetch(`${fixture.url}/v1/revocations`)).json()) as { revoked: string[] };
+    const list = (await (await fetch(`${fixture.url}/v1/revocations`)).json()) as {
+      revoked: string[];
+      issuer_id?: string;
+      signature?: string;
+    };
     expect(list.revoked).toContain(cert?.cert_id);
+    expect(list.issuer_id).toBe(PARTY_ID);
+    expect(typeof list.signature).toBe("string");
     expect(() => verifyCapcert(cert, registry, { revoked: new Set(list.revoked) })).toThrow(CapCertRevoked);
     const one = (await (await fetch(`${fixture.url}/v1/revocations/${cert?.cert_id}`)).json()) as { revoked: boolean };
     expect(one.revoked).toBe(true);

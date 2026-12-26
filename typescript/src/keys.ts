@@ -39,6 +39,7 @@ import {
   Malformed,
   ManifestSignatureInvalid,
   ReceiptInvalid,
+  RevocationSignatureInvalid,
   UnsupportedAlg,
 } from "./errors.js";
 import {
@@ -503,7 +504,7 @@ export function bindAlgorithm(
   return keyAlg;
 }
 
-export type SignatureKind = "capcert" | "hop" | "receipt" | "manifest" | "root";
+export type SignatureKind = "capcert" | "hop" | "receipt" | "manifest" | "revocation" | "root";
 
 export function verifyBytes(
   publicKey: PublicKeyLike,
@@ -674,6 +675,11 @@ function raiseSig(kind: SignatureKind): never {
   if (kind === "manifest") {
     throw new ManifestSignatureInvalid(
       "manifest signature did not verify under the service CapCert subject key",
+    );
+  }
+  if (kind === "revocation") {
+    throw new RevocationSignatureInvalid(
+      "revocation list signature did not verify under the pinned issuer key",
     );
   }
   throw new Malformed(`unknown signature kind ${String(kind)}`);

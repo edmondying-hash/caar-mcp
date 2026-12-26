@@ -35,18 +35,27 @@ export {
   VALID_ROLES,
   certNotAfter,
   defaultWindow,
+  REVOCATION_LIST_VERSION,
   issueCapcert,
   issueCapcertAsync,
   loadRevocationList,
+  loadSignedRevocationList,
+  signRevocationList,
+  signRevocationListAsync,
   verifyCapcert,
+  verifyRevocationList,
 } from "./capcert.js";
 export type {
   CapCert,
   CapCertRole,
   IssueCapCertAsyncOptions,
   IssueCapCertOptions,
+  LoadRevocationListOptions,
+  SignedRevocationList,
+  SignRevocationListOptions,
   TrustAnchorOptions,
   VerifyCapCertOptions,
+  VerifyRevocationListOptions,
 } from "./capcert.js";
 
 export {
@@ -129,6 +138,9 @@ export {
   ManifestSignatureInvalid,
   NonceCacheFull,
   ReceiptInvalid,
+  RevocationExpired,
+  RevocationNotYetValid,
+  RevocationSignatureInvalid,
   ReplayError,
   RoleViolation,
   ScopeViolation,
