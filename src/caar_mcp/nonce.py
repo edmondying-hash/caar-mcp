@@ -13,7 +13,9 @@ imported. Redis is out of scope.
 
 ``NonceCache`` is the v0 name of the in-memory store. ``remember`` is kept so
 callers of that method still get ``ReplayError`` and ``NonceCacheFull``.
-Hop verification uses ``check_and_record``.
+Hop verification uses ``check_and_record``, which bounds memory by evicting
+the oldest ``issued_at`` entry when the cache is full instead of refusing
+valid calls (a legitimate caller burst should not be a self-DoS).
 """
 
 from __future__ import annotations
@@ -56,7 +58,14 @@ class NonceStore(Protocol):
 
 
 class MemoryNonceStore:
-    """In-memory ``NonceStore``. Lost on restart. Bounded; full means fail closed."""
+    """In-memory ``NonceStore``. Lost on restart.
+
+    Bounded by ``max_entries``. At capacity, the entry with the oldest
+    ``issued_at`` is evicted so a burst of legitimate hops cannot lock the
+    verifier out. An evicted nonce is no longer replay-protected within the
+    window, so size the cache above the expected concurrent hop count; the
+    shared SQLite and Postgres stores keep every unexpired nonce.
+    """
 
     def __init__(
         self,
@@ -86,9 +95,8 @@ class MemoryNonceStore:
             if nonce in self._entries:
                 return False
             if len(self._entries) >= self.max_entries:
-                raise NonceCacheFull(
-                    f"process-local nonce cache is full ({self.max_entries} unexpired entries)"
-                )
+                oldest = min(self._entries, key=self._entries.__getitem__)
+                del self._entries[oldest]
             self._entries[nonce] = issued_at
             return True
 

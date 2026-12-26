@@ -59,7 +59,9 @@ import {
   signToolManifest,
   verifyToolManifest,
 } from "./manifest.js";
+import { type EventCallback, emit } from "../events.js";
 import { FunctionRegistry, RegisteredFunction } from "./registry.js";
+import { type ArgumentValidator, validateArguments } from "./schema.js";
 
 export const FUNCTIONS_VERSION = "caar.functions/v1";
 export type NowFn = () => Date;
@@ -389,6 +391,10 @@ export interface FunctionVerifierOptions {
   revoked?: ReadonlySet<string> | null;
   serverBackingCapcerts?: readonly CapCert[] | null;
   artifactCache?: ArtifactStore;
+  /** Replaces the built-in JSON Schema argument check. It must throw on invalid arguments. */
+  argumentValidator?: ArgumentValidator | null;
+  /** Optional verification observability callback. */
+  onEvent?: EventCallback | null;
 }
 
 /** Check a signed call, run the live function, and sign a receipt. */
@@ -404,6 +410,8 @@ export class FunctionVerifier {
   private readonly _maxFutureSkewMs: number;
   private readonly _freshnessWindowMs: number;
   private readonly _revoked: ReadonlySet<string> | null;
+  private readonly _argumentValidator: ArgumentValidator;
+  private readonly _onEvent: EventCallback | null;
   private readonly _serverSubjectId: string;
   private _publishedManifest: ToolManifest | null = null;
   private _publishedManifestServiceId: string | null = null;
@@ -422,10 +430,15 @@ export class FunctionVerifier {
       revoked = null,
       serverBackingCapcerts = null,
       artifactCache = new ArtifactCache(),
+      argumentValidator = null,
+      onEvent = null,
     } = options;
 
     if (!(registry instanceof FunctionRegistry)) {
       throw new Malformed("registry must be a FunctionRegistry");
+    }
+    if (argumentValidator !== null && typeof argumentValidator !== "function") {
+      throw new Malformed("argumentValidator must be callable");
     }
     coerceRegistry(anchor);
     asSyncSigner(serverPrivateKey);
@@ -440,6 +453,8 @@ export class FunctionVerifier {
     this._maxFutureSkewMs = maxFutureSkewMs;
     this._freshnessWindowMs = freshnessWindowMs;
     this._revoked = revoked;
+    this._argumentValidator = argumentValidator ?? validateArguments;
+    this._onEvent = onEvent;
 
     const server = loadCapcertSet(serverCapcert, this.serverBackingCapcerts, anchor, {
       now: this._now(),
@@ -460,7 +475,13 @@ export class FunctionVerifier {
    * digest checks run; a later refusal has already consumed that nonce and
    * does not run the function.
    */
-  dispatch(request: unknown): FunctionCallSuccessResponse {
+  private _prepare(request: unknown): {
+    verified: VerifiedHop;
+    server: CapCert;
+    spec: RegisteredFunction;
+    args: Record<string, unknown>;
+    now: Date;
+  } {
     const [name, args, hop, present] = requestParts(request);
     const now = this._now();
     const verified = verifyHop(hop, {
@@ -475,6 +496,7 @@ export class FunctionVerifier {
       maxFutureSkewMs: this._maxFutureSkewMs,
       freshnessWindowMs: this._freshnessWindowMs,
       revoked: this._revoked,
+      onEvent: this._onEvent,
     });
     if (name !== verified.toolName) {
       throw new ScopeViolation("function name does not match the signed hop");
@@ -492,8 +514,16 @@ export class FunctionVerifier {
     const enforced = serverCerts.map((server) => this._enforce(server, verified, now));
     const server = serverCerts[0]!;
     const spec = enforced[0]!;
-    validateArgumentsAgainstSchema(args, spec.parameters);
-    const value = spec.fn(args);
+    this._argumentValidator(args, spec.parameters);
+    return { verified, server, spec, args, now };
+  }
+
+  private _response(
+    verified: VerifiedHop,
+    server: CapCert,
+    now: Date,
+    value: unknown,
+  ): FunctionCallSuccessResponse {
     const wire = functionResultWire(value, false);
     const receipt = signReceipt({
       privateKey: this._serverPrivateKey,
@@ -515,7 +545,32 @@ export class FunctionVerifier {
     if (this.serverBackingCapcerts.length > 0) {
       response.server_backing_capcerts = this.serverBackingCapcerts;
     }
+    emit(this._onEvent, "function_call_ok", { tool: verified.toolName, jti: verified.jti });
     return response;
+  }
+
+  /**
+   * Verify `request` and call a synchronous function. Async functions need
+   * `dispatchAsync`.
+   */
+  dispatch(request: unknown): FunctionCallSuccessResponse {
+    const { verified, server, spec, args, now } = this._prepare(request);
+    if (spec.fn.constructor?.name === "AsyncFunction") {
+      throw new Malformed("async function requires dispatchAsync");
+    }
+    const value = spec.fn(args);
+    if (value instanceof Promise) {
+      value.catch(() => undefined);
+      throw new Malformed("async function requires dispatchAsync");
+    }
+    return this._response(verified, server, now, value);
+  }
+
+  /** Verify `request` and await the function (sync or async). */
+  async dispatchAsync(request: unknown): Promise<FunctionCallSuccessResponse> {
+    const { verified, server, spec, args, now } = this._prepare(request);
+    const value = await spec.fn(args);
+    return this._response(verified, server, now, value);
   }
 
   /** Remote-boundary form of `dispatch`. Returns an error object on `CaarError`. */
@@ -527,13 +582,22 @@ export class FunctionVerifier {
       return this.dispatch(request);
     } catch (err) {
       if (err instanceof CaarError) {
-        return {
-          v: FUNCTIONS_VERSION,
-          ok: false,
-          caar_code: err.code,
-          message: err.message,
-          ...(err instanceof ArtifactUnknown ? { missing: [...err.missing] } : {}),
-        };
+        return refusedResponse(err);
+      }
+      throw err;
+    }
+  }
+
+  /** Async remote-boundary form of `dispatchAsync`. */
+  async handleRequestAsync(request: unknown): Promise<FunctionCallResponse> {
+    try {
+      if (!isPlainObject(request)) {
+        throw new Malformed("function request must be an object");
+      }
+      return await this.dispatchAsync(request);
+    } catch (err) {
+      if (err instanceof CaarError) {
+        return refusedResponse(err);
       }
       throw err;
     }
@@ -546,6 +610,7 @@ export class FunctionVerifier {
       now,
       revoked: this._revoked,
       expectedRole: ROLE_SERVER,
+      onEvent: this._onEvent,
     });
     const manifest = signToolManifest({
       privateKey: this._serverPrivateKey,
@@ -645,6 +710,7 @@ export class FunctionVerifier {
         revoked: this._revoked,
         maxFutureSkewMs: this._maxFutureSkewMs,
         checkExpiry: false,
+        onEvent: this._onEvent,
       });
       const published = publishedBindingDigest(manifest, hop.toolName);
       if (!sameDigest(published, live)) {
@@ -664,31 +730,14 @@ export class FunctionVerifier {
   }
 }
 
-/**
- * Validate arguments against the function's JSON Schema before invoking `fn`
- * so missing required params or disallowed extra params fail with `malformed`
- * instead of masking internal `TypeError`s thrown by the function body.
- */
-function validateArgumentsAgainstSchema(
-  args: Record<string, unknown>,
-  schema: Record<string, unknown>,
-): void {
-  const required = schema.required;
-  if (Array.isArray(required)) {
-    for (const key of required) {
-      if (typeof key === "string" && !(key in args)) {
-        throw new Malformed(`arguments missing required parameter '${key}'`);
-      }
-    }
-  }
-  const props = isPlainObject(schema.properties) ? schema.properties : null;
-  if (schema.additionalProperties === false && props !== null) {
-    for (const key of Object.keys(args)) {
-      if (!(key in props)) {
-        throw new Malformed(`arguments contain unexpected parameter '${key}'`);
-      }
-    }
-  }
+function refusedResponse(err: CaarError): FunctionCallErrorResponse {
+  return {
+    v: FUNCTIONS_VERSION,
+    ok: false,
+    caar_code: err.code,
+    message: err.message,
+    ...(err instanceof ArtifactUnknown ? { missing: [...err.missing] } : {}),
+  };
 }
 
 function requestParts(

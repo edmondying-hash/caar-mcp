@@ -13,7 +13,7 @@ from caar_mcp.anchor import (
     TenTrustBackend,
     TrustAnchorRegistry,
 )
-from caar_mcp.binding import tool_binding_digest, tool_binding_material
+from caar_mcp.binding import BINDING_RUNTIME, tool_binding_digest, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest, json_digest_b64u, same_sha256, sha256_b64u
 from caar_mcp.capcert import (
     DEFAULT_CAPCERT_LIFETIME,
@@ -22,10 +22,15 @@ from caar_mcp.capcert import (
     VALID_ROLES,
     TrustAnchor,
     TrustAnchorKey,
+    REVOCATION_LIST_VERSION,
     issue_capcert,
     issue_capcert_async,
     load_revocation_list,
+    load_signed_revocation_list,
+    sign_revocation_list,
+    sign_revocation_list_async,
     verify_capcert,
+    verify_revocation_list,
 )
 from caar_mcp.errors import (
     AlgMismatch,
@@ -238,7 +243,9 @@ __all__ = [
     "json_digest_b64u",
     "load_issuer_private_key",
     "load_issuer_public_key",
+    "REVOCATION_LIST_VERSION",
     "load_revocation_list",
+    "load_signed_revocation_list",
     "parse_model_call",
     "public_key_b64u",
     "same_sha256",
@@ -246,10 +253,13 @@ __all__ = [
     "sign_hop",
     "sign_hop_async",
     "sign_request_hop",
+    "sign_revocation_list",
+    "sign_revocation_list_async",
     "sign_receipt",
     "sign_receipt_async",
     "sign_tool_manifest",
     "sign_tool_manifest_async",
+    "BINDING_RUNTIME",
     "tool_binding_digest",
     "tool_binding_material",
     "verify_capcert",
@@ -257,6 +267,7 @@ __all__ = [
     "verify_hop_async",
     "verify_published_tool_list",
     "verify_request_hop",
+    "verify_revocation_list",
     "verify_request_hop_async",
     "verify_receipt",
     "verify_tool_list",

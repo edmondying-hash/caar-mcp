@@ -11,6 +11,7 @@
 
 import { type KeyObject, randomUUID } from "node:crypto";
 import { canonicalize, digestB64uOk, jsonDigestB64u } from "./canonical.js";
+import { type EventCallback, emit } from "./events.js";
 import { Malformed, ReceiptInvalid } from "./errors.js";
 import { type SignedHop, type VerifiedHop, decodeToken } from "./hop.js";
 import { tokenDigest } from "./present.js";
@@ -211,10 +212,11 @@ export interface VerifyReceiptOptions {
   now?: Date | null;
   maxAgeMs?: number;
   maxFutureSkewMs?: number;
+  onEvent?: EventCallback | null;
 }
 
 /** Verify a receipt under the pinned server subject key, not a key from the receipt. */
-export function verifyReceipt(
+function verifyReceiptInternal(
   receipt: unknown,
   options: VerifyReceiptOptions,
 ): ReceiptBody {
@@ -317,4 +319,30 @@ export function verifyReceipt(
     throw new ReceiptInvalid("receipt issued_at is outside the accepted window");
   }
   return body as unknown as ReceiptBody;
+}
+
+/** Verify a receipt under the pinned server subject key, with optional events. */
+export function verifyReceipt(
+  receipt: unknown,
+  options: VerifyReceiptOptions,
+): ReceiptBody {
+  const { onEvent = null, ...rest } = options;
+  const receiptId = isPlainObject(receipt) ? receipt.receipt_id : null;
+  try {
+    const result = verifyReceiptInternal(receipt, rest);
+    emit(onEvent, "receipt_verified", {
+      receipt_id: result.receipt_id,
+      tool_name: result.tool_name,
+      status: result.status,
+      server_cert_id: result.server_cert_id,
+    });
+    return result;
+  } catch (err) {
+    emit(onEvent, "receipt_rejected", {
+      code: (err as { code?: string }).code ?? "error",
+      message: err instanceof Error ? err.message : String(err),
+      receipt_id: receiptId,
+    });
+    throw err;
+  }
 }

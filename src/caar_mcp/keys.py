@@ -558,4 +558,10 @@ def _raise_sig(kind: str) -> None:
         raise ManifestSignatureInvalid(
             "manifest signature did not verify under the service CapCert subject key"
         )
+    if kind == "revocation":
+        from caar_mcp.errors import RevocationSignatureInvalid
+
+        raise RevocationSignatureInvalid(
+            "revocation list signature did not verify under the pinned issuer key"
+        )
     raise Malformed(f"unknown signature kind {kind}")

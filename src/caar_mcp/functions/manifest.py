@@ -22,6 +22,7 @@ from typing import Any
 from caar_mcp.binding import BINDING_VERSION, digest_hex_ok, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest, sha256_hex
 from caar_mcp.capcert import ROLE_SERVER, TrustAnchor, cert_not_after, verify_capcert
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     CapCertKeyMismatch,
     Malformed,
@@ -69,6 +70,7 @@ _TOOL_FIELDS = frozenset(
         "consts_sha256",
     }
 )
+_TOOL_FIELDS_WITH_RUNTIME = _TOOL_FIELDS | {"runtime"}
 
 
 def binding_digest_from_commitment(
@@ -79,8 +81,14 @@ def binding_digest_from_commitment(
     code_sha256: str,
     bytecode_sha256: str,
     consts_sha256: str,
+    runtime: str | None = None,
 ) -> str:
-    """SHA-256 of the binding document, using published code hashes instead of a callable."""
+    """SHA-256 of the binding document, using published code hashes instead of a callable.
+
+    ``runtime`` scopes the bytecode commitment to the interpreter line that
+    produced it. It is optional only so pre-runtime manifests keep verifying;
+    new manifests always carry it.
+    """
     for label, value in (
         ("code_sha256", code_sha256),
         ("bytecode_sha256", bytecode_sha256),
@@ -88,13 +96,15 @@ def binding_digest_from_commitment(
     ):
         if not digest_hex_ok(value):
             raise Malformed(f"{label} must be lowercase sha256 hex")
+    if runtime is not None and (not isinstance(runtime, str) or not runtime):
+        raise Malformed("runtime must be a non-empty string")
     if not isinstance(name, str) or not name:
         raise Malformed("function name must be a non-empty string")
     if not isinstance(description, str):
         raise Malformed("function description must be a string")
     if not isinstance(input_schema, dict):
         raise Malformed("function schema must be a JSON object")
-    material = {
+    material: dict[str, Any] = {
         "v": BINDING_VERSION,
         "name": name,
         "description": description,
@@ -103,6 +113,8 @@ def binding_digest_from_commitment(
         "bytecode_sha256": bytecode_sha256,
         "consts_sha256": consts_sha256,
     }
+    if runtime is not None:
+        material["runtime"] = runtime
     return sha256_hex(canonicalize(material))
 
 
@@ -237,6 +249,36 @@ def _manifest_body(
 
 
 def verify_tool_manifest(
+    manifest: dict[str, Any],
+    *,
+    anchor: TrustAnchor | Any,
+    now: datetime | None = None,
+    revoked: set[str] | None = None,
+    max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    check_expiry: bool = True,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    service_id = manifest.get("service_id") if isinstance(manifest, dict) else None
+    try:
+        result = _verify_tool_manifest(
+            manifest, anchor=anchor, now=now, revoked=revoked,
+            max_future_skew=max_future_skew, check_expiry=check_expiry,
+        )
+    except Exception as exc:
+        emit(
+            on_event, "manifest_rejected",
+            code=getattr(exc, "code", "error"), message=str(exc), service_id=service_id,
+        )
+        raise
+    emit(
+        on_event, "manifest_verified",
+        service_id=result.get("service_id"),
+        tools=[entry["name"] for entry in result.get("tools", [])],
+    )
+    return result
+
+
+def _verify_tool_manifest(
     manifest: dict[str, Any],
     *,
     anchor: TrustAnchor | Any,
@@ -379,6 +421,7 @@ def verify_published_tool_list(
             code_sha256=entry["code_sha256"],
             bytecode_sha256=entry["bytecode_sha256"],
             consts_sha256=entry["consts_sha256"],
+            runtime=entry.get("runtime"),
         )
         if not same_digest(digest, entry["binding_digest"]):
             raise ToolPoisoned("tool list does not match the signed manifest binding digest")
@@ -399,6 +442,7 @@ def _same_published_entry(
         and same_digest(left["code_sha256"], right["code_sha256"])
         and same_digest(left["bytecode_sha256"], right["bytecode_sha256"])
         and same_digest(left["consts_sha256"], right["consts_sha256"])
+        and left.get("runtime") == right.get("runtime")
     )
 
 
@@ -467,6 +511,7 @@ def _tools_from_registry(
                 "code_sha256": material["code_sha256"],
                 "bytecode_sha256": material["bytecode_sha256"],
                 "consts_sha256": material["consts_sha256"],
+                "runtime": material["runtime"],
             }
         )
     return entries
@@ -478,8 +523,11 @@ def _verified_tools(tools: object, capcert: dict[str, Any]) -> list[dict[str, An
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in tools:
-        if not isinstance(item, dict) or set(item) != _TOOL_FIELDS:
+        if not isinstance(item, dict) or set(item) not in (_TOOL_FIELDS, _TOOL_FIELDS_WITH_RUNTIME):
             raise Malformed("tool manifest entry has unknown fields")
+        runtime = item.get("runtime")
+        if "runtime" in item and (not isinstance(runtime, str) or not runtime):
+            raise Malformed("tool manifest runtime must be a non-empty string")
         name = item.get("name")
         description = item.get("description")
         schema = item.get("input_schema")
@@ -501,6 +549,7 @@ def _verified_tools(tools: object, capcert: dict[str, Any]) -> list[dict[str, An
             code_sha256=item.get("code_sha256"),
             bytecode_sha256=item.get("bytecode_sha256"),
             consts_sha256=item.get("consts_sha256"),
+            runtime=runtime,
         )
         claimed = item.get("binding_digest")
         pinned = capcert["tool_digests"].get(name)

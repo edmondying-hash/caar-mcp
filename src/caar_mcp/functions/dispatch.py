@@ -28,6 +28,7 @@ from caar_mcp.capcert import (
     server_capcerts_for_call,
     verify_capcert,
 )
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     ArtifactUnknown,
     CaarError,
@@ -44,7 +45,8 @@ from caar_mcp.functions.manifest import (
     sign_tool_manifest,
     verify_tool_manifest,
 )
-from caar_mcp.functions.registry import FunctionRegistry
+from caar_mcp.functions.registry import FunctionRegistry, RegisteredFunction
+from caar_mcp.functions.schema import ArgumentValidator, validate_arguments
 from caar_mcp.hop import (
     CTX_FUNCTIONS,
     DEFAULT_FUTURE_SKEW,
@@ -305,9 +307,13 @@ class FunctionVerifier:
         revoked: set[str] | None = None,
         server_backing_capcerts: list[dict[str, Any]] | None = None,
         artifact_cache: ArtifactCache | None = None,
+        argument_validator: ArgumentValidator | None = None,
+        on_event: EventCallback | None = None,
     ) -> None:
         if not isinstance(registry, FunctionRegistry):
             raise Malformed("registry must be a FunctionRegistry")
+        if argument_validator is not None and not callable(argument_validator):
+            raise Malformed("argument_validator must be callable")
         coerce_registry(anchor)
         as_signer(server_private_key)
         self.registry = registry
@@ -321,6 +327,8 @@ class FunctionVerifier:
         self._max_future_skew = max_future_skew
         self._freshness_window = freshness_window
         self._revoked = revoked
+        self._argument_validator: ArgumentValidator = argument_validator or validate_arguments
+        self._on_event = on_event
         self._published_manifest: dict[str, Any] | None = None
         self._published_manifest_service_id: str | None = None
         self._published_manifest_ttl: timedelta = DEFAULT_MANIFEST_TTL
@@ -337,13 +345,9 @@ class FunctionVerifier:
             raise CapCertKeyMismatch("server signing key is not the CapCert subject")
         self._server_subject_id = server["subject_id"]
 
-    def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Verify ``request`` and call the function. Failures raise ``CaarError``.
-
-        The nonce is recorded when the hop verifies. A later refusal (poisoned
-        code, missing scope) has already consumed that nonce. The function does
-        not run.
-        """
+    def _prepare(
+        self, request: dict[str, Any]
+    ) -> tuple[VerifiedHop, dict[str, Any], RegisteredFunction, inspect.BoundArguments, datetime]:
         name, arguments, hop, present = _request_parts(request)
         now = self._now()
         verified = verify_hop(
@@ -359,6 +363,7 @@ class FunctionVerifier:
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
             revoked=self._revoked,
+            on_event=self._on_event,
         )
         if name != verified.tool_name:
             raise ScopeViolation("function name does not match the signed hop")
@@ -373,12 +378,21 @@ class FunctionVerifier:
         # Every presented server CapCert must authorize the live function.
         enforced = [self._enforce(server, verified, now) for server in server_certs]
         server = server_certs[0]
-        fn = enforced[0]
+        spec = enforced[0]
+        self._argument_validator(arguments, spec.parameters)
         try:
-            bound = inspect.signature(fn).bind(**arguments)
+            bound = inspect.signature(spec.fn).bind(**arguments)
         except TypeError as exc:
             raise Malformed(f"arguments do not match function signature: {exc}") from exc
-        value = fn(*bound.args, **bound.kwargs)
+        return verified, server, spec, bound, now
+
+    def _response(
+        self,
+        verified: VerifiedHop,
+        server: dict[str, Any],
+        now: datetime,
+        value: Any,
+    ) -> dict[str, Any]:
         wire = function_result_wire(value, is_error=False)
         receipt = sign_receipt(
             private_key=self._server_private_key,
@@ -399,7 +413,35 @@ class FunctionVerifier:
         }
         if self.server_backing_capcerts:
             response["server_backing_capcerts"] = self.server_backing_capcerts
+        emit(self._on_event, "function_call_ok", tool=verified.tool_name, jti=verified.jti)
         return response
+
+    def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Verify ``request`` and call a synchronous function.
+
+        Failures raise ``CaarError``. The nonce is recorded when the hop
+        verifies. A later refusal (poisoned code, missing scope, invalid
+        arguments) has already consumed that nonce and the function does not
+        run. Async functions need :meth:`dispatch_async`.
+        """
+        verified, server, spec, bound, now = self._prepare(request)
+        if inspect.iscoroutinefunction(spec.fn):
+            raise Malformed("async function requires dispatch_async")
+        value = spec.fn(*bound.args, **bound.kwargs)
+        if inspect.isawaitable(value):
+            close = getattr(value, "close", None)
+            if callable(close):
+                close()
+            raise Malformed("async function requires dispatch_async")
+        return self._response(verified, server, now, value)
+
+    async def dispatch_async(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Verify ``request`` and await the function (sync or async)."""
+        verified, server, spec, bound, now = self._prepare(request)
+        value = spec.fn(*bound.args, **bound.kwargs)
+        if inspect.isawaitable(value):
+            value = await value
+        return self._response(verified, server, now, value)
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Remote-boundary form of :meth:`dispatch`. Always returns a dict.
@@ -413,15 +455,16 @@ class FunctionVerifier:
                 raise Malformed("function request must be an object")
             return self.dispatch(request)
         except CaarError as exc:
-            refused: dict[str, Any] = {
-                "v": FUNCTIONS_VERSION,
-                "ok": False,
-                "caar_code": exc.code,
-                "message": str(exc),
-            }
-            if isinstance(exc, ArtifactUnknown):
-                refused["missing"] = list(exc.missing)
-            return refused
+            return _refused_response(exc)
+
+    async def handle_request_async(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Async remote-boundary form of :meth:`dispatch_async`."""
+        try:
+            if not isinstance(request, dict):
+                raise Malformed("function request must be an object")
+            return await self.dispatch_async(request)
+        except CaarError as exc:
+            return _refused_response(exc)
 
     def publish_manifest(
         self,
@@ -441,6 +484,7 @@ class FunctionVerifier:
             now,
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
+            on_event=self._on_event,
         )
         manifest = sign_tool_manifest(
             private_key=self._server_private_key,
@@ -507,7 +551,9 @@ class FunctionVerifier:
                 ttl=self._published_manifest_ttl,
             )
 
-    def _enforce(self, server: dict[str, Any], hop: VerifiedHop, now: datetime) -> Callable[..., Any]:
+    def _enforce(
+        self, server: dict[str, Any], hop: VerifiedHop, now: datetime
+    ) -> RegisteredFunction:
         spec = self.registry.get(hop.tool_name)
         if not set(spec.scopes) <= set(hop.scopes):
             raise ScopeViolation("hop is missing a scope this function requires")
@@ -534,6 +580,7 @@ class FunctionVerifier:
                 revoked=self._revoked,
                 max_future_skew=self._max_future_skew,
                 check_expiry=False,
+                on_event=self._on_event,
             )
             published = published_binding_digest(manifest, hop.tool_name)
             if not same_digest(published, live):
@@ -543,7 +590,19 @@ class FunctionVerifier:
             raise ToolPoisoned("live function does not match the server CapCert binding digest")
         if not same_sha256(hop.tool_digest, live):
             raise ToolPoisoned("hop tool_digest does not match the live function")
-        return fn
+        return spec
+
+
+def _refused_response(exc: CaarError) -> dict[str, Any]:
+    refused: dict[str, Any] = {
+        "v": FUNCTIONS_VERSION,
+        "ok": False,
+        "caar_code": exc.code,
+        "message": str(exc),
+    }
+    if isinstance(exc, ArtifactUnknown):
+        refused["missing"] = list(exc.missing)
+    return refused
 
 
 def _request_parts(request: object) -> tuple[str, dict[str, Any], str, dict[str, Any] | None]:

@@ -26,6 +26,7 @@ from caar_mcp.anchor import (
     require_one_subject,
 )
 from caar_mcp.canonical import canonicalize
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     AnchorNotAccepted,
     CapCertEpochMismatch,
@@ -34,6 +35,8 @@ from caar_mcp.errors import (
     CapCertNotYetValid,
     CapCertRevoked,
     Malformed,
+    RevocationExpired,
+    RevocationNotYetValid,
     RoleViolation,
     UnknownKeyId,
 )
@@ -120,12 +123,20 @@ class TrustAnchor:
     epoch: int
     key_id: str | None = None
     keys: tuple[TrustAnchorKey, ...] = ()
+    #: Number of earlier epochs still accepted during a rollover (``epoch - grace`` .. ``epoch``).
+    epoch_grace: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.issuer_id, str) or not self.issuer_id:
             raise Malformed("issuer_id must be a non-empty string")
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
+        if (
+            isinstance(self.epoch_grace, bool)
+            or not isinstance(self.epoch_grace, int)
+            or self.epoch_grace < 0
+        ):
+            raise Malformed("epoch_grace must be a non-negative integer")
         if not is_supported_public_key(self.public_key):
             raise Malformed("trust anchor public_key must be a supported public key (Ed25519, P-256, or a PQ alg)")
         if self.key_id is not None and (not isinstance(self.key_id, str) or not self.key_id):
@@ -368,12 +379,219 @@ def _normalize_digests(digests: object, tools: list[str]) -> dict[str, str]:
     return clean
 
 
-def load_revocation_list(path: str | Path) -> set[str]:
-    """Load revoked CapCert ids from a JSON list or ``{"revoked": [...]}``."""
+REVOCATION_LIST_VERSION = "caar.revocations/v0"
+_REVOCATION_REQUIRED = frozenset({"v", "issuer_id", "issued_at", "not_after", "revoked"})
+_REVOCATION_OPTIONAL = frozenset({"alg", "issuer_key_id"})
+
+
+def _revoked_ids(revoked: object) -> list[str]:
+    if isinstance(revoked, (str, bytes)) or not isinstance(revoked, (list, tuple, set, frozenset)):
+        raise Malformed("revoked cert ids must be a list of non-empty strings")
+    ids: list[str] = []
+    for item in revoked:
+        if not isinstance(item, str) or not item:
+            raise Malformed("revoked cert ids must be non-empty strings")
+        if item in ids:
+            raise Malformed("revoked cert ids contain duplicates")
+        ids.append(item)
+    return sorted(ids)
+
+
+def sign_revocation_list(
+    *,
+    private_key: object,
+    issuer_id: str,
+    revoked: object,
+    issued_at: datetime | None = None,
+    lifetime: timedelta = timedelta(days=7),
+    not_after: datetime | None = None,
+    include_alg: bool | None = None,
+    issuer_key_id: str | None = None,
+) -> dict[str, Any]:
+    """Sign a revocation list document with the issuer key.
+
+    The returned ``caar.revocations/v0`` object carries the sorted cert ids
+    and a signature over its canonical body. Consumers verify it with
+    :func:`verify_revocation_list` before passing the ids to
+    ``verify_capcert(..., revoked=...)``.
+    """
+    signer = as_signer(private_key)
+    if not isinstance(issuer_id, str) or not issuer_id:
+        raise Malformed("revocation list issuer_id must be a non-empty string")
+    ids = _revoked_ids(revoked)
+    now = utc_now() if issued_at is None else ensure_utc(issued_at, what="issued_at")
+    end = now + lifetime if not_after is None else ensure_utc(not_after, what="not_after")
+    if end <= now:
+        raise Malformed("revocation list not_after must be after issued_at")
+    body: dict[str, Any] = {
+        "v": REVOCATION_LIST_VERSION,
+        "issuer_id": issuer_id,
+        "issued_at": format_time(now),
+        "not_after": format_time(end),
+        "revoked": ids,
+    }
+    body.update(
+        signature_claims(
+            signer,
+            include_alg=include_alg,
+            key_id=issuer_key_id,
+            key_id_field="issuer_key_id",
+        )
+    )
+    signed = dict(body)
+    signed["signature"] = sign_bytes(signer, canonicalize(body))
+    return signed
+
+
+async def sign_revocation_list_async(
+    *,
+    private_key: object,
+    issuer_id: str,
+    revoked: object,
+    issued_at: datetime | None = None,
+    lifetime: timedelta = timedelta(days=7),
+    not_after: datetime | None = None,
+    include_alg: bool | None = None,
+    issuer_key_id: str | None = None,
+) -> dict[str, Any]:
+    """Async :func:`sign_revocation_list`. The signer may implement ``sign_async``."""
+    signer = as_signer(private_key)
+    if not isinstance(issuer_id, str) or not issuer_id:
+        raise Malformed("revocation list issuer_id must be a non-empty string")
+    ids = _revoked_ids(revoked)
+    now = utc_now() if issued_at is None else ensure_utc(issued_at, what="issued_at")
+    end = now + lifetime if not_after is None else ensure_utc(not_after, what="not_after")
+    if end <= now:
+        raise Malformed("revocation list not_after must be after issued_at")
+    body: dict[str, Any] = {
+        "v": REVOCATION_LIST_VERSION,
+        "issuer_id": issuer_id,
+        "issued_at": format_time(now),
+        "not_after": format_time(end),
+        "revoked": ids,
+    }
+    body.update(
+        signature_claims(
+            signer,
+            include_alg=include_alg,
+            key_id=issuer_key_id,
+            key_id_field="issuer_key_id",
+        )
+    )
+    signed = dict(body)
+    signed["signature"] = await sign_bytes_async(signer, canonicalize(body))
+    return signed
+
+
+def verify_revocation_list(
+    document: dict[str, Any],
+    *,
+    anchor: TrustAnchor | None = None,
+    public_key: object | None = None,
+    issuer_id: str | None = None,
+    now: datetime | None = None,
+    max_future_skew: timedelta = timedelta(seconds=60),
+) -> set[str]:
+    """Verify a signed ``caar.revocations/v0`` document and return its cert ids.
+
+    Provide ``anchor`` (the issuer's ``TrustAnchor``) or an explicit
+    ``public_key``. If ``anchor`` is given, its issuer id must match the
+    document and its key (or a ``keys`` entry named by ``issuer_key_id``) is
+    the verification key.
+    """
+    if not isinstance(document, dict):
+        raise Malformed("revocation list must be an object")
+    signature = document.get("signature")
+    if not isinstance(signature, str):
+        raise Malformed("revocation list signature is missing")
+    body = {key: copy.deepcopy(value) for key, value in document.items() if key != "signature"}
+    if not _REVOCATION_REQUIRED <= set(body) <= (_REVOCATION_REQUIRED | _REVOCATION_OPTIONAL):
+        raise Malformed("revocation list has unknown or missing fields")
+    if body.get("v") != REVOCATION_LIST_VERSION:
+        raise Malformed("unsupported revocation list version")
+    doc_issuer = body.get("issuer_id")
+    if not isinstance(doc_issuer, str) or not doc_issuer:
+        raise Malformed("revocation list issuer_id must be a non-empty string")
+    key_id = body.get("issuer_key_id")
+    if key_id is not None and (not isinstance(key_id, str) or not key_id):
+        raise Malformed("issuer_key_id must be a non-empty string")
+    if "alg" in body and not isinstance(body["alg"], str):
+        raise Malformed("alg must be a string")
+    ids = _revoked_ids(body.get("revoked"))
+    if ids != body.get("revoked"):
+        raise Malformed("revocation list revoked ids must be sorted")
+    if anchor is not None:
+        if not isinstance(anchor, TrustAnchor):
+            raise Malformed("anchor must be a TrustAnchor")
+        if doc_issuer != anchor.issuer_id:
+            raise CapCertKeyMismatch("revocation list issuer_id does not match the trust anchor")
+        if issuer_id is not None and doc_issuer != issuer_id:
+            raise CapCertKeyMismatch("revocation list issuer_id does not match the expected issuer")
+        selected = None
+        if key_id is None:
+            selected = anchor.public_key
+        else:
+            if anchor.key_id == key_id:
+                selected = anchor.public_key
+            else:
+                selected = next((item.public_key for item in anchor.keys if item.key_id == key_id), None)
+            if selected is None:
+                # The key id is a hint; fall back to the primary anchor key and
+                # let signature verification decide.
+                selected = anchor.public_key
+        key = selected
+    elif public_key is not None:
+        if issuer_id is not None and doc_issuer != issuer_id:
+            raise CapCertKeyMismatch("revocation list issuer_id does not match the expected issuer")
+        key = public_key if is_supported_public_key(public_key) else load_public_key(str(public_key))
+    else:
+        raise Malformed("revocation list verification requires an anchor or public_key")
+    bind_algorithm(body, key)
+    verify_bytes(key, signature, canonicalize(body), kind="revocation")
+    issued_at = parse_time(body.get("issued_at"), what="issued_at")
+    not_after = parse_time(body.get("not_after"), what="not_after")
+    if not_after <= issued_at:
+        raise Malformed("revocation list not_after must be after issued_at")
+    now = utc_now() if now is None else ensure_utc(now, what="now")
+    if issued_at > now + max_future_skew:
+        raise RevocationNotYetValid("revocation list issued_at is outside the future clock skew")
+    if now >= not_after:
+        raise RevocationExpired("revocation list not_after has passed")
+    return set(ids)
+
+
+def load_revocation_list(
+    path: str | Path,
+    *,
+    anchor: TrustAnchor | None = None,
+    public_key: object | None = None,
+    issuer_id: str | None = None,
+    now: datetime | None = None,
+    max_future_skew: timedelta = timedelta(seconds=60),
+    require_signed: bool = False,
+) -> set[str]:
+    """Load revoked CapCert ids from a JSON file.
+
+    A signed ``caar.revocations/v0`` document is verified with ``anchor`` or
+    ``public_key``. A legacy unsigned list or ``{"revoked": [...]}`` object is
+    accepted only when no verification key was supplied and ``require_signed``
+    is false; prefer :func:`sign_revocation_list` for new deployments.
+    """
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise Malformed("revocation file is not readable JSON") from exc
+    if isinstance(raw, dict) and ("signature" in raw or raw.get("v") == REVOCATION_LIST_VERSION):
+        return verify_revocation_list(
+            raw,
+            anchor=anchor,
+            public_key=public_key,
+            issuer_id=issuer_id,
+            now=now,
+            max_future_skew=max_future_skew,
+        )
+    if require_signed or anchor is not None or public_key is not None:
+        raise Malformed("revocation file is not a signed revocation list")
     if isinstance(raw, dict):
         values = raw.get("revoked", raw.get("cert_ids"))
         if values is None:
@@ -385,6 +603,27 @@ def load_revocation_list(path: str | Path) -> set[str]:
     if not isinstance(values, list) or not all(isinstance(item, str) and item for item in values):
         raise Malformed("revoked cert ids must be non-empty strings")
     return set(values)
+
+
+def load_signed_revocation_list(
+    path: str | Path,
+    *,
+    anchor: TrustAnchor | None = None,
+    public_key: object | None = None,
+    issuer_id: str | None = None,
+    now: datetime | None = None,
+    max_future_skew: timedelta = timedelta(seconds=60),
+) -> set[str]:
+    """Load a signed revocation list, refusing unsigned files."""
+    return load_revocation_list(
+        path,
+        anchor=anchor,
+        public_key=public_key,
+        issuer_id=issuer_id,
+        now=now,
+        max_future_skew=max_future_skew,
+        require_signed=True,
+    )
 
 
 def cert_not_after(cert: dict[str, Any]) -> datetime:
@@ -401,7 +640,42 @@ def cert_not_after(cert: dict[str, Any]) -> datetime:
     return end
 
 
+def _epoch_in_window(epoch: int, current: int, grace: int) -> bool:
+    return current - grace <= epoch <= current
+
+
 def verify_capcert(
+    cert: dict[str, Any],
+    anchor: TrustAnchor | Any,
+    now: datetime | None = None,
+    *,
+    revoked: set[str] | None = None,
+    expected_role: str | None = None,
+    tool_name: str | None = None,
+    enforce_policy: bool = True,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    cert_id = cert.get("cert_id") if isinstance(cert, dict) else None
+    try:
+        result = _verify_capcert(
+            cert, anchor, now, revoked=revoked, expected_role=expected_role,
+            tool_name=tool_name, enforce_policy=enforce_policy,
+        )
+    except Exception as exc:
+        emit(
+            on_event, "capcert_rejected",
+            code=getattr(exc, "code", "error"), message=str(exc), cert_id=cert_id,
+        )
+        raise
+    emit(
+        on_event, "capcert_verified",
+        cert_id=result.get("cert_id"), issuer_id=result.get("issuer_id"),
+        role=result.get("role"), subject_id=result.get("subject_id"),
+    )
+    return result
+
+
+def _verify_capcert(
     cert: dict[str, Any],
     anchor: TrustAnchor | Any,
     now: datetime | None = None,
@@ -455,9 +729,12 @@ def verify_capcert(
         verify_bytes(selected, signature, canonicalize(body), kind="capcert")
         if body["issuer_id"] != backend.anchor.issuer_id:
             raise CapCertKeyMismatch("issuer_id does not match the trust anchor")
-        if body["epoch"] != backend.anchor.epoch:
+        if not _epoch_in_window(
+            body["epoch"], backend.anchor.epoch, backend.anchor.epoch_grace
+        ):
             raise CapCertEpochMismatch(
-                f"CapCert epoch {body['epoch']} does not match anchor epoch {backend.anchor.epoch}"
+                f"CapCert epoch {body['epoch']} is outside the accepted anchor epoch window "
+                f"({backend.anchor.epoch - backend.anchor.epoch_grace}..{backend.anchor.epoch})"
             )
     else:
         verification_key = backend.trust(

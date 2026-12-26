@@ -29,6 +29,7 @@ from typing import Any
 from caar_mcp.anchor import coerce_registry, require_distinct_anchors, require_one_subject
 from caar_mcp.canonical import canonicalize, digest_b64u_ok, json_digest_b64u, same_sha256, sha256_b64u, to_hop_digest
 from caar_mcp.capcert import ROLE_CALLER, TrustAnchor, cert_not_after, verify_capcert
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     AnchorNotAccepted,
     ArgsDigestMismatch,
@@ -503,6 +504,47 @@ def verify_hop(
     max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
     freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
     revoked: set[str] | None = None,
+    on_event: EventCallback | None = None,
+) -> VerifiedHop:
+    try:
+        result = _verify_hop(
+            token, anchor=anchor, nonce_cache=nonce_cache,
+            expected_audience=expected_audience, expected_ctx=expected_ctx,
+            arguments=arguments, body=body, presentation=presentation, cache=cache,
+            now=now, record_nonce=record_nonce, max_future_skew=max_future_skew,
+            freshness_window=freshness_window, revoked=revoked,
+        )
+    except Exception as exc:
+        emit(
+            on_event, "hop_rejected",
+            code=getattr(exc, "code", "error"), message=str(exc),
+            audience=expected_audience, ctx=expected_ctx,
+        )
+        raise
+    emit(
+        on_event, "hop_verified",
+        tool=result.tool_name, jti=result.jti, audience=result.audience,
+        ctx=result.ctx, args_digest=result.args_digest,
+    )
+    return result
+
+
+def _verify_hop(
+    token: str,
+    *,
+    anchor: TrustAnchor | Any,
+    nonce_cache: NonceStore,
+    expected_audience: str,
+    expected_ctx: str,
+    arguments: dict[str, Any] | None = None,
+    body: bytes | None = None,
+    presentation: dict[str, Any] | Presentation | None = None,
+    cache: ArtifactCache | None = None,
+    now: datetime | None = None,
+    record_nonce: bool = True,
+    max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+    revoked: set[str] | None = None,
 ) -> VerifiedHop:
     """Verify a v1 hop token and bind it to this request.
 
@@ -529,6 +571,47 @@ def verify_hop(
 
 
 async def verify_hop_async(
+    token: str,
+    *,
+    anchor: TrustAnchor | Any,
+    nonce_store: AsyncNonceStore,
+    expected_audience: str,
+    expected_ctx: str,
+    arguments: dict[str, Any] | None = None,
+    body: bytes | None = None,
+    presentation: dict[str, Any] | Presentation | None = None,
+    cache: ArtifactCache | None = None,
+    now: datetime | None = None,
+    record_nonce: bool = True,
+    max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    freshness_window: timedelta = DEFAULT_FRESHNESS_WINDOW,
+    revoked: set[str] | None = None,
+    on_event: EventCallback | None = None,
+) -> VerifiedHop:
+    try:
+        result = await _verify_hop_async(
+            token, anchor=anchor, nonce_store=nonce_store,
+            expected_audience=expected_audience, expected_ctx=expected_ctx,
+            arguments=arguments, body=body, presentation=presentation, cache=cache,
+            now=now, record_nonce=record_nonce, max_future_skew=max_future_skew,
+            freshness_window=freshness_window, revoked=revoked,
+        )
+    except Exception as exc:
+        emit(
+            on_event, "hop_rejected",
+            code=getattr(exc, "code", "error"), message=str(exc),
+            audience=expected_audience, ctx=expected_ctx,
+        )
+        raise
+    emit(
+        on_event, "hop_verified",
+        tool=result.tool_name, jti=result.jti, audience=result.audience,
+        ctx=result.ctx, args_digest=result.args_digest,
+    )
+    return result
+
+
+async def _verify_hop_async(
     token: str,
     *,
     anchor: TrustAnchor | Any,

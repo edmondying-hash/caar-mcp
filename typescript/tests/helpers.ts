@@ -94,8 +94,9 @@ export class McpHarness {
   readonly nonceCache = new NonceCache();
   readonly clientMw: CaarClientMiddleware;
 
-  constructor() {
+  constructor(options: { allowedTools?: string[]; onEvent?: (event: Record<string, unknown>) => void } = {}) {
     resetCalls();
+    const allowedTools = options.allowedTools ?? ["ledger_balance"];
     this.anchor = new TrustAnchor("caar-root", publicKeyOf(this.issuerKey), 1);
     this.server = new Server(
       { name: "ledger-demo", version: "0.4.0" },
@@ -119,9 +120,9 @@ export class McpHarness {
       epoch: 1,
       notBefore,
       expiresAt,
-      allowedTools: ["ledger_balance"],
+      allowedTools,
       allowedScopes: ["ledger.read"],
-      toolDigests: { ledger_balance: this.digest },
+      toolDigests: allowedTools.length === 0 ? {} : { ledger_balance: this.digest },
       role: ROLE_SERVER,
     });
     this.clientCert = issueCapcert({
@@ -143,6 +144,7 @@ export class McpHarness {
       serverCapcert: this.serverCert,
       nonceCache: this.nonceCache,
       now: this.clock.now,
+      onEvent: options.onEvent ?? null,
     });
     this.clientMw = new CaarClientMiddleware({
       privateKey: this.clientKey,
@@ -150,6 +152,7 @@ export class McpHarness {
       anchor: this.anchor,
       serverCapcert: this.serverCert,
       now: this.clock.now,
+      onEvent: options.onEvent ?? null,
     });
   }
 

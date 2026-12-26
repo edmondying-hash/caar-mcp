@@ -1084,25 +1084,24 @@ def test_private_key_file_created_with_0600_mode(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. async def rejected; mismatched arguments caught as malformed
+# 9. async def attested like any other callable; mismatched arguments malformed
 # ---------------------------------------------------------------------------
 
 
-def test_async_function_registration_rejected() -> None:
+def test_async_function_is_registered_and_bound() -> None:
     registry = FunctionRegistry()
 
     async def async_balance(account: str) -> str:
         """Async tool."""
         return account
 
-    with pytest.raises(Malformed) as raised:
-        registry.attested_function(
-            "ledger.read",
-            name="async_balance",
-            description="Async tool.",
-            parameters=SCHEMA,
-        )(async_balance)
-    assert raised.value.code == "malformed"
+    registry.attested_function(
+        "ledger.read",
+        name="async_balance",
+        description="Async tool.",
+        parameters=SCHEMA,
+    )(async_balance)
+    assert len(registry.digest("async_balance")) == 64
 
 
 def test_mismatched_arguments_return_malformed_not_500() -> None:

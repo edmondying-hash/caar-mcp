@@ -19,12 +19,20 @@ Together they are one digest. Changing the description, the schema, the source,
 the bytecode, the symbol/variable tables, default arguments, nested code, or a
 closure binding changes that digest. This is not a measured boot or a TEE
 attestation of the interpreter.
+
+The binding document also carries ``runtime`` (for example ``cpython-3.12``).
+CPython bytecode changes between minor versions, so a binding pin is
+intentionally scoped to the interpreter line that produced it. Re-issue the
+CapCert when upgrading Python across minor versions; the manifest carries the
+same ``runtime`` field so a gateway can verify the commitment without running
+that interpreter.
 """
 
 from __future__ import annotations
 
 import inspect
 import json
+import sys
 from collections.abc import Callable
 from types import CellType, CodeType, FunctionType
 from typing import Any
@@ -33,6 +41,8 @@ from caar_mcp.canonical import canonicalize, sha256_hex
 from caar_mcp.errors import Malformed
 
 BINDING_VERSION = "caar.tool-binding/v0"
+#: Interpreter line that scopes bytecode commitments (for example ``cpython-3.12``).
+BINDING_RUNTIME = f"{sys.implementation.name}-{sys.version_info.major}.{sys.version_info.minor}"
 
 
 def _require_function(fn: Callable[..., Any]) -> CodeType:
@@ -200,6 +210,7 @@ def tool_binding_material(
         raise Malformed("tool source is not available to bind") from exc
     return {
         "v": BINDING_VERSION,
+        "runtime": BINDING_RUNTIME,
         "name": name,
         "description": description,
         "input_schema": input_schema,

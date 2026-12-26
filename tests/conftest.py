@@ -73,7 +73,7 @@ def reset_calls() -> None:
 
 
 class Harness:
-    def __init__(self) -> None:
+    def __init__(self, allowed_tools: list[str] | None = None, on_event=None) -> None:
         reset_calls()
         self.clock = Clock()
         self.issuer_key = generate_private_key()
@@ -93,9 +93,9 @@ class Harness:
             epoch=1,
             not_before=not_before,
             expires_at=expires_at,
-            allowed_tools=["ledger_balance"],
+            allowed_tools=["ledger_balance"] if allowed_tools is None else allowed_tools,
             allowed_scopes=["ledger.read"],
-            tool_digests={"ledger_balance": self.digest},
+            tool_digests={} if allowed_tools == [] else {"ledger_balance": self.digest},
             role=ROLE_SERVER,
         )
         self.client_cert = issue_capcert(
@@ -119,6 +119,7 @@ class Harness:
                 server_capcert=self.server_cert,
                 nonce_cache=self.nonce_cache,
                 now=self.clock,
+                on_event=on_event,
             )
         )
         self.client_mw = CaarClientMiddleware(
@@ -127,6 +128,7 @@ class Harness:
             anchor=self.anchor,
             server_capcert=self.server_cert,
             now=self.clock,
+            on_event=on_event,
         )
 
     def calls(self) -> dict[str, int]:

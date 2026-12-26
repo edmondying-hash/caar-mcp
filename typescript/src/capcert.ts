@@ -23,6 +23,7 @@ import {
 } from "./anchor.js";
 import { digestHexOk } from "./binding.js";
 import { canonicalize } from "./canonical.js";
+import { type EventCallback, emit } from "./events.js";
 import {
   AnchorNotAccepted,
   CapCertEpochMismatch,
@@ -31,6 +32,8 @@ import {
   CapCertNotYetValid,
   CapCertRevoked,
   Malformed,
+  RevocationExpired,
+  RevocationNotYetValid,
   RoleViolation,
 } from "./errors.js";
 import {
@@ -302,13 +305,253 @@ function capcertBody(
   return signedBody;
 }
 
-/** Load revoked CapCert ids from a JSON list or `{"revoked": [...]}`. */
-export function loadRevocationList(filePath: string): Set<string> {
+export const REVOCATION_LIST_VERSION = "caar.revocations/v0" as const;
+const REVOCATION_REQUIRED = new Set(["v", "issuer_id", "issued_at", "not_after", "revoked"]);
+const REVOCATION_OPTIONAL = new Set(["alg", "issuer_key_id"]);
+const DEFAULT_REVOCATION_FUTURE_SKEW_MS = 60 * 1000;
+
+export interface SignedRevocationList {
+  v: typeof REVOCATION_LIST_VERSION;
+  issuer_id: string;
+  issued_at: string;
+  not_after: string;
+  revoked: string[];
+  alg?: string;
+  issuer_key_id?: string;
+  signature: string;
+}
+
+function revokedIds(revoked: unknown): string[] {
+  if (!Array.isArray(revoked)) {
+    throw new Malformed("revoked cert ids must be a list of non-empty strings");
+  }
+  const seen = new Set<string>();
+  for (const item of revoked) {
+    if (typeof item !== "string" || !item) {
+      throw new Malformed("revoked cert ids must be non-empty strings");
+    }
+    if (seen.has(item)) {
+      throw new Malformed("revoked cert ids contain duplicates");
+    }
+    seen.add(item);
+  }
+  return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export interface SignRevocationListOptions {
+  privateKey: PrivateKeyLike | SyncSigner;
+  issuerId: string;
+  revoked: readonly string[];
+  issuedAt?: Date | null;
+  lifetimeMs?: number;
+  notAfter?: Date | null;
+  includeAlg?: boolean | null;
+  issuerKeyId?: string | null;
+}
+
+function revocationBody(options: SignRevocationListOptions): Omit<SignedRevocationList, "signature"> {
+  const {
+    issuerId,
+    revoked,
+    issuedAt = null,
+    lifetimeMs = 7 * 24 * 60 * 60 * 1000,
+    notAfter = null,
+    includeAlg = null,
+    issuerKeyId = null,
+  } = options;
+  if (typeof issuerId !== "string" || !issuerId) {
+    throw new Malformed("revocation list issuer_id must be a non-empty string");
+  }
+  if (!Number.isFinite(lifetimeMs) || lifetimeMs <= 0) {
+    throw new Malformed("revocation list lifetime must be positive");
+  }
+  const ids = revokedIds(revoked);
+  const now = issuedAt === null ? utcNow() : ensureUtc(issuedAt, "issued_at");
+  const end = notAfter === null ? new Date(now.getTime() + lifetimeMs) : ensureUtc(notAfter, "not_after");
+  if (end.getTime() <= now.getTime()) {
+    throw new Malformed("revocation list not_after must be after issued_at");
+  }
+  return {
+    v: REVOCATION_LIST_VERSION,
+    issuer_id: issuerId,
+    issued_at: formatTime(now),
+    not_after: formatTime(end),
+    revoked: ids,
+    ...signatureClaims(asSigner(options.privateKey as PrivateKeyLike | Signer), {
+      includeAlg,
+      keyId: issuerKeyId,
+      keyIdField: "issuer_key_id",
+    }),
+  };
+}
+
+/** Sign a revocation list document with the issuer key. */
+export function signRevocationList(options: SignRevocationListOptions): SignedRevocationList {
+  const body = revocationBody(options);
+  return {
+    ...body,
+    signature: signEncodedSync(asSyncSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+/** Async `signRevocationList`; the signer may be a remote (KMS) `Signer`. */
+export async function signRevocationListAsync(
+  options: Omit<SignRevocationListOptions, "privateKey"> & { privateKey: PrivateKeyLike | Signer },
+): Promise<SignedRevocationList> {
+  const body = revocationBody(options as SignRevocationListOptions);
+  return {
+    ...body,
+    signature: await signEncodedAsync(asSigner(options.privateKey), canonicalize(body)),
+  };
+}
+
+export interface VerifyRevocationListOptions {
+  anchor?: TrustAnchor | null;
+  publicKey?: unknown;
+  issuerId?: string | null;
+  now?: Date | null;
+  maxFutureSkewMs?: number;
+}
+
+/** Verify a signed `caar.revocations/v0` document and return its cert ids. */
+export function verifyRevocationList(
+  document: unknown,
+  options: VerifyRevocationListOptions = {},
+): Set<string> {
+  const {
+    anchor = null,
+    publicKey = null,
+    issuerId = null,
+    now = null,
+    maxFutureSkewMs = DEFAULT_REVOCATION_FUTURE_SKEW_MS,
+  } = options;
+  if (!isPlainObject(document)) {
+    throw new Malformed("revocation list must be an object");
+  }
+  const signature = document.signature;
+  if (typeof signature !== "string") {
+    throw new Malformed("revocation list signature is missing");
+  }
+  const body: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(document)) {
+    if (key !== "signature") {
+      body[key] = structuredClone(value);
+    }
+  }
+  const keys = Object.keys(body);
+  if (
+    !keys.every((key) => REVOCATION_REQUIRED.has(key) || REVOCATION_OPTIONAL.has(key)) ||
+    ![...REVOCATION_REQUIRED].every((key) => keys.includes(key))
+  ) {
+    throw new Malformed("revocation list has unknown or missing fields");
+  }
+  if (body.v !== REVOCATION_LIST_VERSION) {
+    throw new Malformed("unsupported revocation list version");
+  }
+  const docIssuer = body.issuer_id;
+  if (typeof docIssuer !== "string" || !docIssuer) {
+    throw new Malformed("revocation list issuer_id must be a non-empty string");
+  }
+  const keyId = body.issuer_key_id;
+  if (keyId !== undefined && (typeof keyId !== "string" || !keyId)) {
+    throw new Malformed("issuer_key_id must be a non-empty string");
+  }
+  if (body.alg !== undefined && typeof body.alg !== "string") {
+    throw new Malformed("alg must be a string");
+  }
+  const ids = revokedIds(body.revoked);
+  if (!Array.isArray(body.revoked) || body.revoked.length !== ids.length || body.revoked.some((v, i) => v !== ids[i])) {
+    throw new Malformed("revocation list revoked ids must be sorted");
+  }
+  if (anchor !== null) {
+    if (!(anchor instanceof TrustAnchor)) {
+      throw new Malformed("anchor must be a TrustAnchor");
+    }
+    if (docIssuer !== anchor.issuerId) {
+      throw new CapCertKeyMismatch("revocation list issuer_id does not match the trust anchor");
+    }
+    if (issuerId !== null && docIssuer !== issuerId) {
+      throw new CapCertKeyMismatch("revocation list issuer_id does not match the expected issuer");
+    }
+    let selected: TrustAnchorKey | null = null;
+    if (keyId === undefined) {
+      return verifyWithKey(body, signature, anchor.publicKey, now, maxFutureSkewMs, ids);
+    }
+    if (anchor.keyId === keyId) {
+      return verifyWithKey(body, signature, anchor.publicKey, now, maxFutureSkewMs, ids);
+    }
+    for (const item of anchor.keys) {
+      if (item.keyId === keyId) {
+        selected = item;
+        break;
+      }
+    }
+    if (selected === null) {
+      // The key id is a hint; fall back to the primary anchor key and let
+      // signature verification decide.
+      return verifyWithKey(body, signature, anchor.publicKey, now, maxFutureSkewMs, ids);
+    }
+    return verifyWithKey(body, signature, selected.publicKey, now, maxFutureSkewMs, ids);
+  }
+  if (publicKey !== null) {
+    if (issuerId !== null && docIssuer !== issuerId) {
+      throw new CapCertKeyMismatch("revocation list issuer_id does not match the expected issuer");
+    }
+    const key =
+      typeof publicKey === "string"
+        ? loadPublicKey(publicKey)
+        : (publicKey as ReturnType<typeof loadPublicKey>);
+    return verifyWithKey(body, signature, key, now, maxFutureSkewMs, ids);
+  }
+  throw new Malformed("revocation list verification requires an anchor or publicKey");
+}
+
+function verifyWithKey(
+  body: Record<string, unknown>,
+  signature: string,
+  key: ReturnType<typeof loadPublicKey>,
+  now: Date | null,
+  maxFutureSkewMs: number,
+  ids: string[],
+): Set<string> {
+  bindAlgorithm(body, key);
+  verifyBytes(key, signature, canonicalize(body), "revocation");
+  const issuedAt = parseTime(body.issued_at, "issued_at");
+  const notAfter = parseTime(body.not_after, "not_after");
+  if (notAfter.getTime() <= issuedAt.getTime()) {
+    throw new Malformed("revocation list not_after must be after issued_at");
+  }
+  const nowDate = now === null ? utcNow() : ensureUtc(now, "now");
+  if (issuedAt.getTime() > nowDate.getTime() + maxFutureSkewMs) {
+    throw new RevocationNotYetValid("revocation list issued_at is outside the future clock skew");
+  }
+  if (nowDate.getTime() >= notAfter.getTime()) {
+    throw new RevocationExpired("revocation list not_after has passed");
+  }
+  return new Set(ids);
+}
+
+export interface LoadRevocationListOptions extends VerifyRevocationListOptions {
+  requireSigned?: boolean;
+}
+
+/** Load revoked CapCert ids from a JSON file; signed documents are verified. */
+export function loadRevocationList(
+  filePath: string,
+  options: LoadRevocationListOptions = {},
+): Set<string> {
+  const { anchor = null, publicKey = null, issuerId = null, now = null, maxFutureSkewMs, requireSigned = false } = options;
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(filePath, "utf-8"));
   } catch {
     throw new Malformed("revocation file is not readable JSON");
+  }
+  if (isPlainObject(raw) && ("signature" in raw || raw.v === REVOCATION_LIST_VERSION)) {
+    return verifyRevocationList(raw, { anchor, publicKey, issuerId, now, maxFutureSkewMs });
+  }
+  if (requireSigned || anchor !== null || publicKey !== null) {
+    throw new Malformed("revocation file is not a signed revocation list");
   }
   let values: unknown;
   if (isPlainObject(raw)) {
@@ -325,6 +568,14 @@ export function loadRevocationList(filePath: string): Set<string> {
     throw new Malformed("revoked cert ids must be non-empty strings");
   }
   return new Set(values);
+}
+
+/** Load a signed revocation list, refusing unsigned files. */
+export function loadSignedRevocationList(
+  filePath: string,
+  options: VerifyRevocationListOptions = {},
+): Set<string> {
+  return loadRevocationList(filePath, { ...options, requireSigned: true });
 }
 
 /** Signed end of a CapCert. `not_after` wins; `expires_at` must match it. */
@@ -350,6 +601,7 @@ export interface VerifyCapCertOptions {
   expectedRole?: CapCertRole | null;
   toolName?: string | null;
   enforcePolicy?: boolean;
+  onEvent?: EventCallback | null;
 }
 
 /**
@@ -362,7 +614,7 @@ export interface VerifyCapCertOptions {
  * certificate. Hop and server call paths check that every required anchor
  * was presented.
  */
-export function verifyCapcert(
+function verifyCapcertInternal(
   cert: unknown,
   anchor: unknown,
   options: VerifyCapCertOptions = {},
@@ -413,9 +665,16 @@ export function verifyCapcert(
     if (body.issuer_id !== backend.anchor.issuerId) {
       throw new CapCertKeyMismatch("issuer_id does not match the trust anchor");
     }
-    if (body.epoch !== backend.anchor.epoch) {
+    const certEpoch = body.epoch;
+    if (
+      typeof certEpoch !== "number" ||
+      !Number.isInteger(certEpoch) ||
+      certEpoch > backend.anchor.epoch ||
+      certEpoch < backend.anchor.epoch - backend.anchor.epochGrace
+    ) {
       throw new CapCertEpochMismatch(
-        `CapCert epoch ${String(body.epoch)} does not match anchor epoch ${backend.anchor.epoch}`,
+        `CapCert epoch ${String(body.epoch)} is outside the accepted anchor epoch window ` +
+          `(${backend.anchor.epoch - backend.anchor.epochGrace}..${backend.anchor.epoch})`,
       );
     }
   } else {
@@ -611,4 +870,31 @@ export function serverCapcertsForCall(
 export function defaultWindow(now: Date, ttlMs: number = 60 * 60 * 1000): [Date, Date] {
   const base = ensureUtc(now, "now");
   return [new Date(base.getTime() - 1000), new Date(base.getTime() + ttlMs)];
+}
+
+/** Verify `cert` under `anchor`; emits optional `onEvent` verification events. */
+export function verifyCapcert(
+  cert: unknown,
+  anchor: unknown,
+  options: VerifyCapCertOptions = {},
+): CapCert {
+  const { onEvent = null, ...rest } = options;
+  const certId = isPlainObject(cert) ? cert.cert_id : null;
+  try {
+    const result = verifyCapcertInternal(cert, anchor, rest);
+    emit(onEvent, "capcert_verified", {
+      cert_id: result.cert_id,
+      issuer_id: result.issuer_id,
+      role: result.role,
+      subject_id: result.subject_id,
+    });
+    return result;
+  } catch (err) {
+    emit(onEvent, "capcert_rejected", {
+      code: (err as { code?: string }).code ?? "error",
+      message: err instanceof Error ? err.message : String(err),
+      cert_id: certId,
+    });
+    throw err;
+  }
 }

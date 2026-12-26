@@ -167,6 +167,7 @@ def test_gateway_accepts_a_list_that_matches_the_manifest(fmt: str) -> None:
         code_sha256=entry["code_sha256"],
         bytecode_sha256=entry["bytecode_sha256"],
         consts_sha256=entry["consts_sha256"],
+        runtime=entry["runtime"],
     )
     assert service.manifest["service_id"] == "ledger-server"
     assert defs[0]
@@ -362,6 +363,7 @@ def test_manifest_cannot_pair_a_poisoned_description_with_the_issuer_pin() -> No
         code_sha256=entry["code_sha256"],
         bytecode_sha256=entry["bytecode_sha256"],
         consts_sha256=entry["consts_sha256"],
+        runtime=entry["runtime"],
     )
     lied = resign(lied, service.server_key, "signature")
     defs = service.registry.export(format="openai")

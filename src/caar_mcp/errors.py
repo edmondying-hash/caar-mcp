@@ -126,6 +126,24 @@ class UnknownTool(CaarError):
     code = "unknown_tool"
 
 
+class RevocationSignatureInvalid(CaarError):
+    """Revocation list signature did not verify under the pinned issuer key."""
+
+    code = "revocation_signature_invalid"
+
+
+class RevocationExpired(CaarError):
+    """Revocation list ``not_after`` has passed."""
+
+    code = "revocation_expired"
+
+
+class RevocationNotYetValid(CaarError):
+    """Revocation list ``issued_at`` is outside the allowed future skew."""
+
+    code = "revocation_not_yet_valid"
+
+
 class AudienceMismatch(CaarError):
     """Hop ``audience`` does not match the verifying server."""
 

@@ -123,12 +123,14 @@ class FunctionRegistry:
         parameters: dict[str, Any],
         scopes: tuple[str, ...] | list[str],
     ) -> RegisteredFunction:
+        """Register a callable. Async functions are attested the same way;
+        invoke them with ``FunctionVerifier.dispatch_async``."""
         if not isinstance(name, str) or not name:
             raise Malformed("function name must be a non-empty string")
         if name in self._functions:
             raise Malformed(f"function {name!r} is already registered")
-        if inspect.iscoroutinefunction(fn):
-            raise Malformed("async functions are not supported by synchronous FunctionVerifier")
+        if not callable(fn):
+            raise Malformed("function handler must be callable")
         if not isinstance(description, str) or not description:
             raise Malformed("function description must be a non-empty string")
         schema = _schema(parameters)

@@ -105,6 +105,8 @@ export class TrustAnchorKey {
 export interface TrustAnchorOptions {
   keyId?: string | null;
   keys?: readonly TrustAnchorKey[];
+  /** Number of earlier epochs still accepted during a rollover (`epoch - grace` .. `epoch`). */
+  epochGrace?: number | null;
 }
 
 /** Out-of-band issuer identity. Not read from the certificate. */
@@ -112,6 +114,7 @@ export class TrustAnchor {
   readonly issuerId: string;
   readonly publicKey: PublicKeyLike;
   readonly epoch: number;
+  readonly epochGrace: number;
   readonly keyId: string | null;
   readonly keys: readonly TrustAnchorKey[];
 
@@ -129,6 +132,10 @@ export class TrustAnchor {
     }
     if (!isSupportedPublicKey(publicKey)) {
       throw new Malformed("trust anchor public_key must be an Ed25519 or P-256 public key");
+    }
+    const epochGrace = options.epochGrace ?? 0;
+    if (!Number.isInteger(epochGrace) || epochGrace < 0) {
+      throw new Malformed("epoch_grace must be a non-negative integer");
     }
     const keyId = options.keyId ?? null;
     if (keyId !== null && !keyId) {
@@ -154,6 +161,7 @@ export class TrustAnchor {
     this.issuerId = issuerId;
     this.publicKey = publicKey;
     this.epoch = epoch;
+    this.epochGrace = epochGrace;
     this.keyId = keyId;
     this.keys = Object.freeze([...keys]);
     Object.freeze(this);
@@ -214,6 +222,8 @@ export class PartyIssuerKey {
   readonly notBefore: Date | null;
   /** End of the root delegation window (exclusive). A CapCert may not outlive it. */
   readonly notAfter: Date | null;
+  /** Number of earlier epochs still accepted during a rollover. */
+  readonly epochGrace: number;
 
   constructor(
     partyId: string,
@@ -225,6 +235,7 @@ export class PartyIssuerKey {
       revoked?: boolean;
       notBefore?: Date | null;
       notAfter?: Date | null;
+      epochGrace?: number | null;
     } = {},
   ) {
     if (typeof partyId !== "string" || !partyId) {
@@ -241,6 +252,10 @@ export class PartyIssuerKey {
     if (!Number.isInteger(epoch) || epoch < 0) {
       throw new Malformed("epoch must be a non-negative integer");
     }
+    const epochGrace = options.epochGrace ?? 0;
+    if (!Number.isInteger(epochGrace) || epochGrace < 0) {
+      throw new Malformed("epoch_grace must be a non-negative integer");
+    }
     let loaded: PublicKeyLike;
     try {
       loaded = loadPublicKey(publicKey, alg);
@@ -256,6 +271,7 @@ export class PartyIssuerKey {
     this.partyId = partyId;
     this.publicKey = publicKeyB64u(loaded);
     this.epoch = epoch;
+    this.epochGrace = epochGrace;
     this.alg = alg;
     this.keyId = keyId;
     this.revoked = options.revoked ?? false;
@@ -398,9 +414,16 @@ export class TenTrustBackend implements TrustAnchorBackend {
       throw new CapCertRevoked("issuer key is revoked");
     }
     checkDelegationWindow(selected, ensureUtc(query.now, "now"), query.cert);
-    if (query.cert.epoch !== selected.epoch) {
+    const certEpoch = query.cert.epoch;
+    if (
+      typeof certEpoch !== "number" ||
+      !Number.isInteger(certEpoch) ||
+      certEpoch > selected.epoch ||
+      certEpoch < selected.epoch - selected.epochGrace
+    ) {
       throw new CapCertEpochMismatch(
-        `CapCert epoch ${String(query.cert.epoch)} does not match anchor epoch ${selected.epoch}`,
+        `CapCert epoch ${String(query.cert.epoch)} is outside the accepted anchor epoch window ` +
+          `(${selected.epoch - selected.epochGrace}..${selected.epoch})`,
       );
     }
     this.narrow(selected, query);
@@ -490,15 +513,18 @@ export class TenTrustBackend implements TrustAnchorBackend {
 }
 
 function partiesFromAnchor(anchor: TrustAnchor): PartyIssuerKey[] {
+  const epochGrace = anchor.epochGrace ?? 0;
   const primary = new PartyIssuerKey(anchor.issuerId, publicKeyB64u(anchor.publicKey), anchor.epoch, {
     alg: algorithmOfPublicKey(anchor.publicKey),
     keyId: anchor.keyId,
+    epochGrace,
   });
   const extras = anchor.keys.map(
     (item) =>
       new PartyIssuerKey(anchor.issuerId, publicKeyB64u(item.publicKey), anchor.epoch, {
         alg: algorithmOfPublicKey(item.publicKey),
         keyId: item.keyId,
+        epochGrace,
       }),
   );
   return indexParties([primary, ...extras]);
@@ -745,8 +771,9 @@ export class CachedIssuer {
   readonly issuerId: string;
   readonly publicKey: string;
   readonly epoch: number;
+  readonly epochGrace: number;
 
-  constructor(issuerId: string, publicKey: string, epoch: number) {
+  constructor(issuerId: string, publicKey: string, epoch: number, epochGrace = 0) {
     if (typeof issuerId !== "string" || !issuerId) {
       throw new Malformed("issuer_id must be a non-empty string");
     }
@@ -756,9 +783,13 @@ export class CachedIssuer {
     if (!Number.isInteger(epoch) || epoch < 0) {
       throw new Malformed("epoch must be a non-negative integer");
     }
+    if (!Number.isInteger(epochGrace) || epochGrace < 0) {
+      throw new Malformed("epoch_grace must be a non-negative integer");
+    }
     this.issuerId = issuerId;
     this.publicKey = publicKeyB64u(loadPublicKey(publicKey));
     this.epoch = epoch;
+    this.epochGrace = epochGrace;
   }
 }
 
@@ -913,9 +944,16 @@ export class CachedRegistryBackend implements TrustAnchorBackend {
     if (query.cert.issuer_id !== issuer.issuerId) {
       throw new CapCertKeyMismatch("issuer_id does not match the trust cache");
     }
-    if (query.cert.epoch !== issuer.epoch) {
+    const certEpoch = query.cert.epoch;
+    if (
+      typeof certEpoch !== "number" ||
+      !Number.isInteger(certEpoch) ||
+      certEpoch > issuer.epoch ||
+      certEpoch < issuer.epoch - issuer.epochGrace
+    ) {
       throw new CapCertEpochMismatch(
-        `CapCert epoch ${String(query.cert.epoch)} does not match anchor epoch ${issuer.epoch}`,
+        `CapCert epoch ${String(query.cert.epoch)} is outside the accepted anchor epoch window ` +
+          `(${issuer.epoch - issuer.epochGrace}..${issuer.epoch})`,
       );
     }
     const certId = query.cert.cert_id;

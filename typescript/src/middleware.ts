@@ -7,8 +7,10 @@
  * `artifact_unknown` cache miss) before the tool runs. On success it appends a
  * signed `caar.receipt/v1` and `server_capcert` under `_meta.caar`.
  *
- * Only `tools/call` is gated; `resources/read`, `prompts/get`, and `tools/list`
- * pass through unsigned (same scope as Python `caar-mcp`).
+ * `tools/call` is gated and receipted; `tools/list` carries a signed
+ * `caar.tool-manifest/v0` under `_meta.caar.manifest` so a client can pin the
+ * listing before its first call. `resources/read` and `prompts/get` pass
+ * through unsigned (same scope as Python `caar-mcp`).
  */
 
 import { KeyObject } from "node:crypto";
@@ -37,7 +39,12 @@ import {
   ReceiptInvalid,
   ScopeViolation,
   ToolPoisoned,
+  UnknownTool,
 } from "./errors.js";
+import { type EventCallback, emit } from "./events.js";
+import { FunctionRegistry } from "./functions/registry.js";
+import { type ArgumentValidator, validateArguments } from "./functions/schema.js";
+import { signToolManifest, verifyToolManifest } from "./functions/manifest.js";
 import {
   DEFAULT_FUTURE_SKEW_MS,
   DownstreamGrant,
@@ -106,7 +113,22 @@ export class AttestedTools {
 
   constructor(server: Server) {
     this.server = server;
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => this.wireList());
+  }
+
+  /** The unsigned `tools/list` wire result for the currently live tools. */
+  wireList(): {
+    tools: Array<{
+      name: string;
+      description: string;
+      inputSchema: {
+        type: "object";
+        properties?: Record<string, object>;
+        required?: string[];
+      };
+    }>;
+  } {
+    return {
       tools: [...this._tools.values()].map((tool) => ({
         name: tool.name,
         description: tool.description,
@@ -116,7 +138,27 @@ export class AttestedTools {
           required?: string[];
         },
       })),
-    }));
+    };
+  }
+
+  /** Snapshot of the live tool records, in registration order. */
+  liveTools(): LiveMcpTool[] {
+    return [...this._tools.values()];
+  }
+
+  /** A temporary registry over the live tools, for signing `tools/list`. */
+  liveRegistry(): FunctionRegistry {
+    const registry = new FunctionRegistry();
+    for (const tool of this._tools.values()) {
+      registry.register(tool.fn as (args: Record<string, unknown>) => unknown, {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        scopes: [...tool.scopes],
+        bindings: tool.bindings,
+      });
+    }
+    return registry;
   }
 
   register(options: RegisterMcpToolOptions): LiveMcpTool {
@@ -191,6 +233,10 @@ export interface CaarServerMiddlewareOptions {
   serverBackingCapcerts?: readonly CapCert[] | null;
   /** Verified CapCerts and parent hops, so a client may omit `_meta.caar.present` once seen. */
   artifactCache?: ArtifactStore;
+  /** Replaces the built-in JSON Schema argument check. It must throw on invalid arguments. */
+  argumentValidator?: ArgumentValidator | null;
+  /** Optional verification observability callback. */
+  onEvent?: EventCallback | null;
 }
 
 function toWireResult(value: unknown): WireToolResult {
@@ -303,8 +349,14 @@ export function caarServerMiddleware(
     revoked = null,
     serverBackingCapcerts = null,
     artifactCache = new ArtifactCache(),
+    argumentValidator = null,
+    onEvent = null,
   } = options;
   const backing = [...(serverBackingCapcerts ?? [])];
+  if (argumentValidator !== null && typeof argumentValidator !== "function") {
+    throw new Malformed("argumentValidator must be callable");
+  }
+  const validateArgs: ArgumentValidator = argumentValidator ?? validateArguments;
 
   const serverBody = loadCapcertSet(serverCapcert, backing, anchor, {
     now: now(),
@@ -341,6 +393,7 @@ export function caarServerMiddleware(
         maxFutureSkewMs,
         freshnessWindowMs,
         revoked,
+        onEvent,
       });
       const serverCerts = serverCapcertsForCall(serverCapcert, backing, anchor, {
         now: now(),
@@ -354,6 +407,7 @@ export function caarServerMiddleware(
       if (tool === undefined) {
         throw new Malformed("server CapCert list is empty");
       }
+      validateArgs(rawArgs, tool.parameters);
       const serverNow = serverCerts[0]!;
       const rawOutcome = await tool.fn(rawArgs);
       const wire = toWireResult(rawOutcome);
@@ -374,12 +428,14 @@ export function caarServerMiddleware(
           ...(backing.length > 0 ? { server_backing_capcerts: backing } : {}),
         },
       };
+      emit(onEvent, "tools_call_ok", { tool: verified.toolName, jti: verified.jti });
       return {
         ...wire,
         _meta: meta,
       };
     } catch (err) {
       if (err instanceof CaarError) {
+        emit(onEvent, "tools_call_rejected", { code: err.code, message: err.message });
         throw new McpError(
           ErrorCode.InvalidParams,
           `caar: ${err.code}: ${err.message}`,
@@ -391,7 +447,74 @@ export function caarServerMiddleware(
   };
 }
 
-/** Attach CAAR `tools/call` verification middleware directly onto `attested.server`. */
+/**
+ * Build a `tools/list` handler that stamps the signed `caar.tool-manifest/v0`
+ * onto `_meta.caar` when the server CapCert allows at least one tool.
+ */
+export function caarServerListHandler(
+  options: CaarServerMiddlewareOptions,
+): () => Promise<Record<string, unknown>> {
+  const {
+    anchor,
+    attested,
+    serverPrivateKey,
+    serverCapcert,
+    now = utcNow,
+    revoked = null,
+    serverBackingCapcerts = null,
+    onEvent = null,
+  } = options;
+  const backing = [...(serverBackingCapcerts ?? [])];
+  const serverBody = loadCapcertSet(serverCapcert, backing, anchor, {
+    now: now(),
+    revoked,
+    expectedRole: ROLE_SERVER,
+    applyServerPolicyToPrimary: true,
+  })[0]!;
+  if (!samePublicKey(serverBody.subject_public_key, publicKeyB64u(serverPrivateKey))) {
+    throw new ReceiptInvalid("server signing key is not the CapCert subject");
+  }
+  const serverSubjectId = serverBody.subject_id;
+  return async () => {
+    const result = attested.wireList() as Record<string, unknown>;
+    if (serverBody.allowed_tools.length === 0) {
+      return result;
+    }
+    try {
+      const manifest = signToolManifest({
+        privateKey: serverPrivateKey,
+        capcert: serverCapcert,
+        anchor,
+        registry: attested.liveRegistry(),
+        serviceId: serverSubjectId,
+        now: now(),
+        revoked,
+      });
+      const existingMeta = isPlainObject(result._meta) ? result._meta : {};
+      result._meta = {
+        ...existingMeta,
+        caar: {
+          v: META_VERSION,
+          manifest,
+          server_capcert: serverCapcert,
+          ...(backing.length > 0 ? { server_backing_capcerts: backing } : {}),
+        },
+      };
+      emit(onEvent, "tools_list_ok", { signed: true });
+      return result;
+    } catch (err) {
+      if (err instanceof CaarError) {
+        emit(onEvent, "tools_list_rejected", { code: err.code, message: err.message });
+        throw new McpError(ErrorCode.InvalidParams, `caar: ${err.code}: ${err.message}`, {
+          caar_code: err.code,
+        });
+      }
+      throw err;
+    }
+  };
+}
+
+/** Attach CAAR `tools/call` and `tools/list` middleware directly onto `attested.server`. */
 export function attachCaarServerMiddleware(options: CaarServerMiddlewareOptions): void {
   const handler = caarServerMiddleware(options);
   options.attested.server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -404,6 +527,11 @@ export function attachCaarServerMiddleware(options: CaarServerMiddlewareOptions)
     });
     return result as unknown as Record<string, unknown>;
   });
+  const listHandler = caarServerListHandler(options);
+  options.attested.server.setRequestHandler(
+    ListToolsRequestSchema,
+    async () => (await listHandler()) as never,
+  );
 }
 
 export interface CaarClientMiddlewareOptions {
@@ -419,6 +547,8 @@ export interface CaarClientMiddlewareOptions {
   serverBackingCapcerts?: readonly CapCert[] | null;
   /** Attach `_meta.caar.present` to every call (default true; it rides in the body). */
   present?: boolean;
+  /** Optional verification observability callback. */
+  onEvent?: EventCallback | null;
 }
 
 export interface BuildMetaOptions {
@@ -455,6 +585,7 @@ export class CaarClientMiddleware {
   private readonly _maxFutureSkewMs: number;
   private readonly _revoked: ReadonlySet<string> | null;
   private readonly _present: boolean;
+  private readonly _onEvent: EventCallback | null;
 
   constructor(options: CaarClientMiddlewareOptions) {
     const {
@@ -469,8 +600,10 @@ export class CaarClientMiddleware {
       backingCapcerts = null,
       serverBackingCapcerts = null,
       present = true,
+      onEvent = null,
     } = options;
     this._present = present;
+    this._onEvent = onEvent;
     this._privateKey = privateKey;
     this._capcert = capcert;
     this._anchor = anchor;
@@ -539,6 +672,80 @@ export class CaarClientMiddleware {
     };
   }
 
+  async listTools(
+    client: Client,
+    params?: Record<string, unknown>,
+    options?: Record<string, unknown>,
+  ): Promise<{ tools: Array<{ name: string; description?: string; inputSchema: unknown }>; _meta?: Record<string, unknown> }> {
+    const result = await client.listTools(params as never, options as never);
+    this.verifyToolsList(result);
+    return result as never;
+  }
+
+  verifyToolsList(result: {
+    tools: Array<{ name: string; description?: string; inputSchema: unknown }>;
+    _meta?: Record<string, unknown>;
+  }): unknown[] {
+    const meta = result._meta ?? {};
+    if (!isPlainObject(meta)) {
+      throw new ReceiptInvalid("tool list meta is not an object");
+    }
+    const caar = meta.caar;
+    if (caar === undefined) {
+      return [...result.tools];
+    }
+    if (!isPlainObject(caar)) {
+      throw new ReceiptInvalid("tool list _meta.caar is not an object");
+    }
+    const manifest = caar.manifest;
+    if (!isPlainObject(manifest)) {
+      throw new ReceiptInvalid("tool list _meta.caar is missing the manifest");
+    }
+    const presented = caar.server_capcert;
+    if (!isPlainObject(presented)) {
+      throw new ReceiptInvalid("tool list _meta.caar is missing the server CapCert");
+    }
+    if (!sameDigest(jsonDigest(presented), jsonDigest(this._serverCapcert))) {
+      throw new ReceiptInvalid("server CapCert does not match the pinned cert");
+    }
+    if (this._serverBacking.length > 0) {
+      const presentedBacking = caar.server_backing_capcerts;
+      if (!Array.isArray(presentedBacking) || presentedBacking.length !== this._serverBacking.length) {
+        throw new ReceiptInvalid("server backing CapCerts do not match the pinned certs");
+      }
+      for (let i = 0; i < presentedBacking.length; i += 1) {
+        const got = presentedBacking[i];
+        const expected = this._serverBacking[i]!;
+        if (!isPlainObject(got) || !sameDigest(jsonDigest(got), jsonDigest(expected))) {
+          throw new ReceiptInvalid("server backing CapCerts do not match the pinned certs");
+        }
+      }
+    }
+    const verified = verifyToolManifest(manifest, {
+      anchor: this._anchor,
+      now: this._now(),
+      revoked: this._revoked,
+      maxFutureSkewMs: this._maxFutureSkewMs,
+      onEvent: this._onEvent,
+    });
+    const live = new Map(result.tools.map((tool) => [tool.name, tool]));
+    for (const entry of verified.tools) {
+      const tool = live.get(entry.name);
+      if (tool === undefined) {
+        throw new UnknownTool(
+          `tool '${entry.name}' is signed in the manifest but missing from the live list`,
+        );
+      }
+      if (tool.description !== entry.description) {
+        throw new ToolPoisoned("live tool description does not match the signed manifest");
+      }
+      if (jsonDigest(tool.inputSchema) !== jsonDigest(entry.input_schema)) {
+        throw new ToolPoisoned("live tool schema does not match the signed manifest");
+      }
+    }
+    return [...result.tools];
+  }
+
   async callTool(
     client: Client,
     name: string,
@@ -601,6 +808,7 @@ export class CaarClientMiddleware {
       now: this._now(),
       revoked: this._revoked,
       expectedRole: ROLE_SERVER,
+      onEvent: this._onEvent,
     });
     const receipt = caar.receipt;
     if (!isPlainObject(receipt)) {
@@ -613,6 +821,7 @@ export class CaarClientMiddleware {
       resultDigest: resultDigestFromWire(result),
       now: this._now(),
       maxFutureSkewMs: this._maxFutureSkewMs,
+      onEvent: this._onEvent,
     });
     const status = result.isError ? "error" : "ok";
     if (body.status !== status) {

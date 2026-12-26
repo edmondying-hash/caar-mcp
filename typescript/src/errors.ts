@@ -123,6 +123,21 @@ export class UnknownTool extends CaarError {
   static override readonly code = "unknown_tool";
 }
 
+/** Revocation list signature did not verify under the pinned issuer key. */
+export class RevocationSignatureInvalid extends CaarError {
+  static override readonly code = "revocation_signature_invalid";
+}
+
+/** Revocation list `not_after` has passed. */
+export class RevocationExpired extends CaarError {
+  static override readonly code = "revocation_expired";
+}
+
+/** Revocation list `issued_at` is outside the allowed future skew. */
+export class RevocationNotYetValid extends CaarError {
+  static override readonly code = "revocation_not_yet_valid";
+}
+
 /** Hop `audience` does not match the verifying server. */
 export class AudienceMismatch extends CaarError {
   static override readonly code = "audience_mismatch";
