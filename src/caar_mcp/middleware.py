@@ -31,7 +31,17 @@ from caar_mcp.capcert import (
     server_capcerts_for_call,
     verify_capcert,
 )
-from caar_mcp.errors import ArtifactUnknown, CaarError, Malformed, ReceiptInvalid, ScopeViolation, ToolPoisoned
+from caar_mcp.errors import (
+    ArtifactUnknown,
+    CaarError,
+    Malformed,
+    ReceiptInvalid,
+    ScopeViolation,
+    ToolPoisoned,
+    UnknownTool,
+)
+from caar_mcp.functions.manifest import sign_tool_manifest, verify_tool_manifest
+from caar_mcp.functions.registry import FunctionRegistry, RegisteredFunction
 from caar_mcp.hop import CTX_MCP, DEFAULT_FUTURE_SKEW, SignedHop, VerifiedHop, decode_token, sign_hop, verify_hop
 from caar_mcp.present import ArtifactCache
 from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
@@ -83,6 +93,27 @@ class AttestedTools:
         )
 
 
+class _LiveRegistry(FunctionRegistry):
+    """A read-only view of the server's live tools, for signing ``tools/list``.
+
+    ``FunctionRegistry.register`` rejects async functions and empty descriptions
+    and re-stamps ``parameters`` with its own schema shape. The middleware signs
+    the tools the server actually serves, so live SDK tool objects are stored as
+    they are, bypassing the registration policy.
+    """
+
+    def __init__(self, tools: dict[str, Any]) -> None:
+        super().__init__()
+        for name, tool in tools.items():
+            self._functions[name] = RegisteredFunction(
+                name=tool.name,
+                description=tool.description,
+                parameters=tool.parameters,
+                fn=tool.fn,
+                scopes=(),
+            )
+
+
 def caar_server_middleware(
     *,
     anchor: TrustAnchor | Any,
@@ -103,6 +134,11 @@ def caar_server_middleware(
     ``_meta.caar``. On failure it raises ``MCPError`` and does not call the tool.
     ``artifact_cache`` keeps verified CapCerts and parent hops so a client may
     omit ``_meta.caar.present`` once this server has seen them.
+
+    ``tools/list`` is signed too: when the server CapCert allows at least one
+    tool, the live tool list rides ``_meta.caar.manifest`` as a signed
+    ``caar.tool-manifest/v0`` document, so a client can pin the listing before
+    its first call.
     """
     clock = now or utc_now
     cache = nonce_cache if nonce_cache is not None else NonceCache()
@@ -121,7 +157,50 @@ def caar_server_middleware(
         raise ReceiptInvalid("server signing key is not the CapCert subject")
     server_subject_id = server_body["subject_id"]
 
+    def stamp_list(result: Any) -> None:
+        """Attach the signed tool manifest to a ``tools/list`` wire result.
+
+        The manifest covers exactly the tools the server CapCert allows that are
+        live on this server, sorted by name. When the CapCert allows no tools
+        there is nothing to pin, and the listing passes through unsigned.
+        """
+        if not server_body["allowed_tools"]:
+            return
+        if not isinstance(result, dict):
+            raise Malformed("tools/list result was not a wire object")
+        live = _LiveRegistry(attested.server._tool_manager._tools)
+        manifest = sign_tool_manifest(
+            private_key=server_private_key,
+            capcert=server_capcert,
+            anchor=anchor,
+            registry=live,
+            service_id=server_subject_id,
+            now=clock(),
+            revoked=revoked,
+        )
+        meta = dict(result.get("_meta") or {})
+        caar_meta: dict[str, Any] = {
+            "v": META_VERSION,
+            "manifest": manifest,
+            "server_capcert": server_capcert,
+        }
+        if backing:
+            caar_meta["server_backing_capcerts"] = backing
+        meta["caar"] = caar_meta
+        result["_meta"] = meta
+
     async def middleware(ctx: Any, call_next: Callable[[Any], Awaitable[Any]]) -> Any:
+        if ctx.method == "tools/list":
+            result = await call_next(ctx)
+            try:
+                stamp_list(result)
+            except CaarError as exc:
+                raise MCPError(
+                    INVALID_PARAMS,
+                    f"caar: {exc.code}: {exc}",
+                    data={"caar_code": exc.code},
+                ) from exc
+            return result
         if ctx.method != "tools/call":
             return await call_next(ctx)
         try:
@@ -194,7 +273,8 @@ def caar_server_middleware(
 
 
 class CaarClientMiddleware:
-    """Attach a signed hop to ``tools/call`` and verify the server receipt."""
+    """Attach a signed hop to ``tools/call``, verify the server receipt, and
+    verify the signed ``tools/list`` manifest."""
 
     def __init__(
         self,
@@ -312,6 +392,64 @@ class CaarClientMiddleware:
         result = await client.call_tool(name, arguments, meta=meta, **kwargs)
         self.verify_result(result, meta["caar"]["hop"])
         return result
+
+    async def list_tools(self, client: Any, **kwargs: Any) -> Any:
+        """``client.list_tools(...)`` followed by manifest verification."""
+        result = await client.list_tools(**kwargs)
+        self.verify_tools_list(result)
+        return result
+
+    def verify_tools_list(self, result: Any) -> list[Any]:
+        """Verify the signed manifest on a ``tools/list`` result.
+
+        A server whose CapCert allows no tools signs nothing, and the listing
+        passes through unverified; the first ``tools/call`` receipt is then the
+        binding point. When a manifest is present it must verify under the
+        issuer anchor, its embedded CapCert must be the pinned server CapCert,
+        and every manifest entry must match a live tool in the result by name,
+        description, and schema. Returns the live tool list.
+        """
+        meta = result.meta or {}
+        if not isinstance(meta, dict):
+            raise ReceiptInvalid("tool list meta is not an object")
+        caar = meta.get("caar")
+        if caar is None:
+            return list(result.tools)
+        if not isinstance(caar, dict):
+            raise ReceiptInvalid("tool list _meta.caar is not an object")
+        manifest = caar.get("manifest")
+        if not isinstance(manifest, dict):
+            raise ReceiptInvalid("tool list _meta.caar is missing the manifest")
+        presented = caar.get("server_capcert")
+        if not isinstance(presented, dict):
+            raise ReceiptInvalid("tool list _meta.caar is missing the server CapCert")
+        if not same_digest(json_digest(presented), json_digest(self._server_capcert)):
+            raise ReceiptInvalid("server CapCert does not match the pinned cert")
+        if self._server_backing:
+            presented_backing = caar.get("server_backing_capcerts")
+            if not isinstance(presented_backing, list) or len(presented_backing) != len(self._server_backing):
+                raise ReceiptInvalid("server backing CapCerts do not match the pinned certs")
+            for got, expected in zip(presented_backing, self._server_backing, strict=True):
+                if not isinstance(got, dict) or not same_digest(json_digest(got), json_digest(expected)):
+                    raise ReceiptInvalid("server backing CapCerts do not match the pinned certs")
+        verified = verify_tool_manifest(
+            manifest,
+            anchor=self._anchor,
+            now=self._now(),
+            revoked=self._revoked,
+            max_future_skew=self._max_future_skew,
+        )
+        live = {tool.name: tool for tool in result.tools}
+        for entry in verified["tools"]:
+            name = entry["name"]
+            tool = live.get(name)
+            if tool is None:
+                raise UnknownTool(f"tool {name!r} is signed in the manifest but missing from the live list")
+            if tool.description != entry["description"]:
+                raise ToolPoisoned("live tool description does not match the signed manifest")
+            if json_digest(tool.input_schema) != json_digest(entry["input_schema"]):
+                raise ToolPoisoned("live tool schema does not match the signed manifest")
+        return list(result.tools)
 
     def verify_result(self, result: Any, hop: str | SignedHop | VerifiedHop) -> dict[str, Any]:
         meta = result.meta or {}
