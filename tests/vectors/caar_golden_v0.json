@@ -1,0 +1,203 @@
+{
+  "v": "caar.golden/v0",
+  "note": "Shared golden vectors loaded by both Python and TypeScript tests.",
+  "issuer_public_key": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+  "issuer_id": "caar-root",
+  "epoch": 1,
+  "now": "2026-11-28T12:00:00.000Z",
+  "canonical": [
+    {
+      "input": {
+        "b": [
+          1,
+          2.5,
+          true,
+          null
+        ],
+        "a": "zażółć"
+      },
+      "jcs": "{\"a\":\"zażółć\",\"b\":[1,2.5,true,null]}",
+      "sha256": "287deb2871be222c3d7a2352fa4c75c98abfd1dc65c123976762779405221472"
+    },
+    {
+      "input": {
+        "n": 1e+21,
+        "s": "a\"b\\c"
+      },
+      "jcs": "{\"n\":1e+21,\"s\":\"a\\\"b\\\\c\"}",
+      "sha256": "08093610445fb8ce3714df92eb391eaa3dc916091a2a08d2f5333a66989c2896"
+    },
+    {
+      "input": [
+        0,
+        -0.0,
+        1.5,
+        {
+          "z": 1,
+          "a": 2
+        }
+      ],
+      "jcs": "[0,0,1.5,{\"a\":2,\"z\":1}]",
+      "sha256": "d530017509111d962d0d576f264ddb6391e73f438c58453528d5fdb7ac7f2fc9"
+    }
+  ],
+  "binding": {
+    "inputs": {
+      "name": "ledger_balance",
+      "description": "Posted balance for a demo account.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "account": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "additionalProperties": false
+      },
+      "code_sha256": "a44f24f29c5e2c1f23e99b6daedb794dee044c11254b8b1da343cd80ee7a4b51",
+      "bytecode_sha256": "2db2b778436e780ebad33d3a304266765c0612533525b6bc1407f2fe01ec981f",
+      "consts_sha256": "155a62df8a83b177975325ba4a5905dd1b948203d2e19abe3597eb644fbf515b"
+    },
+    "runtime": "cpython-3.12",
+    "digest_with_runtime": "e687efb8b167b9c0507cc3414d703d4d736eb0807420e183748b20ead1b164e1",
+    "digest_legacy": "b40917732d4e8aff3eb8d1895646bd74283f80a9e49505ed8843ce6cbe6b8a94"
+  },
+  "capcert": {
+    "document": {
+      "v": "caar.capcert/v0",
+      "cert_id": "golden-caller-cert",
+      "issuer_id": "caar-root",
+      "subject_id": "ledger-client",
+      "subject_public_key": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
+      "role": "caller",
+      "epoch": 1,
+      "not_before": "2026-11-28T11:59:00Z",
+      "not_after": "2026-11-28T13:00:00Z",
+      "expires_at": "2026-11-28T13:00:00Z",
+      "allowed_tools": [
+        "ledger_balance"
+      ],
+      "allowed_scopes": [
+        "ledger.read"
+      ],
+      "tool_digests": {},
+      "signature": "n7l_zZYM_q9U-VsP6X5ud9Wz8jbrAWI-EhgP_ejLlsveA2b_Q7mD_q5zx6l2PI6E7gEbUFO4MYWggqabBOdWDg"
+    },
+    "canonical_body": "{\"allowed_scopes\":[\"ledger.read\"],\"allowed_tools\":[\"ledger_balance\"],\"cert_id\":\"golden-caller-cert\",\"epoch\":1,\"expires_at\":\"2026-11-28T13:00:00Z\",\"issuer_id\":\"caar-root\",\"not_after\":\"2026-11-28T13:00:00Z\",\"not_before\":\"2026-11-28T11:59:00Z\",\"role\":\"caller\",\"subject_id\":\"ledger-client\",\"subject_public_key\":\"7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E\",\"tool_digests\":{},\"v\":\"caar.capcert/v0\"}",
+    "digest": "91b69c11700b55711bf23fe32bb58ee79b11ebefde5a38f66ff343215442b0a7"
+  },
+  "server_capcert": {
+    "document": {
+      "v": "caar.capcert/v0",
+      "cert_id": "golden-server-cert",
+      "issuer_id": "caar-root",
+      "subject_id": "ledger-server",
+      "subject_public_key": "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+      "role": "server",
+      "epoch": 1,
+      "not_before": "2026-11-28T11:59:00Z",
+      "not_after": "2026-11-28T13:00:00Z",
+      "expires_at": "2026-11-28T13:00:00Z",
+      "allowed_tools": [
+        "ledger_balance"
+      ],
+      "allowed_scopes": [
+        "ledger.read"
+      ],
+      "tool_digests": {
+        "ledger_balance": "e687efb8b167b9c0507cc3414d703d4d736eb0807420e183748b20ead1b164e1"
+      },
+      "signature": "p3Oow7LODzjkuW4_H4IdH7tuMgkXvuqxDdX2FXoou98nF7f7_N23zj52wmijReKDMLyaVvESr1F2JzjWNpTPDg"
+    },
+    "canonical_body": "{\"allowed_scopes\":[\"ledger.read\"],\"allowed_tools\":[\"ledger_balance\"],\"cert_id\":\"golden-server-cert\",\"epoch\":1,\"expires_at\":\"2026-11-28T13:00:00Z\",\"issuer_id\":\"caar-root\",\"not_after\":\"2026-11-28T13:00:00Z\",\"not_before\":\"2026-11-28T11:59:00Z\",\"role\":\"server\",\"subject_id\":\"ledger-server\",\"subject_public_key\":\"gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q\",\"tool_digests\":{\"ledger_balance\":\"e687efb8b167b9c0507cc3414d703d4d736eb0807420e183748b20ead1b164e1\"},\"v\":\"caar.capcert/v0\"}",
+    "digest": "53079af6dfc5b4448e645eff46a77752c359894f8d3141e7311cc448ef5d02e2"
+  },
+  "hop": {
+    "token": "eyJhZGciOiJMamh5aWJyaFNzUFhOa09iSUlEVWk3WURqVURVbFFOTlUtd2d6ajZTVjVJIiwiYWxnIjoiRWREU0EiLCJhdWQiOiJsZWRnZXItc2VydmVyIiwiY2FwIjoiWnVDNXpaYXJMek81czhfRmw1WjNyOE1pWk1VRV80Y2JqUUFsU2s2Z0RhayIsImN0eCI6Im1jcDp0b29scy9jYWxsIiwiZXhwIjoxNzk1ODY3MjYwLCJpYXQiOjE3OTU4NjcyMDAsImp0aSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYR0JrYUd4d2RIaDgiLCJzY3AiOlsibGVkZ2VyLnJlYWQiXSwidGRnIjoiNW9mdnVMRm51Y0JRZk1OQlRYQTlUWE51c0lCMElPR0RkSXNnNnRHeFpPRSIsInRvb2wiOiJsZWRnZXJfYmFsYW5jZSIsInYiOiJjYWFyLmhvcC92MSJ9.KYSzltPoWHf0XghMe_331V_R-8MFFNu3OzN8sZ5C2qIQTzdhqmuP90WJTn7yssP465aezIahoxe6SYjh-hcHAw",
+    "presentation": {
+      "v": "caar.present/v1",
+      "capcerts": [
+        {
+          "allowed_scopes": [
+            "ledger.read"
+          ],
+          "allowed_tools": [
+            "ledger_balance"
+          ],
+          "cert_id": "golden-caller-cert",
+          "epoch": 1,
+          "expires_at": "2026-11-28T13:00:00Z",
+          "issuer_id": "caar-root",
+          "not_after": "2026-11-28T13:00:00Z",
+          "not_before": "2026-11-28T11:59:00Z",
+          "role": "caller",
+          "signature": "n7l_zZYM_q9U-VsP6X5ud9Wz8jbrAWI-EhgP_ejLlsveA2b_Q7mD_q5zx6l2PI6E7gEbUFO4MYWggqabBOdWDg",
+          "subject_id": "ledger-client",
+          "subject_public_key": "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
+          "tool_digests": {},
+          "v": "caar.capcert/v0"
+        }
+      ]
+    },
+    "claims": {
+      "v": "caar.hop/v1",
+      "alg": "EdDSA",
+      "cap": "ZuC5zZarLzO5s8_Fl5Z3r8MiZMUE_4cbjQAlSk6gDak",
+      "aud": "ledger-server",
+      "ctx": "mcp:tools/call",
+      "tool": "ledger_balance",
+      "scp": [
+        "ledger.read"
+      ],
+      "tdg": "5ofvuLFnucBQfMNBTXA9TXNusIB0IOGDdIsg6tGxZOE",
+      "adg": "LjhyibrhSsPXNkObIIDUi7YDjUDUlQNNU-wgzj6SV5I",
+      "iat": 1795867200,
+      "exp": 1795867260,
+      "jti": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    },
+    "claims_canonical": "{\"adg\":\"LjhyibrhSsPXNkObIIDUi7YDjUDUlQNNU-wgzj6SV5I\",\"alg\":\"EdDSA\",\"aud\":\"ledger-server\",\"cap\":\"ZuC5zZarLzO5s8_Fl5Z3r8MiZMUE_4cbjQAlSk6gDak\",\"ctx\":\"mcp:tools/call\",\"exp\":1795867260,\"iat\":1795867200,\"jti\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"scp\":[\"ledger.read\"],\"tdg\":\"5ofvuLFnucBQfMNBTXA9TXNusIB0IOGDdIsg6tGxZOE\",\"tool\":\"ledger_balance\",\"v\":\"caar.hop/v1\"}",
+    "arguments": {
+      "account": "acct-100"
+    },
+    "token_digest": "agiLEqjZ73jX_Gw8g3qwqAZ6urAe0uGOjQN7TQf4jrE"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "1280.00"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "result": "1280.00"
+    },
+    "resultType": "complete"
+  },
+  "result_digest": "ZXueJNUlmo5CwqZSgEf2PCrK71hmyxgkHVIr37A_gu0",
+  "receipt": {
+    "document": {
+      "v": "caar.receipt/v1",
+      "receipt_id": "3b2ecbee-04a6-4f79-8aa6-67a10d32ea56",
+      "hop": "agiLEqjZ73jX_Gw8g3qwqAZ6urAe0uGOjQN7TQf4jrE",
+      "tool_name": "ledger_balance",
+      "tool_digest": "5ofvuLFnucBQfMNBTXA9TXNusIB0IOGDdIsg6tGxZOE",
+      "args_digest": "LjhyibrhSsPXNkObIIDUi7YDjUDUlQNNU-wgzj6SV5I",
+      "result_digest": "ZXueJNUlmo5CwqZSgEf2PCrK71hmyxgkHVIr37A_gu0",
+      "status": "ok",
+      "issued_at": "2026-11-28T12:00:00Z",
+      "server_cert_id": "golden-server-cert",
+      "signature": "FKmoBa1fwLCcFzdhRZ1vXw-CcAiQ_TCYb0nao6DrxM8spm6e0oBDc_hbSIp_xtl1z2v3OkHMccA8_TnZAGn1Bg"
+    },
+    "canonical_body": "{\"args_digest\":\"LjhyibrhSsPXNkObIIDUi7YDjUDUlQNNU-wgzj6SV5I\",\"hop\":\"agiLEqjZ73jX_Gw8g3qwqAZ6urAe0uGOjQN7TQf4jrE\",\"issued_at\":\"2026-11-28T12:00:00Z\",\"receipt_id\":\"3b2ecbee-04a6-4f79-8aa6-67a10d32ea56\",\"result_digest\":\"ZXueJNUlmo5CwqZSgEf2PCrK71hmyxgkHVIr37A_gu0\",\"server_cert_id\":\"golden-server-cert\",\"status\":\"ok\",\"tool_digest\":\"5ofvuLFnucBQfMNBTXA9TXNusIB0IOGDdIsg6tGxZOE\",\"tool_name\":\"ledger_balance\",\"v\":\"caar.receipt/v1\"}"
+  },
+  "test_keys_only": {
+    "note": "Deterministic test-only Ed25519 seeds (not secrets); never use outside tests.",
+    "issuer_seed": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+    "server_seed": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+    "caller_seed": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+  }
+}
