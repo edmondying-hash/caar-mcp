@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>caar-mcp — Implementation guides</title>
+  <meta name="description" content="Downloadable implementation guides for attested MCP servers and callers: caar-mcp in Python and TypeScript.">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="/">caar-mcp</a>
+      <span class="tagline">Capability-attested Model Context Protocol — research prototype, Apache-2.0</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>Implement caar-mcp</h1>
+      <p class="lead">
+        caar-mcp binds capability certificates (CapCert), per-call hop tokens, and tool
+        binding digests to every MCP tool call — so a server refuses to run a tool whose
+        description, schema, or code no longer matches what the issuer signed. The Python
+        and TypeScript implementations are wire-compatible: every document, digest, and
+        error code matches byte-for-byte across languages.
+      </p>
+    </section>
+
+    <div class="cards">
+      <div class="card">
+        <span class="lang">Python 3.11+</span>
+        <h2>Python implementation guide</h2>
+        <p>
+          Attested MCP server and client middleware, plain LLM function calling over
+          OpenAI/Anthropic shapes, gateway manifest verification, REST hop transport,
+          nonce stores, and the production checklist.
+        </p>
+        <div class="card-actions">
+          <a class="btn primary" href="/guide.html?doc=python">Read online</a>
+          <a class="btn" href="/downloads/caar-mcp-python-implementation-guide.md" download>Download .md</a>
+        </div>
+      </div>
+
+      <div class="card">
+        <span class="lang">TypeScript · Node.js 22+</span>
+        <h2>TypeScript implementation guide</h2>
+        <p>
+          The same wire format in Node: MCP middleware with <code>@modelcontextprotocol/sdk</code>,
+          function calling, signed gateway manifests, SQLite WAL replay protection,
+          Ed25519 / ES256 / ML-DSA-65 signers, and cross-language interop.
+        </p>
+        <div class="card-actions">
+          <a class="btn primary" href="/guide.html?doc=typescript">Read online</a>
+          <a class="btn" href="/downloads/caar-mcp-typescript-implementation-guide.md" download>Download .md</a>
+        </div>
+      </div>
+    </div>
+
+    <section class="blurb">
+      <h2>Before you start</h2>
+      <p>
+        Both packages install from source (neither is on PyPI or npm yet):
+        <code>pip install "caar-mcp @ git+https://github.com/edmondying-hash/caar-mcp.git@main"</code>
+        for Python, and a checkout + <code>npm ci &amp;&amp; npm run build</code> for TypeScript.
+        Each guide links the runnable examples in the repository and explains the trust
+        model: issuer signs CapCerts, callers prove key ownership per call with hop
+        tokens, servers pin tool digests, and receipts attest what actually ran.
+      </p>
+    </section>
+
+    <section class="blurb">
+      <h2>Wire compatibility</h2>
+      <p>
+        CapCerts, hops, receipts, tool manifests, and error codes are canonicalized
+        with RFC 8785 (JCS) and identical in both languages. A Python gateway verifies a
+        TypeScript service's signed manifest, and vice versa. See
+        <a href="https://github.com/edmondying-hash/caar-mcp">the repository</a> for
+        DESIGN.md, the white paper, and the post-quantum rollout notes.
+      </p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    caar-mcp 0.7.0 · Apache-2.0 · research prototype — a passing check does not mean a
+    shell command or a database write is safe.
+  </footer>
+</body>
+</html>
