@@ -120,12 +120,20 @@ class TrustAnchor:
     epoch: int
     key_id: str | None = None
     keys: tuple[TrustAnchorKey, ...] = ()
+    #: Number of earlier epochs still accepted during a rollover (``epoch - grace`` .. ``epoch``).
+    epoch_grace: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.issuer_id, str) or not self.issuer_id:
             raise Malformed("issuer_id must be a non-empty string")
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
+        if (
+            isinstance(self.epoch_grace, bool)
+            or not isinstance(self.epoch_grace, int)
+            or self.epoch_grace < 0
+        ):
+            raise Malformed("epoch_grace must be a non-negative integer")
         if not is_supported_public_key(self.public_key):
             raise Malformed("trust anchor public_key must be a supported public key (Ed25519, P-256, or a PQ alg)")
         if self.key_id is not None and (not isinstance(self.key_id, str) or not self.key_id):
@@ -401,6 +409,10 @@ def cert_not_after(cert: dict[str, Any]) -> datetime:
     return end
 
 
+def _epoch_in_window(epoch: int, current: int, grace: int) -> bool:
+    return current - grace <= epoch <= current
+
+
 def verify_capcert(
     cert: dict[str, Any],
     anchor: TrustAnchor | Any,
@@ -455,9 +467,12 @@ def verify_capcert(
         verify_bytes(selected, signature, canonicalize(body), kind="capcert")
         if body["issuer_id"] != backend.anchor.issuer_id:
             raise CapCertKeyMismatch("issuer_id does not match the trust anchor")
-        if body["epoch"] != backend.anchor.epoch:
+        if not _epoch_in_window(
+            body["epoch"], backend.anchor.epoch, backend.anchor.epoch_grace
+        ):
             raise CapCertEpochMismatch(
-                f"CapCert epoch {body['epoch']} does not match anchor epoch {backend.anchor.epoch}"
+                f"CapCert epoch {body['epoch']} is outside the accepted anchor epoch window "
+                f"({backend.anchor.epoch - backend.anchor.epoch_grace}..{backend.anchor.epoch})"
             )
     else:
         verification_key = backend.trust(

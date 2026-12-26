@@ -413,9 +413,16 @@ export function verifyCapcert(
     if (body.issuer_id !== backend.anchor.issuerId) {
       throw new CapCertKeyMismatch("issuer_id does not match the trust anchor");
     }
-    if (body.epoch !== backend.anchor.epoch) {
+    const certEpoch = body.epoch;
+    if (
+      typeof certEpoch !== "number" ||
+      !Number.isInteger(certEpoch) ||
+      certEpoch > backend.anchor.epoch ||
+      certEpoch < backend.anchor.epoch - backend.anchor.epochGrace
+    ) {
       throw new CapCertEpochMismatch(
-        `CapCert epoch ${String(body.epoch)} does not match anchor epoch ${backend.anchor.epoch}`,
+        `CapCert epoch ${String(body.epoch)} is outside the accepted anchor epoch window ` +
+          `(${backend.anchor.epoch - backend.anchor.epochGrace}..${backend.anchor.epoch})`,
       );
     }
   } else {

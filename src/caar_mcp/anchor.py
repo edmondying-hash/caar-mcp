@@ -152,6 +152,8 @@ class PartyIssuerKey:
     alg: str = ALG_EDDSA
     key_id: str | None = None
     revoked: bool = False
+    #: Number of earlier epochs still accepted during a rollover.
+    epoch_grace: int = 0
     #: Root delegation window. ``None`` for a key pinned directly. ``not_after`` is exclusive.
     not_before: datetime | None = None
     not_after: datetime | None = None
@@ -167,6 +169,12 @@ class PartyIssuerKey:
             raise Malformed("issuer key revoked must be a boolean")
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
+        if (
+            isinstance(self.epoch_grace, bool)
+            or not isinstance(self.epoch_grace, int)
+            or self.epoch_grace < 0
+        ):
+            raise Malformed("epoch_grace must be a non-negative integer")
         try:
             loaded = load_public_key(self.public_key, alg=self.alg)
         except Malformed as exc:
@@ -313,9 +321,15 @@ class TenTrustBackend:
         if selected.revoked:
             raise CapCertRevoked("issuer key is revoked")
         _check_delegation_window(selected, ensure_utc(now, what="now"), cert)
-        if cert.get("epoch") != selected.epoch:
+        cert_epoch = cert.get("epoch")
+        if not (
+            isinstance(cert_epoch, int)
+            and not isinstance(cert_epoch, bool)
+            and selected.epoch - selected.epoch_grace <= cert_epoch <= selected.epoch
+        ):
             raise CapCertEpochMismatch(
-                f"CapCert epoch {cert.get('epoch')} does not match anchor epoch {selected.epoch}"
+                f"CapCert epoch {cert.get('epoch')} is outside the accepted anchor epoch window "
+                f"({selected.epoch - selected.epoch_grace}..{selected.epoch})"
             )
         self._narrow(selected, cert, subject_id, subject_public_key, role, scopes)
         # Typed by the registered alg, so a 32-byte SLH-DSA key is not read as Ed25519.
@@ -402,12 +416,14 @@ def _parties_from_anchor(anchor: Any) -> tuple[PartyIssuerKey, ...]:
     The optional ``key_id`` and ``keys`` attributes match a signer that
     rotates keys. They are absent on today's ``TrustAnchor``.
     """
+    grace = getattr(anchor, "epoch_grace", 0)
     primary = PartyIssuerKey(
         party_id=anchor.issuer_id,
         public_key=public_key_b64u(anchor.public_key),
         epoch=anchor.epoch,
         alg=algorithm_of_public_key(anchor.public_key),
         key_id=getattr(anchor, "key_id", None),
+        epoch_grace=grace,
     )
     extras: list[PartyIssuerKey] = []
     for item in getattr(anchor, "keys", ()) or ():
@@ -418,6 +434,7 @@ def _parties_from_anchor(anchor: Any) -> tuple[PartyIssuerKey, ...]:
                 epoch=anchor.epoch,
                 alg=algorithm_of_public_key(item.public_key),
                 key_id=item.key_id,
+                epoch_grace=grace,
             )
         )
     return (primary, *extras)
@@ -642,6 +659,7 @@ class CachedIssuer:
     issuer_id: str
     public_key: str
     epoch: int
+    epoch_grace: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.issuer_id, str) or not self.issuer_id:
@@ -651,6 +669,12 @@ class CachedIssuer:
         object.__setattr__(self, "public_key", public_key_b64u(load_public_key(self.public_key)))
         if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
             raise Malformed("epoch must be a non-negative integer")
+        if (
+            isinstance(self.epoch_grace, bool)
+            or not isinstance(self.epoch_grace, int)
+            or self.epoch_grace < 0
+        ):
+            raise Malformed("epoch_grace must be a non-negative integer")
 
 
 @dataclass(frozen=True)
@@ -808,9 +832,15 @@ class CachedRegistryBackend:
             raise CapCertKeyMismatch("issuer public key is not in the trust cache")
         if cert.get("issuer_id") != issuer.issuer_id:
             raise CapCertKeyMismatch("issuer_id does not match the trust cache")
-        if cert.get("epoch") != issuer.epoch:
+        cert_epoch = cert.get("epoch")
+        if not (
+            isinstance(cert_epoch, int)
+            and not isinstance(cert_epoch, bool)
+            and issuer.epoch - issuer.epoch_grace <= cert_epoch <= issuer.epoch
+        ):
             raise CapCertEpochMismatch(
-                f"CapCert epoch {cert.get('epoch')} does not match anchor epoch {issuer.epoch}"
+                f"CapCert epoch {cert.get('epoch')} is outside the accepted anchor epoch window "
+                f"({issuer.epoch - issuer.epoch_grace}..{issuer.epoch})"
             )
         cert_id = cert.get("cert_id")
         if isinstance(cert_id, str) and cert_id in self._revoked:
