@@ -2,11 +2,10 @@
  * Admin time window.
  *
  * Admin API calls are accepted only while the wall clock in `timeZone` is
- * within `[start - skew, start + duration + skew)`. The default is 12:00
- * America/New_York for 60 seconds with 15 seconds of skew. The window follows
- * the zone's wall clock, so it moves with daylight saving time (12:00 EDT is
- * 16:00Z, 12:00 EST is 17:00Z). A start time inside a DST gap does not occur
- * that day; one inside a repeated hour occurs twice.
+ * within `[start - skew, start + duration + skew)`. The start, duration, skew,
+ * and zone are deployment settings. The window follows the zone's wall clock,
+ * so it moves with daylight saving time. A start time inside a DST gap does
+ * not occur that day; one inside a repeated hour occurs twice.
  */
 
 import { ConfigError } from "./http-error.js";

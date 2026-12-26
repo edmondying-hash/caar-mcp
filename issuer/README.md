@@ -155,7 +155,7 @@ node dist/index.js
 
 The process listens on `0.0.0.0:$PORT`. `GET /health` is the liveness check.
 
-Create a client (the API key is returned once). Admin calls work only inside the [admin window](#admin-window-and-totp) (12:00 America/New_York by default; for a local test set `CAAR_ISSUER_ADMIN_WINDOW` to a minute or two ahead, `HH:MM`) and need a TOTP code:
+Create a client (the API key is returned once). Admin calls work only inside the [admin window](#admin-window-and-totp) (for a local test set `CAAR_ISSUER_ADMIN_WINDOW` to a minute or two ahead, `HH:MM`) and need a TOTP code:
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/admin/clients \
@@ -318,10 +318,10 @@ const anchor = new TrustAnchorRegistry([backend]);
 | `CAAR_ISSUER_ROOT_REVOCATIONS` | no | JSON list of `caar.root-revocation/v1` documents applied at startup (in addition to those posted to `/v1/root/revocations`, which are stored in Postgres). |
 | `CAAR_ISSUER_MAX_DELEGATION_DAYS` | no | Longest delegation accepted. Default 30, at most 90. |
 | `CAAR_ISSUER_ADMIN_TOTP_SECRET` | production | Base32 TOTP secret (at least 16 bytes) for admin calls. Secret. Demo may omit it (warning). |
-| `CAAR_ISSUER_ADMIN_WINDOW` | no | Admin window start, `HH:MM` 24h. Default `12:00`. `always` is demo-only. |
-| `CAAR_ISSUER_ADMIN_WINDOW_TZ` | no | IANA zone. Default `America/New_York` (DST-aware). |
-| `CAAR_ISSUER_ADMIN_WINDOW_SECONDS` | no | Window length. Default 60. Range 10–3600. |
-| `CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS` | no | Clock skew allowed on each side. Default 15. Range 0–120. |
+| `CAAR_ISSUER_ADMIN_WINDOW` | no | Admin window start, `HH:MM` 24h. Operator-configured. `always` is demo-only. |
+| `CAAR_ISSUER_ADMIN_WINDOW_TZ` | no | IANA zone (DST-aware). Operator-configured. |
+| `CAAR_ISSUER_ADMIN_WINDOW_SECONDS` | no | Window length in seconds. Range 10–3600. |
+| `CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS` | no | Clock skew allowed on each side, in seconds. Range 0–120. |
 | `CAAR_ISSUER_DECOY_URL` | no | Base URL of the decoy service. `https`, or `http` only for localhost or `*.railway.internal`. Unset: routed requests get the plain 404. |
 | `CAAR_ISSUER_DECOY_RELAY_TOKEN` | no | Shared secret sent as `x-caar-decoy-relay`; set the same value as `DECOY_RELAY_TOKEN` on the decoy. |
 | `CAAR_ISSUER_DECOY_TIMEOUT_MS` | no | Proxy timeout. Default 3000. |
@@ -708,11 +708,11 @@ If the CLI cannot confirm the root is disabled it exits with status 3 and prints
 
 A demo issuer with no `CAAR_ISSUER_ROOT` mints an in-memory software root (key id `demo-root`, same alg as the demo issuer key, so the PQ preview runs an `ML-DSA-65` or hybrid root) and re-delegates itself before each delegation ends. That root dies with the process. Production refuses to start without `CAAR_ISSUER_ROOT`.
 
-### Runbook: monthly noon ceremony
+### Runbook: monthly ceremony
 
 Delegations last 30 days. Renew every month, a few days before the current one ends (the issuer alerts `delegation_expiring` from 7 days out and `/v1/trust` shows `not_after`). Plan the session to overlap the admin window if you also need admin calls.
 
-1. Shortly before 12:00 America/New_York, start a 15-minute MFA session for `caar-root-ceremony` from the ceremony-operator user: `eval "$(aws sts assume-role ... --duration-seconds 900 --serial-number ... --token-code CODE ...)"`, as in [Root key in KMS](#root-key-in-kms). The session expires after 15 minutes, so finish the signing before then.
+1. Shortly before the configured admin window starts, start a 15-minute MFA session for `caar-root-ceremony` from the ceremony-operator user: `eval "$(aws sts assume-role ... --duration-seconds 900 --serial-number ... --token-code CODE ...)"`, as in [Root key in KMS](#root-key-in-kms). The session expires after 15 minutes, so finish the signing before then.
 2. Fetch the live trust document and the issuing key's public key from it, or from `CAAR_ISSUER_KEYS` (`public_key` of the kms entry). Confirm `party_id` and `epoch`.
 3. `npm run ceremony -- verify --pin root.json --trust <(curl -s https://issuer.caar-mcp.dev/v1/trust)`. It must verify.
 4. `npm run ceremony -- delegate --root kms:$ROOT_ARN --pin root.json --party <party> --epoch <epoch> --key-id <issuing key id> --alg <alg> --public-key <b64u> --not-before <current not_after minus 3 days> --append delegations.json`. Starting the new window inside the old one keeps the published window continuous.
@@ -734,7 +734,7 @@ Use when an issuing key may be compromised. It works at any time, outside the ad
 
 ## Admin window and TOTP
 
-Admin calls (`/v1/admin/*`, and any request carrying the real admin key, including `POST /v1/revocations`) are accepted only inside the admin window: by default **12:00 America/New_York for 60 seconds**, with 15 seconds of clock skew on each side. The window follows the zone's wall clock, so it is 16:00Z in summer (EDT) and 17:00Z in winter (EST). Outside the window those requests are routed to the decoy (or the plain 404) and alerted. CapCert issuance (`POST /v1/capcerts`), the trust document, and the revocation list are available 24/7. A root-signed revocation is accepted at any time.
+Admin calls (`/v1/admin/*`, and any request carrying the real admin key, including `POST /v1/revocations`) are accepted only inside the deployment's configured admin window: a short wall-clock window with configured skew. The window follows the configured zone's wall clock, so it remains DST-aware. The start time, time zone, length, and skew are deployment settings and are not published in this repository. Outside the window those requests are routed to the decoy (or the plain 404) and alerted. CapCert issuance (`POST /v1/capcerts`), the trust document, and the revocation list are available 24/7. A root-signed revocation is accepted at any time.
 
 Inside the window an admin call needs the admin key **and** a fresh TOTP code (RFC 6238, HMAC-SHA-1, 6 digits, 30-second steps, ±1 step) in `X-CAAR-Admin-TOTP`. A code is single-use: a code from the same or an earlier step is refused as a replay and alerted (`admin_totp_replayed`). For several calls in one window, `POST /v1/admin/session` (admin key + TOTP) returns a session token for `X-CAAR-Admin-Session`, valid until the window closes (at most 5 minutes); it still needs the admin key alongside. Sessions are kept hashed in memory (at most 8) and do not survive a restart.
 
