@@ -15,20 +15,27 @@
  *
  * Unlike CPython, V8 does not expose portable cross-process bytecode or
  * reflective closure cells. Hashing exact source, normalized token structure,
- * function own properties, and explicit bindings keeps digests 100%
- * deterministic across Node processes and wire-compatible with Python gateways.
+ * function own properties, and explicit bindings keeps digests deterministic
+ * across Node processes.
+ *
+ * The binding document carries `runtime` (for example `node-22`). Pins are
+ * intentionally scoped to the runtime line whose code commitment they cover;
+ * re-issue the CapCert when upgrading runtime major versions.
  */
 
 import { canonicalize, sha256Hex } from "./canonical.js";
 import { Malformed } from "./errors.js";
 
 export const BINDING_VERSION = "caar.tool-binding/v0";
+/** Runtime line that scopes bytecode commitments (for example `node-22`). */
+export const BINDING_RUNTIME = `node-${process.versions.node.split(".")[0]}`;
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const NATIVE_CODE_RE = /\{\s*\[native code\]\s*\}$/;
 
 export interface ToolBindingMaterial {
   v: typeof BINDING_VERSION;
+  runtime: string;
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
@@ -344,6 +351,7 @@ export function toolBindingMaterial(options: ToolBindingOptions): ToolBindingMat
 
   return {
     v: BINDING_VERSION,
+    runtime: BINDING_RUNTIME,
     name,
     description,
     input_schema: inputSchema,

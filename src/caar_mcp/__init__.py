@@ -13,7 +13,7 @@ from caar_mcp.anchor import (
     TenTrustBackend,
     TrustAnchorRegistry,
 )
-from caar_mcp.binding import tool_binding_digest, tool_binding_material
+from caar_mcp.binding import BINDING_RUNTIME, tool_binding_digest, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest, json_digest_b64u, same_sha256, sha256_b64u
 from caar_mcp.capcert import (
     DEFAULT_CAPCERT_LIFETIME,
@@ -250,6 +250,7 @@ __all__ = [
     "sign_receipt_async",
     "sign_tool_manifest",
     "sign_tool_manifest_async",
+    "BINDING_RUNTIME",
     "tool_binding_digest",
     "tool_binding_material",
     "verify_capcert",

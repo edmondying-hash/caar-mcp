@@ -77,6 +77,7 @@ const TOOL_FIELDS = new Set([
   "bytecode_sha256",
   "consts_sha256",
 ]);
+const TOOL_FIELDS_WITH_RUNTIME = new Set([...TOOL_FIELDS, "runtime"]);
 
 export interface ToolManifestEntry {
   name: string;
@@ -86,6 +87,7 @@ export interface ToolManifestEntry {
   code_sha256: string;
   bytecode_sha256: string;
   consts_sha256: string;
+  runtime?: string;
 }
 
 export interface ToolManifest {
@@ -134,8 +136,10 @@ export function bindingDigestFromCommitment(options: {
   codeSha256: unknown;
   bytecodeSha256: unknown;
   constsSha256: unknown;
+  runtime?: string | null;
 }): string {
   const { name, description, inputSchema, codeSha256, bytecodeSha256, constsSha256 } = options;
+  const runtime = options.runtime ?? null;
   for (const [label, value] of [
     ["code_sha256", codeSha256],
     ["bytecode_sha256", bytecodeSha256],
@@ -151,10 +155,13 @@ export function bindingDigestFromCommitment(options: {
   if (typeof description !== "string") {
     throw new Malformed("function description must be a string");
   }
+  if (runtime !== null && (typeof runtime !== "string" || !runtime)) {
+    throw new Malformed("runtime must be a non-empty string");
+  }
   if (!isPlainObject(inputSchema)) {
     throw new Malformed("function schema must be a JSON object");
   }
-  const material = {
+  const material: Record<string, unknown> = {
     v: BINDING_VERSION,
     name,
     description,
@@ -163,6 +170,9 @@ export function bindingDigestFromCommitment(options: {
     bytecode_sha256: bytecodeSha256,
     consts_sha256: constsSha256,
   };
+  if (runtime !== null) {
+    material.runtime = runtime;
+  }
   return sha256Hex(canonicalize(material));
 }
 
@@ -442,6 +452,7 @@ export function verifyPublishedToolList<T extends ToolDefinition>(
       codeSha256: entry.code_sha256,
       bytecodeSha256: entry.bytecode_sha256,
       constsSha256: entry.consts_sha256,
+      runtime: entry.runtime ?? null,
     });
     if (!sameDigest(digest, entry.binding_digest)) {
       throw new ToolPoisoned("tool list does not match the signed manifest binding digest");
@@ -463,7 +474,8 @@ function samePublishedEntry(
     jsonDigest(left.input_schema) === jsonDigest(right.input_schema) &&
     sameDigest(left.code_sha256, right.code_sha256) &&
     sameDigest(left.bytecode_sha256, right.bytecode_sha256) &&
-    sameDigest(left.consts_sha256, right.consts_sha256)
+    sameDigest(left.consts_sha256, right.consts_sha256) &&
+    (left.runtime ?? null) === (right.runtime ?? null)
   );
 }
 
@@ -548,6 +560,7 @@ function toolsFromRegistry(
       code_sha256: material.code_sha256,
       bytecode_sha256: material.bytecode_sha256,
       consts_sha256: material.consts_sha256,
+      runtime: material.runtime,
     });
   }
   return entries;
@@ -560,8 +573,15 @@ function verifiedTools(tools: unknown, capcert: CapCert): ToolManifestEntry[] {
   const entries: ToolManifestEntry[] = [];
   const seen = new Set<string>();
   for (const item of tools) {
-    if (!isPlainObject(item) || !sameKeySet(item, TOOL_FIELDS)) {
+    if (
+      !isPlainObject(item) ||
+      !(sameKeySet(item, TOOL_FIELDS) || sameKeySet(item, TOOL_FIELDS_WITH_RUNTIME))
+    ) {
       throw new Malformed("tool manifest entry has unknown fields");
+    }
+    const runtime = item.runtime;
+    if (Object.prototype.hasOwnProperty.call(item, "runtime") && (typeof runtime !== "string" || !runtime)) {
+      throw new Malformed("tool manifest runtime must be a non-empty string");
     }
     const name = item.name;
     const description = item.description;
@@ -589,6 +609,7 @@ function verifiedTools(tools: unknown, capcert: CapCert): ToolManifestEntry[] {
       codeSha256: item.code_sha256,
       bytecodeSha256: item.bytecode_sha256,
       constsSha256: item.consts_sha256,
+      runtime: typeof runtime === "string" ? runtime : null,
     });
     const claimed = item.binding_digest;
     const pinned = capcert.tool_digests[name];

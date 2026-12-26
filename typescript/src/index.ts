@@ -6,6 +6,7 @@
 export const VERSION = "0.7.0";
 
 export {
+  BINDING_RUNTIME,
   BINDING_VERSION,
   digestHexOk,
   toolBindingDigest,

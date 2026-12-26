@@ -263,6 +263,7 @@ def test_tools_list_is_signed_and_verifies() -> None:
             "code_sha256",
             "bytecode_sha256",
             "consts_sha256",
+            "runtime",
         }
         assert entry["name"] == "ledger_balance"
         assert entry["description"] == "Posted balance for a demo account."
