@@ -32,6 +32,7 @@ from caar_mcp.functions.registry import (
     issue_function_capcert,
     verify_tool_list,
 )
+from caar_mcp.functions.schema import ArgumentValidator, validate_arguments
 from caar_mcp.functions.remote import (
     function_asgi_app,
     function_http_server,
@@ -48,6 +49,7 @@ __all__ = [
     "FunctionVerifier",
     "MANIFEST_VERSION",
     "OPENAI_FORMAT",
+    "ArgumentValidator",
     "RegisteredFunction",
     "attested_function",
     "function_asgi_app",
@@ -63,4 +65,5 @@ __all__ = [
     "verify_published_tool_list",
     "verify_tool_list",
     "verify_tool_manifest",
+    "validate_arguments",
 ]

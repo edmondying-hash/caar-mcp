@@ -42,6 +42,7 @@ export {
 } from "./registry.js";
 export type {
   AnthropicToolDefinition,
+  FunctionHandler,
   IssueFunctionCapcertOptions,
   OpenAiToolDefinition,
   RegisterFunctionOptions,
@@ -50,6 +51,9 @@ export type {
   ToolFormat,
   VerifyToolListOptions,
 } from "./registry.js";
+
+export { validateArguments } from "./schema.js";
+export type { ArgumentValidator } from "./schema.js";
 
 export {
   CALL_PATH,

@@ -42,6 +42,7 @@ import {
   UnknownTool,
 } from "./errors.js";
 import { FunctionRegistry } from "./functions/registry.js";
+import { type ArgumentValidator, validateArguments } from "./functions/schema.js";
 import { signToolManifest, verifyToolManifest } from "./functions/manifest.js";
 import {
   DEFAULT_FUTURE_SKEW_MS,
@@ -231,6 +232,8 @@ export interface CaarServerMiddlewareOptions {
   serverBackingCapcerts?: readonly CapCert[] | null;
   /** Verified CapCerts and parent hops, so a client may omit `_meta.caar.present` once seen. */
   artifactCache?: ArtifactStore;
+  /** Replaces the built-in JSON Schema argument check. It must throw on invalid arguments. */
+  argumentValidator?: ArgumentValidator | null;
 }
 
 function toWireResult(value: unknown): WireToolResult {
@@ -343,8 +346,13 @@ export function caarServerMiddleware(
     revoked = null,
     serverBackingCapcerts = null,
     artifactCache = new ArtifactCache(),
+    argumentValidator = null,
   } = options;
   const backing = [...(serverBackingCapcerts ?? [])];
+  if (argumentValidator !== null && typeof argumentValidator !== "function") {
+    throw new Malformed("argumentValidator must be callable");
+  }
+  const validateArgs: ArgumentValidator = argumentValidator ?? validateArguments;
 
   const serverBody = loadCapcertSet(serverCapcert, backing, anchor, {
     now: now(),
@@ -394,6 +402,7 @@ export function caarServerMiddleware(
       if (tool === undefined) {
         throw new Malformed("server CapCert list is empty");
       }
+      validateArgs(rawArgs, tool.parameters);
       const serverNow = serverCerts[0]!;
       const rawOutcome = await tool.fn(rawArgs);
       const wire = toWireResult(rawOutcome);

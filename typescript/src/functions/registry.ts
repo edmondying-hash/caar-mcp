@@ -31,7 +31,11 @@ const OPENAI_TOP = new Set(["type", "function"]);
 const OPENAI_FUNCTION = new Set(["name", "description", "parameters"]);
 const ANTHROPIC_TOP = new Set(["name", "description", "input_schema"]);
 
-export type SyncFunctionHandler = (args: Record<string, unknown>) => unknown;
+export type FunctionHandler = (
+  args: Record<string, unknown>,
+) => unknown | Promise<unknown>;
+/** Backwards-compatible name; synchronous and async handlers are both allowed. */
+export type SyncFunctionHandler = FunctionHandler;
 
 export interface OpenAiToolDefinition {
   type: "function";
@@ -98,7 +102,7 @@ export class RegisteredFunction {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
-  fn: SyncFunctionHandler;
+  fn: FunctionHandler;
   readonly scopes: readonly string[];
   bindings?: Record<string, unknown>;
 
@@ -106,7 +110,7 @@ export class RegisteredFunction {
     name: string;
     description: string;
     parameters: Record<string, unknown>;
-    fn: SyncFunctionHandler;
+    fn: FunctionHandler;
     scopes: readonly string[];
     bindings?: Record<string, unknown>;
   }) {
@@ -147,7 +151,8 @@ export class FunctionRegistry {
     return spec;
   }
 
-  register(fn: SyncFunctionHandler, options: RegisterFunctionOptions): RegisteredFunction {
+  /** Register a callable. Async handlers are attested the same way; invoke them with `dispatchAsync`. */
+  register(fn: FunctionHandler, options: RegisterFunctionOptions): RegisteredFunction {
     const { name, description, parameters, scopes, bindings } = options;
     if (typeof name !== "string" || !name) {
       throw new Malformed("function name must be a non-empty string");
@@ -157,9 +162,6 @@ export class FunctionRegistry {
     }
     if (typeof fn !== "function") {
       throw new Malformed("function handler must be a callable function");
-    }
-    if (fn.constructor?.name === "AsyncFunction") {
-      throw new Malformed("async functions are not supported by synchronous FunctionVerifier");
     }
     if (typeof description !== "string" || !description) {
       throw new Malformed("function description must be a non-empty string");

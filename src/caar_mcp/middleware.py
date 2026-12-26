@@ -42,6 +42,7 @@ from caar_mcp.errors import (
 )
 from caar_mcp.functions.manifest import sign_tool_manifest, verify_tool_manifest
 from caar_mcp.functions.registry import FunctionRegistry, RegisteredFunction
+from caar_mcp.functions.schema import ArgumentValidator, validate_arguments
 from caar_mcp.hop import CTX_MCP, DEFAULT_FUTURE_SKEW, SignedHop, VerifiedHop, decode_token, sign_hop, verify_hop
 from caar_mcp.present import ArtifactCache
 from caar_mcp.keys import public_key_b64u, same_digest, same_public_key
@@ -127,6 +128,7 @@ def caar_server_middleware(
     revoked: set[str] | None = None,
     server_backing_capcerts: list[dict[str, Any]] | None = None,
     artifact_cache: ArtifactCache | None = None,
+    argument_validator: ArgumentValidator | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Return middleware that refuses ``tools/call`` unless the hop verifies.
 
@@ -141,6 +143,9 @@ def caar_server_middleware(
     its first call.
     """
     clock = now or utc_now
+    if argument_validator is not None and not callable(argument_validator):
+        raise Malformed("argument_validator must be callable")
+    validator: ArgumentValidator = argument_validator or validate_arguments
     cache = nonce_cache if nonce_cache is not None else NonceCache()
     artifacts = artifact_cache if artifact_cache is not None else ArtifactCache()
     backing = list(server_backing_capcerts or [])
@@ -234,9 +239,13 @@ def caar_server_middleware(
                 revoked=revoked,
                 tool_name=verified.tool_name,
             )
+            tool = None
             for server_now in server_certs:
-                _enforce_server_policy(attested, server_now, verified)
+                tool = _enforce_server_policy(attested, server_now, verified)
             server_now = server_certs[0]
+            if tool is None:
+                raise Malformed("server CapCert list is empty")
+            validator(arguments, tool.parameters)
             result = await call_next(ctx)
             if not isinstance(result, dict):
                 raise Malformed("tools/call result was not a wire object")
@@ -522,7 +531,7 @@ def _enforce_server_policy(
     attested: AttestedTools,
     server_cert: dict[str, Any],
     hop: VerifiedHop,
-) -> None:
+) -> Any:
     if hop.tool_name not in attested.required_scopes:
         raise ScopeViolation(f"tool {hop.tool_name!r} is not an attested tool")
     required = attested.required_scopes[hop.tool_name]
@@ -544,3 +553,4 @@ def _enforce_server_policy(
         raise ToolPoisoned("live tool does not match the server CapCert tool digest")
     if not same_sha256(hop.tool_digest, live):
         raise ToolPoisoned("hop tool_digest does not match the live tool")
+    return tool

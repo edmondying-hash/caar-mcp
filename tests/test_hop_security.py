@@ -269,13 +269,17 @@ def test_failed_verification_does_not_consume_the_nonce() -> None:
     check(hop, anchor, nonce_cache=nonces)
 
 
-def test_nonce_cache_fails_closed_when_full() -> None:
+def test_nonce_cache_evicts_oldest_at_capacity_instead_of_refusing() -> None:
     _, anchor, subject, cert, _ = materials()
     nonces = NonceCache(max_entries=1)
-    check(mint(subject, cert, anchor), anchor, nonce_cache=nonces)
-    with pytest.raises(Exception) as raised:
-        check(mint(subject, cert, anchor), anchor, nonce_cache=nonces)
-    assert raised.value.code == "nonce_cache_full"
+    first = mint(subject, cert, anchor)
+    second = mint(subject, cert, anchor)
+    check(first, anchor, nonce_cache=nonces)
+    # Distinct legitimate hop accepted at capacity; the oldest entry is evicted.
+    check(second, anchor, nonce_cache=nonces)
+    assert len(nonces) == 1
+    with pytest.raises(ReplayError):
+        check(second, anchor, nonce_cache=nonces)
 
 
 def test_expired_hop_is_rejected() -> None:

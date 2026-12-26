@@ -283,17 +283,15 @@ describe("hop v1: request binding and replay", () => {
     check(hop, anchor, { nonceCache });
   });
 
-  it("fails closed when the nonce store is full", () => {
+  it("evicts the oldest nonce at capacity instead of refusing a valid hop", () => {
     const { anchor, subject, cert } = materials();
     const nonceCache = new NonceCache({ maxEntries: 1 });
-    check(mint(subject, cert, anchor), anchor, { nonceCache });
-    let code = "";
-    try {
-      check(mint(subject, cert, anchor), anchor, { nonceCache });
-    } catch (err) {
-      code = (err as { code: string }).code;
-    }
-    expect(code).toBe("nonce_cache_full");
+    const first = mint(subject, cert, anchor);
+    const second = mint(subject, cert, anchor);
+    check(first, anchor, { nonceCache });
+    check(second, anchor, { nonceCache });
+    expect(nonceCache.size).toBe(1);
+    expect(() => check(second, anchor, { nonceCache })).toThrow(ReplayError);
   });
 
   it("rejects expired hops and hops that outlive the CapCert", () => {

@@ -384,17 +384,16 @@ describe("Security hardening", () => {
     ).toThrow(Malformed);
   });
 
-  it("rejects async function registration and returns malformed for invalid arguments without masking TypeError", async () => {
+  it("registers async functions and returns malformed for invalid arguments without masking TypeError", async () => {
     const registry = new FunctionRegistry();
     const asyncFn = async (args: Record<string, unknown>) => String(args.account);
-    expect(() =>
-      registry.register(asyncFn as unknown as (args: Record<string, unknown>) => unknown, {
-        name: "async_balance",
-        description: "Async tool.",
-        parameters: SCHEMA,
-        scopes: ["ledger.read"],
-      }),
-    ).toThrow(Malformed);
+    registry.register(asyncFn, {
+      name: "async_balance",
+      description: "Async tool.",
+      parameters: SCHEMA,
+      scopes: ["ledger.read"],
+    });
+    expect(registry.digest("async_balance")).toHaveLength(64);
 
     const clock = new Clock();
     const buggyTool = (args: Record<string, unknown>) => {
