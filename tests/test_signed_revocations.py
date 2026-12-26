@@ -79,7 +79,7 @@ def test_tampered_signed_revocation_list_is_refused() -> None:
         issued_at=NOW,
     )
     tampered = copy.deepcopy(document)
-    tampered["revoked"].append("attacker-cert")
+    tampered["revoked"] = ["attacker-cert"]
     with pytest.raises(RevocationSignatureInvalid):
         verify_revocation_list(tampered, anchor=anchor, now=NOW)
 

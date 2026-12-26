@@ -72,7 +72,7 @@ describe("signed revocation lists", () => {
       issuedAt: NOW,
     });
     const tampered = structuredClone(document);
-    tampered.revoked.push("attacker-cert");
+    tampered.revoked = ["attacker-cert"];
     expect(() => verifyRevocationList(tampered, { anchor, now: NOW })).toThrow(
       RevocationSignatureInvalid,
     );
