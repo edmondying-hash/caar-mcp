@@ -73,7 +73,7 @@ def reset_calls() -> None:
 
 
 class Harness:
-    def __init__(self, allowed_tools: list[str] | None = None) -> None:
+    def __init__(self, allowed_tools: list[str] | None = None, on_event=None) -> None:
         reset_calls()
         self.clock = Clock()
         self.issuer_key = generate_private_key()
@@ -119,6 +119,7 @@ class Harness:
                 server_capcert=self.server_cert,
                 nonce_cache=self.nonce_cache,
                 now=self.clock,
+                on_event=on_event,
             )
         )
         self.client_mw = CaarClientMiddleware(
@@ -127,6 +128,7 @@ class Harness:
             anchor=self.anchor,
             server_capcert=self.server_cert,
             now=self.clock,
+            on_event=on_event,
         )
 
     def calls(self) -> dict[str, int]:

@@ -26,6 +26,7 @@ from caar_mcp.anchor import (
     require_one_subject,
 )
 from caar_mcp.canonical import canonicalize
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     AnchorNotAccepted,
     CapCertEpochMismatch,
@@ -644,6 +645,37 @@ def _epoch_in_window(epoch: int, current: int, grace: int) -> bool:
 
 
 def verify_capcert(
+    cert: dict[str, Any],
+    anchor: TrustAnchor | Any,
+    now: datetime | None = None,
+    *,
+    revoked: set[str] | None = None,
+    expected_role: str | None = None,
+    tool_name: str | None = None,
+    enforce_policy: bool = True,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    cert_id = cert.get("cert_id") if isinstance(cert, dict) else None
+    try:
+        result = _verify_capcert(
+            cert, anchor, now, revoked=revoked, expected_role=expected_role,
+            tool_name=tool_name, enforce_policy=enforce_policy,
+        )
+    except Exception as exc:
+        emit(
+            on_event, "capcert_rejected",
+            code=getattr(exc, "code", "error"), message=str(exc), cert_id=cert_id,
+        )
+        raise
+    emit(
+        on_event, "capcert_verified",
+        cert_id=result.get("cert_id"), issuer_id=result.get("issuer_id"),
+        role=result.get("role"), subject_id=result.get("subject_id"),
+    )
+    return result
+
+
+def _verify_capcert(
     cert: dict[str, Any],
     anchor: TrustAnchor | Any,
     now: datetime | None = None,

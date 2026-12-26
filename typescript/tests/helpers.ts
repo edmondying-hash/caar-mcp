@@ -94,7 +94,7 @@ export class McpHarness {
   readonly nonceCache = new NonceCache();
   readonly clientMw: CaarClientMiddleware;
 
-  constructor(options: { allowedTools?: string[] } = {}) {
+  constructor(options: { allowedTools?: string[]; onEvent?: (event: Record<string, unknown>) => void } = {}) {
     resetCalls();
     const allowedTools = options.allowedTools ?? ["ledger_balance"];
     this.anchor = new TrustAnchor("caar-root", publicKeyOf(this.issuerKey), 1);
@@ -144,6 +144,7 @@ export class McpHarness {
       serverCapcert: this.serverCert,
       nonceCache: this.nonceCache,
       now: this.clock.now,
+      onEvent: options.onEvent ?? null,
     });
     this.clientMw = new CaarClientMiddleware({
       privateKey: this.clientKey,
@@ -151,6 +152,7 @@ export class McpHarness {
       anchor: this.anchor,
       serverCapcert: this.serverCert,
       now: this.clock.now,
+      onEvent: options.onEvent ?? null,
     });
   }
 

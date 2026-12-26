@@ -22,6 +22,7 @@ from typing import Any
 from caar_mcp.binding import BINDING_VERSION, digest_hex_ok, tool_binding_material
 from caar_mcp.canonical import canonicalize, json_digest, sha256_hex
 from caar_mcp.capcert import ROLE_SERVER, TrustAnchor, cert_not_after, verify_capcert
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     CapCertKeyMismatch,
     Malformed,
@@ -248,6 +249,36 @@ def _manifest_body(
 
 
 def verify_tool_manifest(
+    manifest: dict[str, Any],
+    *,
+    anchor: TrustAnchor | Any,
+    now: datetime | None = None,
+    revoked: set[str] | None = None,
+    max_future_skew: timedelta = DEFAULT_FUTURE_SKEW,
+    check_expiry: bool = True,
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    service_id = manifest.get("service_id") if isinstance(manifest, dict) else None
+    try:
+        result = _verify_tool_manifest(
+            manifest, anchor=anchor, now=now, revoked=revoked,
+            max_future_skew=max_future_skew, check_expiry=check_expiry,
+        )
+    except Exception as exc:
+        emit(
+            on_event, "manifest_rejected",
+            code=getattr(exc, "code", "error"), message=str(exc), service_id=service_id,
+        )
+        raise
+    emit(
+        on_event, "manifest_verified",
+        service_id=result.get("service_id"),
+        tools=[entry["name"] for entry in result.get("tools", [])],
+    )
+    return result
+
+
+def _verify_tool_manifest(
     manifest: dict[str, Any],
     *,
     anchor: TrustAnchor | Any,

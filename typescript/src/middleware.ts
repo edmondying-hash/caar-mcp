@@ -41,6 +41,7 @@ import {
   ToolPoisoned,
   UnknownTool,
 } from "./errors.js";
+import { type EventCallback, emit } from "./events.js";
 import { FunctionRegistry } from "./functions/registry.js";
 import { type ArgumentValidator, validateArguments } from "./functions/schema.js";
 import { signToolManifest, verifyToolManifest } from "./functions/manifest.js";
@@ -234,6 +235,8 @@ export interface CaarServerMiddlewareOptions {
   artifactCache?: ArtifactStore;
   /** Replaces the built-in JSON Schema argument check. It must throw on invalid arguments. */
   argumentValidator?: ArgumentValidator | null;
+  /** Optional verification observability callback. */
+  onEvent?: EventCallback | null;
 }
 
 function toWireResult(value: unknown): WireToolResult {
@@ -347,6 +350,7 @@ export function caarServerMiddleware(
     serverBackingCapcerts = null,
     artifactCache = new ArtifactCache(),
     argumentValidator = null,
+    onEvent = null,
   } = options;
   const backing = [...(serverBackingCapcerts ?? [])];
   if (argumentValidator !== null && typeof argumentValidator !== "function") {
@@ -389,6 +393,7 @@ export function caarServerMiddleware(
         maxFutureSkewMs,
         freshnessWindowMs,
         revoked,
+        onEvent,
       });
       const serverCerts = serverCapcertsForCall(serverCapcert, backing, anchor, {
         now: now(),
@@ -423,12 +428,14 @@ export function caarServerMiddleware(
           ...(backing.length > 0 ? { server_backing_capcerts: backing } : {}),
         },
       };
+      emit(onEvent, "tools_call_ok", { tool: verified.toolName, jti: verified.jti });
       return {
         ...wire,
         _meta: meta,
       };
     } catch (err) {
       if (err instanceof CaarError) {
+        emit(onEvent, "tools_call_rejected", { code: err.code, message: err.message });
         throw new McpError(
           ErrorCode.InvalidParams,
           `caar: ${err.code}: ${err.message}`,
@@ -455,6 +462,7 @@ export function caarServerListHandler(
     now = utcNow,
     revoked = null,
     serverBackingCapcerts = null,
+    onEvent = null,
   } = options;
   const backing = [...(serverBackingCapcerts ?? [])];
   const serverBody = loadCapcertSet(serverCapcert, backing, anchor, {
@@ -492,9 +500,11 @@ export function caarServerListHandler(
           ...(backing.length > 0 ? { server_backing_capcerts: backing } : {}),
         },
       };
+      emit(onEvent, "tools_list_ok", { signed: true });
       return result;
     } catch (err) {
       if (err instanceof CaarError) {
+        emit(onEvent, "tools_list_rejected", { code: err.code, message: err.message });
         throw new McpError(ErrorCode.InvalidParams, `caar: ${err.code}: ${err.message}`, {
           caar_code: err.code,
         });
@@ -537,6 +547,8 @@ export interface CaarClientMiddlewareOptions {
   serverBackingCapcerts?: readonly CapCert[] | null;
   /** Attach `_meta.caar.present` to every call (default true; it rides in the body). */
   present?: boolean;
+  /** Optional verification observability callback. */
+  onEvent?: EventCallback | null;
 }
 
 export interface BuildMetaOptions {
@@ -573,6 +585,7 @@ export class CaarClientMiddleware {
   private readonly _maxFutureSkewMs: number;
   private readonly _revoked: ReadonlySet<string> | null;
   private readonly _present: boolean;
+  private readonly _onEvent: EventCallback | null;
 
   constructor(options: CaarClientMiddlewareOptions) {
     const {
@@ -587,8 +600,10 @@ export class CaarClientMiddleware {
       backingCapcerts = null,
       serverBackingCapcerts = null,
       present = true,
+      onEvent = null,
     } = options;
     this._present = present;
+    this._onEvent = onEvent;
     this._privateKey = privateKey;
     this._capcert = capcert;
     this._anchor = anchor;
@@ -711,6 +726,7 @@ export class CaarClientMiddleware {
       now: this._now(),
       revoked: this._revoked,
       maxFutureSkewMs: this._maxFutureSkewMs,
+      onEvent: this._onEvent,
     });
     const live = new Map(result.tools.map((tool) => [tool.name, tool]));
     for (const entry of verified.tools) {
@@ -792,6 +808,7 @@ export class CaarClientMiddleware {
       now: this._now(),
       revoked: this._revoked,
       expectedRole: ROLE_SERVER,
+      onEvent: this._onEvent,
     });
     const receipt = caar.receipt;
     if (!isPlainObject(receipt)) {
@@ -804,6 +821,7 @@ export class CaarClientMiddleware {
       resultDigest: resultDigestFromWire(result),
       now: this._now(),
       maxFutureSkewMs: this._maxFutureSkewMs,
+      onEvent: this._onEvent,
     });
     const status = result.isError ? "error" : "ok";
     if (body.status !== status) {

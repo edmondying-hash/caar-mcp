@@ -23,6 +23,7 @@ import {
 } from "./anchor.js";
 import { digestHexOk } from "./binding.js";
 import { canonicalize } from "./canonical.js";
+import { type EventCallback, emit } from "./events.js";
 import {
   AnchorNotAccepted,
   CapCertEpochMismatch,
@@ -600,6 +601,7 @@ export interface VerifyCapCertOptions {
   expectedRole?: CapCertRole | null;
   toolName?: string | null;
   enforcePolicy?: boolean;
+  onEvent?: EventCallback | null;
 }
 
 /**
@@ -612,7 +614,7 @@ export interface VerifyCapCertOptions {
  * certificate. Hop and server call paths check that every required anchor
  * was presented.
  */
-export function verifyCapcert(
+function verifyCapcertInternal(
   cert: unknown,
   anchor: unknown,
   options: VerifyCapCertOptions = {},
@@ -868,4 +870,31 @@ export function serverCapcertsForCall(
 export function defaultWindow(now: Date, ttlMs: number = 60 * 60 * 1000): [Date, Date] {
   const base = ensureUtc(now, "now");
   return [new Date(base.getTime() - 1000), new Date(base.getTime() + ttlMs)];
+}
+
+/** Verify `cert` under `anchor`; emits optional `onEvent` verification events. */
+export function verifyCapcert(
+  cert: unknown,
+  anchor: unknown,
+  options: VerifyCapCertOptions = {},
+): CapCert {
+  const { onEvent = null, ...rest } = options;
+  const certId = isPlainObject(cert) ? cert.cert_id : null;
+  try {
+    const result = verifyCapcertInternal(cert, anchor, rest);
+    emit(onEvent, "capcert_verified", {
+      cert_id: result.cert_id,
+      issuer_id: result.issuer_id,
+      role: result.role,
+      subject_id: result.subject_id,
+    });
+    return result;
+  } catch (err) {
+    emit(onEvent, "capcert_rejected", {
+      code: (err as { code?: string }).code ?? "error",
+      message: err instanceof Error ? err.message : String(err),
+      cert_id: certId,
+    });
+    throw err;
+  }
 }

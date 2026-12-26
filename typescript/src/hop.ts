@@ -35,6 +35,7 @@ import {
   ScopeViolation,
   ToolPoisoned,
 } from "./errors.js";
+import { type EventCallback, emit } from "./events.js";
 import {
   algorithmOfPublicKey,
   b64uDecode,
@@ -532,6 +533,7 @@ export interface VerifyHopOptions {
   maxFutureSkewMs?: number;
   freshnessWindowMs?: number;
   revoked?: ReadonlySet<string> | null;
+  onEvent?: EventCallback | null;
 }
 
 /**
@@ -542,7 +544,7 @@ export interface VerifyHopOptions {
  * artifact throws `ArtifactUnknown` before any nonce is consumed. On success
  * the nonce is recorded and the CapCerts and parent tokens are cached.
  */
-export function verifyHop(token: unknown, options: VerifyHopOptions): VerifiedHop {
+function verifyHopInternal(token: unknown, options: VerifyHopOptions): VerifiedHop {
   const { nonceCache, recordNonce = true, freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS } = options;
   checkStoreWindow(recordNonce, nonceCache?.windowMs, freshnessWindowMs);
   const { verified, nowDate } = verifyTop(token, options);
@@ -558,7 +560,7 @@ export interface VerifyHopAsyncOptions extends Omit<VerifyHopOptions, "nonceCach
 }
 
 /** `verifyHop` with an async nonce store. Signature checks stay synchronous. */
-export async function verifyHopAsync(token: unknown, options: VerifyHopAsyncOptions): Promise<VerifiedHop> {
+async function verifyHopAsyncInternal(token: unknown, options: VerifyHopAsyncOptions): Promise<VerifiedHop> {
   const { nonceStore, recordNonce = true, freshnessWindowMs = DEFAULT_FRESHNESS_WINDOW_MS } = options;
   checkStoreWindow(recordNonce, nonceStore.windowMs, freshnessWindowMs);
   const { verified, nowDate } = verifyTop(token, options);
@@ -856,5 +858,56 @@ function checkDownstream(parent: VerifiedHop, child: HopClaims): void {
   }
   if (child.exp > parent.claims.exp) {
     throw new DownstreamViolation("child hop outlives the parent grant");
+  }
+}
+
+/** Verify a v1 hop token; emits `hop_verified` / `hop_rejected` through `onEvent`. */
+export function verifyHop(token: unknown, options: VerifyHopOptions): VerifiedHop {
+  const { onEvent = null, ...rest } = options;
+  try {
+    const result = verifyHopInternal(token, rest);
+    emit(onEvent, "hop_verified", {
+      tool: result.toolName,
+      jti: result.jti,
+      audience: result.audience,
+      ctx: result.ctx,
+      args_digest: result.argsDigest,
+    });
+    return result;
+  } catch (err) {
+    emit(onEvent, "hop_rejected", {
+      code: (err as { code?: string }).code ?? "error",
+      message: err instanceof Error ? err.message : String(err),
+      audience: options.expectedAudience,
+      ctx: options.expectedCtx,
+    });
+    throw err;
+  }
+}
+
+/** `verifyHop` with an async nonce store, with optional events. */
+export async function verifyHopAsync(
+  token: unknown,
+  options: VerifyHopAsyncOptions,
+): Promise<VerifiedHop> {
+  const { onEvent = null, ...rest } = options;
+  try {
+    const result = await verifyHopAsyncInternal(token, rest as VerifyHopAsyncOptions);
+    emit(onEvent, "hop_verified", {
+      tool: result.toolName,
+      jti: result.jti,
+      audience: result.audience,
+      ctx: result.ctx,
+      args_digest: result.argsDigest,
+    });
+    return result;
+  } catch (err) {
+    emit(onEvent, "hop_rejected", {
+      code: (err as { code?: string }).code ?? "error",
+      message: err instanceof Error ? err.message : String(err),
+      audience: options.expectedAudience,
+      ctx: options.expectedCtx,
+    });
+    throw err;
   }
 }

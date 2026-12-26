@@ -28,6 +28,7 @@ from caar_mcp.capcert import (
     server_capcerts_for_call,
     verify_capcert,
 )
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     ArtifactUnknown,
     CaarError,
@@ -307,6 +308,7 @@ class FunctionVerifier:
         server_backing_capcerts: list[dict[str, Any]] | None = None,
         artifact_cache: ArtifactCache | None = None,
         argument_validator: ArgumentValidator | None = None,
+        on_event: EventCallback | None = None,
     ) -> None:
         if not isinstance(registry, FunctionRegistry):
             raise Malformed("registry must be a FunctionRegistry")
@@ -326,6 +328,7 @@ class FunctionVerifier:
         self._freshness_window = freshness_window
         self._revoked = revoked
         self._argument_validator: ArgumentValidator = argument_validator or validate_arguments
+        self._on_event = on_event
         self._published_manifest: dict[str, Any] | None = None
         self._published_manifest_service_id: str | None = None
         self._published_manifest_ttl: timedelta = DEFAULT_MANIFEST_TTL
@@ -360,6 +363,7 @@ class FunctionVerifier:
             max_future_skew=self._max_future_skew,
             freshness_window=self._freshness_window,
             revoked=self._revoked,
+            on_event=self._on_event,
         )
         if name != verified.tool_name:
             raise ScopeViolation("function name does not match the signed hop")
@@ -409,6 +413,7 @@ class FunctionVerifier:
         }
         if self.server_backing_capcerts:
             response["server_backing_capcerts"] = self.server_backing_capcerts
+        emit(self._on_event, "function_call_ok", tool=verified.tool_name, jti=verified.jti)
         return response
 
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -479,6 +484,7 @@ class FunctionVerifier:
             now,
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
+            on_event=self._on_event,
         )
         manifest = sign_tool_manifest(
             private_key=self._server_private_key,
@@ -574,6 +580,7 @@ class FunctionVerifier:
                 revoked=self._revoked,
                 max_future_skew=self._max_future_skew,
                 check_expiry=False,
+                on_event=self._on_event,
             )
             published = published_binding_digest(manifest, hop.tool_name)
             if not same_digest(published, live):

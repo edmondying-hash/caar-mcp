@@ -12,6 +12,7 @@
 import { type KeyObject } from "node:crypto";
 import { BINDING_VERSION, digestHexOk, toolBindingMaterial } from "../binding.js";
 import { canonicalize, jsonDigest, sha256Hex } from "../canonical.js";
+import { type EventCallback, emit } from "../events.js";
 import {
   CapCert,
   ROLE_SERVER,
@@ -278,10 +279,11 @@ export interface VerifyToolManifestOptions {
   revoked?: ReadonlySet<string> | null;
   maxFutureSkewMs?: number;
   checkExpiry?: boolean;
+  onEvent?: EventCallback | null;
 }
 
 /** Verify a manifest under the issuer anchor and the service subject key. */
-export function verifyToolManifest(
+function verifyToolManifestInternal(
   manifest: unknown,
   options: VerifyToolManifestOptions,
 ): ToolManifest {
@@ -627,4 +629,28 @@ function verifiedTools(tools: unknown, capcert: CapCert): ToolManifestEntry[] {
     throw new Malformed("tool manifest entries must be sorted by name");
   }
   return entries;
+}
+
+/** Verify a manifest under the issuer anchor, with optional verification events. */
+export function verifyToolManifest(
+  manifest: unknown,
+  options: VerifyToolManifestOptions,
+): ToolManifest {
+  const { onEvent = null, ...rest } = options;
+  const serviceId = isPlainObject(manifest) ? manifest.service_id : null;
+  try {
+    const result = verifyToolManifestInternal(manifest, rest);
+    emit(onEvent, "manifest_verified", {
+      service_id: result.service_id,
+      tools: result.tools.map((entry) => entry.name),
+    });
+    return result;
+  } catch (err) {
+    emit(onEvent, "manifest_rejected", {
+      code: (err as { code?: string }).code ?? "error",
+      message: err instanceof Error ? err.message : String(err),
+      service_id: serviceId,
+    });
+    throw err;
+  }
 }

@@ -31,6 +31,7 @@ from caar_mcp.capcert import (
     server_capcerts_for_call,
     verify_capcert,
 )
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.errors import (
     ArtifactUnknown,
     CaarError,
@@ -129,6 +130,7 @@ def caar_server_middleware(
     server_backing_capcerts: list[dict[str, Any]] | None = None,
     artifact_cache: ArtifactCache | None = None,
     argument_validator: ArgumentValidator | None = None,
+    on_event: EventCallback | None = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Return middleware that refuses ``tools/call`` unless the hop verifies.
 
@@ -200,11 +202,16 @@ def caar_server_middleware(
             try:
                 stamp_list(result)
             except CaarError as exc:
+                emit(on_event, "tools_list_rejected", code=exc.code, message=str(exc))
                 raise MCPError(
                     INVALID_PARAMS,
                     f"caar: {exc.code}: {exc}",
                     data={"caar_code": exc.code},
                 ) from exc
+            emit(
+                on_event, "tools_list_ok",
+                signed=bool((result.get("_meta") or {}).get("caar")) if isinstance(result, dict) else False,
+            )
             return result
         if ctx.method != "tools/call":
             return await call_next(ctx)
@@ -230,6 +237,7 @@ def caar_server_middleware(
                 max_future_skew=max_future_skew,
                 freshness_window=freshness_window,
                 revoked=revoked,
+                on_event=on_event,
             )
             server_certs = server_capcerts_for_call(
                 server_capcert,
@@ -267,8 +275,10 @@ def caar_server_middleware(
                 caar_meta["server_backing_capcerts"] = backing
             meta["caar"] = caar_meta
             result["_meta"] = meta
+            emit(on_event, "tools_call_ok", tool=verified.tool_name, jti=verified.jti)
             return result
         except CaarError as exc:
+            emit(on_event, "tools_call_rejected", code=exc.code, message=str(exc))
             data: dict[str, Any] = {"caar_code": exc.code}
             if isinstance(exc, ArtifactUnknown):
                 data["missing"] = list(exc.missing)
@@ -299,6 +309,7 @@ class CaarClientMiddleware:
         backing_capcerts: list[dict[str, Any]] | None = None,
         server_backing_capcerts: list[dict[str, Any]] | None = None,
         present: bool = True,
+        on_event: EventCallback | None = None,
     ) -> None:
         """``present`` attaches ``_meta.caar.present`` to every call (it rides in the body)."""
         self._present = bool(present)
@@ -312,6 +323,7 @@ class CaarClientMiddleware:
         self._hop_ttl = hop_ttl
         self._max_future_skew = max_future_skew
         self._revoked = revoked
+        self._on_event = on_event
         caller = load_capcert_set(
             capcert,
             self._backing,
@@ -349,6 +361,7 @@ class CaarClientMiddleware:
             self._now(),
             revoked=self._revoked,
             expected_role=ROLE_SERVER,
+            on_event=self._on_event,
         )
         pinned = server["tool_digests"].get(tool_name)
         if not isinstance(pinned, str):
@@ -447,6 +460,7 @@ class CaarClientMiddleware:
             now=self._now(),
             revoked=self._revoked,
             max_future_skew=self._max_future_skew,
+            on_event=self._on_event,
         )
         live = {tool.name: tool for tool in result.tools}
         for entry in verified["tools"]:
@@ -497,6 +511,7 @@ class CaarClientMiddleware:
             result_digest=result_digest_from_client(result),
             now=self._now(),
             max_future_skew=self._max_future_skew,
+            on_event=self._on_event,
         )
         status = "error" if result.is_error else "ok"
         if body["status"] != status:

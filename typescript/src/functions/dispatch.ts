@@ -59,6 +59,7 @@ import {
   signToolManifest,
   verifyToolManifest,
 } from "./manifest.js";
+import { type EventCallback, emit } from "../events.js";
 import { FunctionRegistry, RegisteredFunction } from "./registry.js";
 import { type ArgumentValidator, validateArguments } from "./schema.js";
 
@@ -392,6 +393,8 @@ export interface FunctionVerifierOptions {
   artifactCache?: ArtifactStore;
   /** Replaces the built-in JSON Schema argument check. It must throw on invalid arguments. */
   argumentValidator?: ArgumentValidator | null;
+  /** Optional verification observability callback. */
+  onEvent?: EventCallback | null;
 }
 
 /** Check a signed call, run the live function, and sign a receipt. */
@@ -408,6 +411,7 @@ export class FunctionVerifier {
   private readonly _freshnessWindowMs: number;
   private readonly _revoked: ReadonlySet<string> | null;
   private readonly _argumentValidator: ArgumentValidator;
+  private readonly _onEvent: EventCallback | null;
   private readonly _serverSubjectId: string;
   private _publishedManifest: ToolManifest | null = null;
   private _publishedManifestServiceId: string | null = null;
@@ -427,6 +431,7 @@ export class FunctionVerifier {
       serverBackingCapcerts = null,
       artifactCache = new ArtifactCache(),
       argumentValidator = null,
+      onEvent = null,
     } = options;
 
     if (!(registry instanceof FunctionRegistry)) {
@@ -449,6 +454,7 @@ export class FunctionVerifier {
     this._freshnessWindowMs = freshnessWindowMs;
     this._revoked = revoked;
     this._argumentValidator = argumentValidator ?? validateArguments;
+    this._onEvent = onEvent;
 
     const server = loadCapcertSet(serverCapcert, this.serverBackingCapcerts, anchor, {
       now: this._now(),
@@ -490,6 +496,7 @@ export class FunctionVerifier {
       maxFutureSkewMs: this._maxFutureSkewMs,
       freshnessWindowMs: this._freshnessWindowMs,
       revoked: this._revoked,
+      onEvent: this._onEvent,
     });
     if (name !== verified.toolName) {
       throw new ScopeViolation("function name does not match the signed hop");
@@ -538,6 +545,7 @@ export class FunctionVerifier {
     if (this.serverBackingCapcerts.length > 0) {
       response.server_backing_capcerts = this.serverBackingCapcerts;
     }
+    emit(this._onEvent, "function_call_ok", { tool: verified.toolName, jti: verified.jti });
     return response;
   }
 
@@ -602,6 +610,7 @@ export class FunctionVerifier {
       now,
       revoked: this._revoked,
       expectedRole: ROLE_SERVER,
+      onEvent: this._onEvent,
     });
     const manifest = signToolManifest({
       privateKey: this._serverPrivateKey,
@@ -701,6 +710,7 @@ export class FunctionVerifier {
         revoked: this._revoked,
         maxFutureSkewMs: this._maxFutureSkewMs,
         checkExpiry: false,
+        onEvent: this._onEvent,
       });
       const published = publishedBindingDigest(manifest, hop.toolName);
       if (!sameDigest(published, live)) {

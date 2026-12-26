@@ -16,6 +16,7 @@ from typing import Any
 
 from caar_mcp.canonical import canonicalize, digest_b64u_ok, json_digest_b64u
 from caar_mcp.errors import Malformed, ReceiptInvalid
+from caar_mcp.events import EventCallback, emit
 from caar_mcp.hop import SignedHop, VerifiedHop, decode_token
 from caar_mcp.present import token_digest
 from caar_mcp.keys import (
@@ -193,6 +194,41 @@ def _receipt_body(
 
 
 def verify_receipt(
+    receipt: dict[str, Any],
+    *,
+    server_subject_public_key: str,
+    server_cert_id: str,
+    hop: SignedHop | VerifiedHop | str,
+    result_digest: str,
+    server_subject_alg: str | None = None,
+    now: datetime | None = None,
+    max_age: timedelta = timedelta(minutes=5),
+    max_future_skew: timedelta = timedelta(seconds=60),
+    on_event: EventCallback | None = None,
+) -> dict[str, Any]:
+    receipt_id = receipt.get("receipt_id") if isinstance(receipt, dict) else None
+    try:
+        result = _verify_receipt(
+            receipt, server_subject_public_key=server_subject_public_key,
+            server_cert_id=server_cert_id, hop=hop, result_digest=result_digest,
+            server_subject_alg=server_subject_alg, now=now, max_age=max_age,
+            max_future_skew=max_future_skew,
+        )
+    except Exception as exc:
+        emit(
+            on_event, "receipt_rejected",
+            code=getattr(exc, "code", "error"), message=str(exc), receipt_id=receipt_id,
+        )
+        raise
+    emit(
+        on_event, "receipt_verified",
+        receipt_id=result.get("receipt_id"), tool_name=result.get("tool_name"),
+        status=result.get("status"), server_cert_id=result.get("server_cert_id"),
+    )
+    return result
+
+
+def _verify_receipt(
     receipt: dict[str, Any],
     *,
     server_subject_public_key: str,
