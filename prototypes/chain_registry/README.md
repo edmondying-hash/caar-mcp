@@ -50,7 +50,7 @@ A witness takes no requests. It has no address to attack, and a DNS name is need
 
 ### Run a witness on AWS Lambda
 
-`aws/` holds the wrapper and a CloudFormation template. The template has been linted but not deployed yet. It creates the function, a 5-minute schedule, the KMS key, a table for the last position, and a private bucket behind CloudFront. It has small ongoing costs.
+`aws/` holds the wrapper and a CloudFormation template. One demo witness has been deployed with it and refused cut, edited, and rewritten logs. It creates the function, a 5-minute schedule, the KMS key, a table for the last position, and a private bucket behind CloudFront. It has small ongoing costs.
 
 ```bash
 mkdir build && pip install --target build rfc8785
