@@ -149,15 +149,13 @@ The same issuer public key must not be trusted by two backends. Registration and
 
 `CachedRegistryBackend` (`chain:<registry-id>`) is an in-memory test double of a synced registry cache. It stores issuer keys, receiver-owned grants, and revocations. `trust` refuses the certificate when `now` is before `synced_at` or more than `max_age` after it (`anchor_cache_stale`, fail closed). It does not open a chain RPC. Nothing in this package speaks to a chain.
 
-## Future work: on-chain CapCerts
+## Future work: a registry with no central issuer
 
-Participants will self-issue CapCerts under an on-chain DID whose key can rotate (for example `did:ethr`). Receivers grant relationships on-chain, receiver-owned, in the same role `allowedDocTypes` plays for TEN. A registry contract with timelocked governance stores DID keys, grants, and revocations. Verifiers sync that contract in the background and verify from a local cache with a max-staleness limit, failing closed past it. The call path does not make a chain RPC. `CachedRegistryBackend` is the stand-in for that cache. The contract, the sync job, and DID resolution are not in v0.5.
+Participants will create their own post-quantum roots and sign their own CapCerts. Receivers decide which issuer may vouch for which subject, the same role `allowedDocTypes` plays for TEN. Keys, grants, and revocations go into an append-only log. Verifiers sync that log in the background and verify from a local cache with a max-staleness limit, failing closed past it. The call path does not wait for the log. `CachedRegistryBackend` is the stand-in for that cache.
 
-## Future work: on-chain CapCert
+The planned log is a small private one, not a public chain. Independent witnesses sign its height and head with ML-DSA-65, and verifiers need a quorum of them, so trust in the log is post-quantum too. An earlier plan used a Solana program. A full ML-DSA-65 verify likely exceeds its compute limit per transaction, and the chain's own signatures are classical. The current issuer stays available as a fallback anchor.
 
-The planned path is a Rust program on Solana, not a Solidity contract, so verification cost is not exposed to EVM gas spikes. A full ML-DSA-65 or SLH-DSA verify likely exceeds Solana's 1.4 million compute units per transaction. Until a native post-quantum verify syscall exists, verification stays off-chain and the chain holds a small anchor: the cert id, the thumbprint, and the issuer key id. Measure the compute-unit cost on devnet before any mainnet work.
-
-[`prototypes/chain_registry`](prototypes/chain_registry/README.md) simulates the chain-neutral part: post-quantum signed records, guardian recovery, and the verifier's sync. The ledger orders digests only. It does not choose a chain.
+[`prototypes/chain_registry`](prototypes/chain_registry/README.md) has a working prototype with its known limits. None of it is part of the `caar_mcp` package.
 
 ## Cuts relative to the v3 runtime
 

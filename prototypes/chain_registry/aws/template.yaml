@@ -1,0 +1,196 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CAAR registry witness (prototype). No inbound endpoint; publishes one signed file.
+
+Parameters:
+  WitnessName: {Type: String, AllowedPattern: "[a-z0-9-]{1,40}"}
+  LogUrl: {Type: String, AllowedPattern: "https://.+"}
+  LogId: {Type: String, AllowedPattern: "[0-9a-f]{64}"}
+  CodeBucket: {Type: String}
+  CodeKey: {Type: String}
+  AlertEmail: {Type: String, Default: ""}
+  DomainName: {Type: String, Default: "", Description: "Optional, e.g. witness1.example.com"}
+  CertificateArn: {Type: String, Default: "", Description: "ACM certificate in us-east-1; needed with DomainName"}
+
+Conditions:
+  HasDomain: !Not [!Equals [!Ref DomainName, ""]]
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Rules:
+  DomainNeedsCertificate:
+    RuleCondition: !Not [!Equals [!Ref DomainName, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, ""]]
+        AssertDescription: DomainName needs CertificateArn
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+
+  # The role may use exactly one key, one table, one object, and its own logs.
+  Access:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref Role
+      PolicyName: witness
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Action: kms:Sign, Resource: !GetAtt Key.Arn}
+          - {Effect: Allow, Action: [dynamodb:GetItem, dynamodb:PutItem], Resource: !GetAtt Table.Arn}
+          - {Effect: Allow, Action: s3:PutObject, Resource: !Sub "${Bucket.Arn}/page.json"}
+          - {Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !GetAtt Logs.Arn}
+
+  # Account administrators manage the key but this policy does not let them sign.
+  Key:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: CAAR witness signing key
+      KeySpec: ML_DSA_65
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountManagesButDoesNotSign
+            Effect: Allow
+            Principal: {AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}
+            Action: ["kms:Describe*", "kms:Get*", "kms:List*", "kms:PutKeyPolicy", "kms:UpdateKeyDescription", "kms:TagResource", "kms:UntagResource", "kms:EnableKey", "kms:DisableKey", "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion"]
+            Resource: "*"
+          - Sid: WitnessSigns
+            Effect: Allow
+            Principal: {AWS: !GetAtt Role.Arn}
+            Action: kms:Sign
+            Resource: "*"
+            Condition: {StringEquals: {"kms:SigningAlgorithm": ML_DSA_SHAKE_256}}
+
+  # Losing this table would let the witness sign a different history.
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      AttributeDefinitions: [{AttributeName: log, AttributeType: S}]
+      KeySchema: [{AttributeName: log, KeyType: HASH}]
+
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 30}
+
+  Function:
+    Type: AWS::Lambda::Function
+    DependsOn: Access
+    Properties:
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: handler.handler
+      Role: !GetAtt Role.Arn
+      Timeout: 60
+      MemorySize: 256
+      Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref CodeKey}
+      LoggingConfig: {LogGroup: !Ref Logs}
+      Environment:
+        Variables:
+          WITNESS_NAME: !Ref WitnessName
+          LOG_URL: !Ref LogUrl
+          LOG_ID: !Ref LogId
+          KEY_ID: !Ref Key
+          TABLE: !Ref Table
+          BUCKET: !Ref Bucket
+
+  Schedule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      Targets: [{Id: witness, Arn: !GetAtt Function.Arn}]
+
+  ScheduleMayInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Function
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Schedule.Arn
+
+  Alerts:
+    Type: AWS::SNS::Topic
+    Condition: HasEmail
+    Properties:
+      Subscription: [{Protocol: email, Endpoint: !Ref AlertEmail}]
+
+  NotSigning:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasEmail
+    Properties:
+      AlarmDescription: The witness refused to sign or stopped running. The log may have been rewritten.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref Function}]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Alerts]
+
+  OriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-witness"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Site:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        Aliases: !If [HasDomain, [!Ref DomainName], !Ref "AWS::NoValue"]
+        ViewerCertificate: !If
+          - HasDomain
+          - {AcmCertificateArn: !Ref CertificateArn, SslSupportMethod: sni-only, MinimumProtocolVersion: TLSv1.2_2021}
+          - {CloudFrontDefaultCertificate: true}
+        Origins:
+          - Id: page
+            DomainName: !GetAtt Bucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccess.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+        DefaultCacheBehavior:
+          TargetOriginId: page
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # AWS managed: CachingDisabled
+
+  SiteMayRead:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub "${Bucket.Arn}/page.json"
+            Condition: {StringEquals: {"AWS:SourceArn": !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Site}"}}
+
+Outputs:
+  PageUrl: {Value: !Sub "https://${Site.DomainName}/page.json"}
+  DnsTarget: {Value: !GetAtt Site.DomainName}
+  KeyId: {Value: !Ref Key}

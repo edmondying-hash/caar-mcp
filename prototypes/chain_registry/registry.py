@@ -140,6 +140,17 @@ class Entry:
         return json_digest([self.time.isoformat(), self.party, self.digest, list(self.writers or ()), self.prev])
 
 
+def entry_to_wire(entry: Entry) -> dict[str, Any]:
+    """The published form, as ``witness.py`` reads it."""
+    writers = None if entry.writers is None else list(entry.writers)
+    return {"time": entry.time.isoformat(), "party": entry.party, "digest": entry.digest, "writers": writers, "prev": entry.prev}
+
+
+def entry_from_wire(value: Mapping[str, Any]) -> Entry:
+    writers = None if value["writers"] is None else tuple(value["writers"])
+    return Entry(datetime.fromisoformat(value["time"]), value["party"], value["digest"], writers, value["prev"])
+
+
 def party_id_for(inception_digest: str, writers: Sequence[str]) -> str:
     """Self-certifying id. Opening a log with other writers gives another id."""
     return "party-" + json_digest([inception_digest, sorted(writers)])
@@ -383,16 +394,22 @@ class SyncedRegistryBackend:
                     return view[:height]
         raise RegistryError("no quorum of nodes agrees on a ledger")
 
-    def sync(self, views: Sequence[Sequence[Entry]], documents: Mapping[str, Any]) -> None:
-        """Replace the cache. On any error the old cache stays and goes stale by itself."""
+    def sync(self, views: Sequence[Sequence[Entry]], documents: Mapping[str, Any], *, as_of: datetime | None = None) -> None:
+        """Replace the cache. On any error the old cache stays and goes stale by itself.
+
+        ``as_of`` is when a quorum of witnesses last vouched for the view. Without
+        it the newest entry's own time counts.
+        """
         entries = self._agreed(views)
+        if as_of is not None and any(len(view) != len(entries) for view in views):
+            raise RegistryError("part of the witnessed log would be dropped")
         height, head = self._seen
         if len(entries) < height or (height and entries[height - 1].hash != head):
             raise RollbackDetected("ledger view conflicts with one already seen")
         own = replay(entries, self.party, documents)
         if own is None:
             raise RegistryError("this verifier's own party is not on the ledger")
-        now = entries[-1].time
+        now = entries[-1].time if as_of is None else max(as_of, entries[-1].time)
         bodies = [body for at, body in own.grants.values() if at <= now]
         live: dict[str, CachedRegistryBackend] = {}
         known: dict[str, str] = {}

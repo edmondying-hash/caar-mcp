@@ -7,9 +7,11 @@ The ledger is simulated in this process. Keys are made here and thrown away.
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timedelta, timezone
 
 import registry as reg
+import witness as wit
 from caar_mcp import (
     AcceptAnyOf,
     FunctionCaller,
@@ -23,7 +25,8 @@ from caar_mcp import (
     public_key_b64u,
 )
 from caar_mcp.errors import CaarError
-from caar_mcp.signer import MLDSA65Ed25519Signer as PQ
+from caar_mcp.keys import load_public_key, sign_bytes, verify_bytes
+from caar_mcp.signer import MLDSA65Ed25519Signer as PQ, MLDSA65Signer
 
 DELAY = timedelta(days=2)
 
@@ -107,6 +110,38 @@ def main() -> None:
 
     # 5. Certificates from the current issuer still work.
     print(f"5. fallback, certificates from the current issuer: result {call(*connect(ten_key, 'current-issuer', None))}")
+
+    # 6. Four witnesses sign the log's height and head. Any three are enough.
+    log = [reg.entry_to_wire(entry) for entry in ledger.entries]
+    log_id = wit.entry_hash(log[0])
+    keys = {f"witness{n}": MLDSA65Signer() for n in range(1, 5)}
+    stores = {name: wit.MemoryStore() for name in keys}
+
+    def raw(text: str) -> bytes:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+    def witness(name: str, entries: list) -> dict:
+        sign = lambda message: raw(sign_bytes(keys[name], message))  # noqa: E731
+        return wit.run_once(name=name, log_id=log_id, entries=entries, store=stores[name], sign=sign, now=now)
+
+    def check(name: str):
+        public = load_public_key(public_key_b64u(keys[name].public_key()), alg=keys[name].alg)
+
+        def verify(message: bytes, signature: bytes) -> bool:
+            verify_bytes(public, base64.urlsafe_b64encode(signature).rstrip(b"=").decode(), message, kind="root")
+            return True
+
+        return verify
+
+    pages = [witness(name, log) for name in keys]
+    height, _ = wit.agreed(log, pages[:3], log_id=log_id, witnesses={name: check(name) for name in keys}, quorum=3, now=now)
+    print(f"6. one witness is down, three of four still vouch for all {height} log entries")
+    try:
+        witness("witness1", log[:-2])  # the revocation is cut out of the log
+    except wit.LogRewritten as exc:
+        print(f"   the revocation is removed from the log: witness refuses ({exc})")
+    else:
+        raise SystemExit("a witness signed a rewritten log")
 
     sizes = {doc["kind"]: reg.document_size(doc) for doc in docs.values()}
     print("record sizes (bytes): " + ", ".join(f"{kind} {size}" for kind, size in sizes.items()) + "; on the ledger: 32 each")
