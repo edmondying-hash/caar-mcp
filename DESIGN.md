@@ -157,6 +157,8 @@ Participants will self-issue CapCerts under an on-chain DID whose key can rotate
 
 The planned path is a Rust program on Solana, not a Solidity contract, so verification cost is not exposed to EVM gas spikes. A full ML-DSA-65 or SLH-DSA verify likely exceeds Solana's 1.4 million compute units per transaction. Until a native post-quantum verify syscall exists, verification stays off-chain and the chain holds a small anchor: the cert id, the thumbprint, and the issuer key id. Measure the compute-unit cost on devnet before any mainnet work.
 
+[`prototypes/chain_registry`](prototypes/chain_registry/README.md) simulates the chain-neutral part: post-quantum signed records, guardian recovery, and the verifier's sync. The ledger orders digests only. It does not choose a chain.
+
 ## Cuts relative to the v3 runtime
 
 Left out on purpose, because this slice is the middleware and the certificates, not the rest of the draft:
