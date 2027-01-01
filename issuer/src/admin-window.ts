@@ -18,12 +18,20 @@ export interface AdminWindow {
   timeZone: string;
 }
 
-export const DEFAULT_ADMIN_WINDOW: AdminWindow = Object.freeze({
-  startSeconds: 12 * 3600,
+/** Demo-mode fallback. Production has no default and must set every value. */
+export const DEMO_ADMIN_WINDOW: AdminWindow = Object.freeze({
+  startSeconds: 0,
   durationSeconds: 60,
   skewSeconds: 15,
-  timeZone: "America/New_York",
+  timeZone: "UTC",
 });
+
+const WINDOW_SETTINGS = [
+  "CAAR_ISSUER_ADMIN_WINDOW",
+  "CAAR_ISSUER_ADMIN_WINDOW_TZ",
+  "CAAR_ISSUER_ADMIN_WINDOW_SECONDS",
+  "CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS",
+] as const;
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -78,9 +86,15 @@ export function parseAdminWindow(env: NodeJS.ProcessEnv, mode: "production" | "d
     if (mode !== "demo") {
       throw new ConfigError("CAAR_ISSUER_ADMIN_WINDOW=always is demo-only");
     }
-    return { ...DEFAULT_ADMIN_WINDOW, startSeconds: null };
+    return { ...DEMO_ADMIN_WINDOW, startSeconds: null };
   }
-  let startSeconds = DEFAULT_ADMIN_WINDOW.startSeconds;
+  if (mode === "production") {
+    const missing = WINDOW_SETTINGS.filter((name) => !env[name]);
+    if (missing.length > 0) {
+      throw new ConfigError(`production mode requires ${missing.join(", ")}`);
+    }
+  }
+  let startSeconds = DEMO_ADMIN_WINDOW.startSeconds;
   if (raw !== undefined && raw !== "") {
     const match = /^([01][0-9]|2[0-3]):([0-5][0-9])$/.exec(raw);
     if (match === null) {
@@ -88,14 +102,14 @@ export function parseAdminWindow(env: NodeJS.ProcessEnv, mode: "production" | "d
     }
     startSeconds = Number(match[1]) * 3600 + Number(match[2]) * 60;
   }
-  const timeZone = env.CAAR_ISSUER_ADMIN_WINDOW_TZ || DEFAULT_ADMIN_WINDOW.timeZone;
+  const timeZone = env.CAAR_ISSUER_ADMIN_WINDOW_TZ || DEMO_ADMIN_WINDOW.timeZone;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone }).format(0);
   } catch {
     throw new ConfigError("CAAR_ISSUER_ADMIN_WINDOW_TZ is not a known IANA time zone");
   }
-  const durationSeconds = intOr(env.CAAR_ISSUER_ADMIN_WINDOW_SECONDS, 60, 10, 3_600, "CAAR_ISSUER_ADMIN_WINDOW_SECONDS");
-  const skewSeconds = intOr(env.CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS, 15, 0, 120, "CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS");
+  const durationSeconds = intOr(env.CAAR_ISSUER_ADMIN_WINDOW_SECONDS, DEMO_ADMIN_WINDOW.durationSeconds, 10, 3_600, "CAAR_ISSUER_ADMIN_WINDOW_SECONDS");
+  const skewSeconds = intOr(env.CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS, DEMO_ADMIN_WINDOW.skewSeconds, 0, 120, "CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS");
   return { startSeconds, durationSeconds, skewSeconds, timeZone };
 }
 

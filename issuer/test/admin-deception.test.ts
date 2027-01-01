@@ -1,7 +1,7 @@
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import { generatePrivateKey } from "caar-mcp";
-import { parseAdminWindow, windowOpen, windowRemainingSeconds, DEFAULT_ADMIN_WINDOW } from "../src/admin-window.js";
+import { parseAdminWindow, windowOpen, windowRemainingSeconds, DEMO_ADMIN_WINDOW, type AdminWindow } from "../src/admin-window.js";
 import { WebhookAlerter, alertUrlFromEnv } from "../src/alert.js";
 import { hashApiKey } from "../src/api-key.js";
 import { FailureTracker, parseDeception } from "../src/deception.js";
@@ -9,6 +9,7 @@ import { createLogger } from "../src/log.js";
 import { TotpVerifier, base32Decode, base32Encode, hotp, totpAt } from "../src/totp.js";
 import {
   ADMIN_KEY,
+  EXAMPLE_WINDOW_ENV,
   MemoryAlerts,
   PEPPER,
   TEST_TOTP_SECRET,
@@ -32,7 +33,9 @@ async function boot(options: Parameters<typeof startFixture>[0] = {}): Promise<F
   return fixture;
 }
 
-const NOON = DEFAULT_ADMIN_WINDOW;
+// EXAMPLE_WINDOW_ENV, parsed.
+const EXAMPLE: AdminWindow = { startSeconds: 8 * 3600 + 40 * 60, durationSeconds: 90, skewSeconds: 20, timeZone: "Europe/Berlin" };
+const EXAMPLE_ENV: NodeJS.ProcessEnv = EXAMPLE_WINDOW_ENV;
 const at = (iso: string): Date => new Date(iso);
 
 function zoneParts(instant: Date, timeZone: string): { y: number; m: number; d: number; h: number; min: number; s: number } {
@@ -95,51 +98,56 @@ function recentLocal(timeZone: string, hour: number, minute: number, second: num
   throw new Error(`no recent ${timeZone} local time`);
 }
 
-describe("admin window (12:00 America/New_York, 60 s, 15 s skew)", () => {
+describe("admin window (example: 08:40 Europe/Berlin, 90 s, 20 s skew)", () => {
   it("follows the wall clock across DST", () => {
-    // Summer (EDT, UTC-4): noon is 16:00Z.
-    expect(windowOpen(NOON, at("2026-07-01T16:00:30Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-07-01T17:00:30Z"))).toBe(false);
-    // Winter (EST, UTC-5): noon is 17:00Z.
-    expect(windowOpen(NOON, at("2026-12-09T17:00:30Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-12-09T16:00:30Z"))).toBe(false);
-    // Transition days: 2026-03-08 (spring forward at 02:00) and 2026-11-01 (fall back at 02:00).
-    expect(windowOpen(NOON, at("2026-03-07T17:00:10Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-03-08T16:00:10Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-03-08T17:00:10Z"))).toBe(false);
-    expect(windowOpen(NOON, at("2026-10-31T16:00:10Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-11-01T17:00:10Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-11-01T16:00:10Z"))).toBe(false);
+    // Summer (CEST, UTC+2): 08:40 is 06:40Z.
+    expect(windowOpen(EXAMPLE, at("2026-07-01T06:40:30Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-07-01T07:40:30Z"))).toBe(false);
+    // Winter (CET, UTC+1): 08:40 is 07:40Z.
+    expect(windowOpen(EXAMPLE, at("2026-12-09T07:40:30Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-12-09T06:40:30Z"))).toBe(false);
+    // Transition days: 2026-03-29 (spring forward) and 2026-10-25 (fall back), both at 01:00Z.
+    expect(windowOpen(EXAMPLE, at("2026-03-28T07:40:10Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-03-29T06:40:10Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-03-29T07:40:10Z"))).toBe(false);
+    expect(windowOpen(EXAMPLE, at("2026-10-24T06:40:10Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-10-25T07:40:10Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-10-25T06:40:10Z"))).toBe(false);
   });
 
   it("opens at start - skew and closes at start + duration + skew", () => {
-    expect(windowOpen(NOON, at("2026-12-09T16:59:44Z"))).toBe(false);
-    expect(windowOpen(NOON, at("2026-12-09T16:59:45Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-12-09T17:01:14Z"))).toBe(true);
-    expect(windowOpen(NOON, at("2026-12-09T17:01:15Z"))).toBe(false);
-    expect(windowRemainingSeconds(NOON, at("2026-12-09T17:00:00Z"))).toBe(75);
-    const noSkew = { ...NOON, skewSeconds: 0 };
-    expect(windowOpen(noSkew, at("2026-12-09T16:59:59Z"))).toBe(false);
-    expect(windowOpen(noSkew, at("2026-12-09T17:00:59Z"))).toBe(true);
-    expect(windowOpen(noSkew, at("2026-12-09T17:01:00Z"))).toBe(false);
+    expect(windowOpen(EXAMPLE, at("2026-12-09T07:39:39Z"))).toBe(false);
+    expect(windowOpen(EXAMPLE, at("2026-12-09T07:39:40Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-12-09T07:41:49Z"))).toBe(true);
+    expect(windowOpen(EXAMPLE, at("2026-12-09T07:41:50Z"))).toBe(false);
+    expect(windowRemainingSeconds(EXAMPLE, at("2026-12-09T07:40:00Z"))).toBe(110);
+    const noSkew = { ...EXAMPLE, skewSeconds: 0 };
+    expect(windowOpen(noSkew, at("2026-12-09T07:39:59Z"))).toBe(false);
+    expect(windowOpen(noSkew, at("2026-12-09T07:41:29Z"))).toBe(true);
+    expect(windowOpen(noSkew, at("2026-12-09T07:41:30Z"))).toBe(false);
     // Midnight windows wrap the day.
-    const midnight = { ...NOON, startSeconds: 0, timeZone: "UTC" };
+    const midnight = { ...EXAMPLE, startSeconds: 0, timeZone: "UTC" };
     expect(windowOpen(midnight, at("2026-12-09T23:59:50Z"))).toBe(true);
-    expect(windowOpen(midnight, at("2026-12-10T00:01:10Z"))).toBe(true);
-    expect(windowOpen(midnight, at("2026-12-10T00:01:20Z"))).toBe(false);
+    expect(windowOpen(midnight, at("2026-12-10T00:01:40Z"))).toBe(true);
+    expect(windowOpen(midnight, at("2026-12-10T00:01:50Z"))).toBe(false);
   });
 
   it("parses configuration and keeps `always` demo-only", () => {
-    expect(parseAdminWindow({}, "production")).toEqual(NOON);
-    expect(parseAdminWindow({ CAAR_ISSUER_ADMIN_WINDOW: "09:30", CAAR_ISSUER_ADMIN_WINDOW_TZ: "Europe/London" }, "production")).toMatchObject({
-      startSeconds: 9 * 3600 + 1800,
-      timeZone: "Europe/London",
-    });
-    expect(() => parseAdminWindow({ CAAR_ISSUER_ADMIN_WINDOW: "always" }, "production")).toThrow(/demo-only/);
+    expect(parseAdminWindow(EXAMPLE_ENV, "production")).toEqual(EXAMPLE);
+    // Production has no default: each setting is required, and only its name is reported.
+    for (const name of Object.keys(EXAMPLE_ENV)) {
+      expect(() => parseAdminWindow({ ...EXAMPLE_ENV, [name]: undefined }, "production")).toThrow(
+        new RegExp(`requires ${name}$`),
+      );
+      expect(() => parseAdminWindow({ ...EXAMPLE_ENV, [name]: "" }, "production")).toThrow(new RegExp(`requires ${name}$`));
+    }
+    expect(parseAdminWindow({}, "demo")).toEqual(DEMO_ADMIN_WINDOW);
+    const withEnv = (extra: NodeJS.ProcessEnv) => () => parseAdminWindow({ ...EXAMPLE_ENV, ...extra }, "production");
+    expect(withEnv({ CAAR_ISSUER_ADMIN_WINDOW: "always" })).toThrow(/demo-only/);
     expect(parseAdminWindow({ CAAR_ISSUER_ADMIN_WINDOW: "always" }, "demo").startSeconds).toBeNull();
-    expect(() => parseAdminWindow({ CAAR_ISSUER_ADMIN_WINDOW: "25:00" }, "production")).toThrow();
-    expect(() => parseAdminWindow({ CAAR_ISSUER_ADMIN_WINDOW_TZ: "Mars/Base" }, "production")).toThrow(/time zone/);
-    expect(() => parseAdminWindow({ CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS: "500" }, "production")).toThrow();
+    expect(withEnv({ CAAR_ISSUER_ADMIN_WINDOW: "25:00" })).toThrow(/HH:MM/);
+    expect(withEnv({ CAAR_ISSUER_ADMIN_WINDOW_TZ: "Mars/Base" })).toThrow(/time zone/);
+    expect(withEnv({ CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS: "500" })).toThrow(/integer from/);
   });
 });
 
@@ -187,11 +195,11 @@ function adminHeaders(extra: Record<string, string> = {}): Record<string, string
 
 describe("admin gate", () => {
   it("needs the admin key plus a fresh TOTP code inside the window, and supports a session", async () => {
-    const noon = recentLocal("America/New_York", 12, 0, 0);
-    let nowMs = noon + 5_000;
+    const start = recentLocal("Europe/Berlin", 8, 40, 0);
+    let nowMs = start + 5_000;
     const alerts = new MemoryAlerts();
     const fixture = await boot({
-      adminWindow: NOON,
+      adminWindow: EXAMPLE,
       adminTotpSecret: base32Decode(TEST_TOTP_SECRET),
       clock: () => new Date(nowMs),
       alerts,
@@ -229,7 +237,7 @@ describe("admin gate", () => {
     expect(noKey.status).toBe(401);
 
     // After the window closes the same key, code and session go to the decoy.
-    nowMs = noon + 5 * 60_000;
+    nowMs = start + 5 * 60_000;
     const closed = await fetch(`${fixture.url}/v1/admin/clients`, {
       headers: adminHeaders({ "x-caar-admin-session": token, "x-caar-admin-totp": totpAt(secret, new Date(nowMs)) }),
     });
@@ -239,8 +247,8 @@ describe("admin gate", () => {
 
   it("keeps CapCert issuance open 24/7 and decoys admin-key use outside the window", async () => {
     const alerts = new MemoryAlerts();
-    let nowMs = recentLocal("America/New_York", 12, 0, 20);
-    const fixture = await boot({ adminWindow: NOON, clock: () => new Date(nowMs), alerts });
+    let nowMs = recentLocal("Europe/Berlin", 8, 40, 20);
+    const fixture = await boot({ adminWindow: EXAMPLE, clock: () => new Date(nowMs), alerts });
     const subject = generatePrivateKey();
     const apiKey = await adminCreateClient(fixture.url, "ten-exchange", callerPolicy(subject));
     nowMs += 10 * 3_600_000;

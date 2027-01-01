@@ -405,8 +405,17 @@ export function rootEnv(
     CAAR_ISSUER_ROOT: JSON.stringify(rootKeyOf(root).toJson()),
     CAAR_ISSUER_DELEGATIONS: JSON.stringify(delegations),
     CAAR_ISSUER_ADMIN_TOTP_SECRET: TEST_TOTP_SECRET,
+    ...EXAMPLE_WINDOW_ENV,
   };
 }
+
+/** Arbitrary example admin window, unrelated to any deployment. */
+export const EXAMPLE_WINDOW_ENV = {
+  CAAR_ISSUER_ADMIN_WINDOW: "08:40",
+  CAAR_ISSUER_ADMIN_WINDOW_TZ: "Europe/Berlin",
+  CAAR_ISSUER_ADMIN_WINDOW_SECONDS: "90",
+  CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS: "20",
+};
 
 /** RFC 6238 test secret ("12345678901234567890"), base32. */
 export const TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

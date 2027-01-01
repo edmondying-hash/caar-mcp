@@ -17,7 +17,7 @@ import { loadConfig } from "../src/config.js";
 import { createLogger } from "../src/log.js";
 import { buildRuntime } from "../src/runtime.js";
 import { MemoryStore } from "../src/store.js";
-import { ADMIN_KEY, MemoryAlerts } from "./helpers.js";
+import { ADMIN_KEY, EXAMPLE_WINDOW_ENV, MemoryAlerts } from "./helpers.js";
 
 const ARN = "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab";
 
@@ -208,6 +208,7 @@ describe("software root (tests and demos)", () => {
         CAAR_ISSUER_ROOT: fs.readFileSync(pinFile, "utf8"),
         CAAR_ISSUER_DELEGATIONS: `[${delegateIo.out.join("")}]`,
         CAAR_ISSUER_ADMIN_TOTP_SECRET: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        ...EXAMPLE_WINDOW_ENV,
       },
       createLogger(() => {}),
     );

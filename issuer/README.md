@@ -196,7 +196,7 @@ export CAAR_ISSUER_ADMIN_KEY='replace-with-32-plus-url-safe-chars'
 export CAAR_ISSUER_STORE=memory
 export CAAR_ISSUER_DEMO_TOOLS=1
 export CAAR_ISSUER_DEMO_CLIENT_KEY='replace-with-another-32-plus-token'
-export CAAR_ISSUER_ADMIN_WINDOW=always   # demo only; production keeps the noon window
+export CAAR_ISSUER_ADMIN_WINDOW=always   # demo only; production requires a configured window
 export PORT=8080
 node dist/index.js
 ```
@@ -318,10 +318,10 @@ const anchor = new TrustAnchorRegistry([backend]);
 | `CAAR_ISSUER_ROOT_REVOCATIONS` | no | JSON list of `caar.root-revocation/v1` documents applied at startup (in addition to those posted to `/v1/root/revocations`, which are stored in Postgres). |
 | `CAAR_ISSUER_MAX_DELEGATION_DAYS` | no | Longest delegation accepted. Default 30, at most 90. |
 | `CAAR_ISSUER_ADMIN_TOTP_SECRET` | production | Base32 TOTP secret (at least 16 bytes) for admin calls. Secret. Demo may omit it (warning). |
-| `CAAR_ISSUER_ADMIN_WINDOW` | no | Admin window start, `HH:MM` 24h. Operator-configured. `always` is demo-only. |
-| `CAAR_ISSUER_ADMIN_WINDOW_TZ` | no | IANA zone (DST-aware). Operator-configured. |
-| `CAAR_ISSUER_ADMIN_WINDOW_SECONDS` | no | Window length in seconds. Range 10–3600. |
-| `CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS` | no | Clock skew allowed on each side, in seconds. Range 0–120. |
+| `CAAR_ISSUER_ADMIN_WINDOW` | production | Admin window start, `HH:MM` 24h. Operator-configured, no production default. `always` is demo-only. |
+| `CAAR_ISSUER_ADMIN_WINDOW_TZ` | production | IANA zone (DST-aware). Operator-configured. |
+| `CAAR_ISSUER_ADMIN_WINDOW_SECONDS` | production | Window length in seconds. Range 10–3600. |
+| `CAAR_ISSUER_ADMIN_WINDOW_SKEW_SECONDS` | production | Clock skew allowed on each side, in seconds. Range 0–120. |
 | `CAAR_ISSUER_DECOY_URL` | no | Base URL of the decoy service. `https`, or `http` only for localhost or `*.railway.internal`. Unset: routed requests get the plain 404. |
 | `CAAR_ISSUER_DECOY_RELAY_TOKEN` | no | Shared secret sent as `x-caar-decoy-relay`; set the same value as `DECOY_RELAY_TOKEN` on the decoy. |
 | `CAAR_ISSUER_DECOY_TIMEOUT_MS` | no | Proxy timeout. Default 3000. |
@@ -744,7 +744,7 @@ curl -sS https://issuer.caar-mcp.dev/v1/admin/clients \
   -H "authorization: Bearer $CAAR_ISSUER_ADMIN_KEY" -H "x-caar-admin-totp: $code"
 ```
 
-Production refuses to start without `CAAR_ISSUER_ADMIN_TOTP_SECRET` (base32, at least 16 bytes; generate with `head -c 20 /dev/urandom | base32`, and load it into an authenticator app). Demo mode may run without it (admin key only, with a warning) and may set `CAAR_ISSUER_ADMIN_WINDOW=always`.
+Production refuses to start without `CAAR_ISSUER_ADMIN_TOTP_SECRET` (base32, at least 16 bytes; generate with `head -c 20 /dev/urandom | base32`, and load it into an authenticator app). It also refuses to start unless all four `CAAR_ISSUER_ADMIN_WINDOW*` settings are set; there is no built-in production window. Demo mode may run without the TOTP secret (admin key only, with a warning) and may set `CAAR_ISSUER_ADMIN_WINDOW=always`.
 
 ## Deception, decoy, and alerts
 
@@ -796,7 +796,7 @@ The decoy is a separate Railway service in the same project (root directory `dec
 3. `delegate` the current issuing key (key id and public key from `/v1/trust` or `CAAR_ISSUER_KEYS`), `--party caar-issuer --epoch 0` for the hosted party. Keep `delegations.json`.
 4. Generate `CAAR_ISSUER_ADMIN_TOTP_SECRET` and enroll it in an authenticator.
 5. Optional but recommended: deploy `decoy/` as its own Railway project, generate `CAAR_ISSUER_DECOY_RELAY_TOKEN` and `CAAR_ISSUER_DECOY_ADMIN_KEY`, create the Slack or Discord webhook, and plant the canaries.
-6. On the issuer service set `CAAR_ISSUER_ROOT` (contents of `root.json`), `CAAR_ISSUER_DELEGATIONS` (or `_FILE`), `CAAR_ISSUER_ADMIN_TOTP_SECRET`, and the optional `CAAR_ISSUER_DECOY_URL`, `CAAR_ISSUER_DECOY_RELAY_TOKEN`, `CAAR_ISSUER_DECOY_ADMIN_KEY`, `CAAR_ISSUER_ALERT_WEBHOOK_URL`. Remove any `"revoked": true` entry from `CAAR_ISSUER_KEYS` (0.7.0 refuses them; revoke with a root revocation instead). Then deploy.
+6. On the issuer service set `CAAR_ISSUER_ROOT` (contents of `root.json`), `CAAR_ISSUER_DELEGATIONS` (or `_FILE`), `CAAR_ISSUER_ADMIN_TOTP_SECRET`, the four `CAAR_ISSUER_ADMIN_WINDOW*` settings, and the optional `CAAR_ISSUER_DECOY_URL`, `CAAR_ISSUER_DECOY_RELAY_TOKEN`, `CAAR_ISSUER_DECOY_ADMIN_KEY`, `CAAR_ISSUER_ALERT_WEBHOOK_URL`. Remove any `"revoked": true` entry from `CAAR_ISSUER_KEYS` (0.7.0 refuses them; revoke with a root revocation instead). Then deploy.
 7. Confirm `issuer_root_loaded` in the log, `/v1/trust` shows `"v": "caar.ten-trust/v1"` with the root and one delegation, and `/version` reports `caar: "0.7.0"`. TEN must run caar-mcp 0.7.0 to read v1.
 8. Calendar the monthly ceremony.
 
@@ -814,7 +814,7 @@ Rate limits are per process. Body size and request time are capped. A full rate-
 
 The root key is the ability to delegate issuing keys. It is in KMS, disabled at rest, usable only by an MFA'd human role during a ceremony, and auto-disabled by the safety net within five minutes. A full compromise of the issuer process or its AWS credentials yields at most the current issuing key until its delegation ends (30 days by default), and a root revocation cuts that short. It cannot extend a delegation, add a key, or remove a revocation from what verifiers accept.
 
-Admin access needs the admin key, a fresh TOTP code, and the one-minute noon window. Outside the window the admin key is a tripwire: its use is proxied to the decoy and alerted. Posting a root revocation needs no admin credential at all, so it works when the admin path is unavailable or compromised.
+Admin access needs the admin key, a fresh TOTP code, and the configured admin window. Outside the window the admin key is a tripwire: its use is proxied to the decoy and alerted. Posting a root revocation needs no admin credential at all, so it works when the admin path is unavailable or compromised.
 
 TEN must pin the root and must load the revocation lists. This service cannot push either into TEN.
 
