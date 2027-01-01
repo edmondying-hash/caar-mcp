@@ -269,7 +269,7 @@ There is no anonymous issuance. An empty policy issues nothing. Requested scopes
 
 A client can revoke only certificates it was issued. Missing and not-owned cert ids both return 404. Admin can revoke any issued id. Public revocation output is the id list only.
 
-Admin rows are accepted only inside the [admin window](#admin-window-and-totp); outside it, and for bait paths, the decoy admin key, or flagged sources, the request goes to the decoy or gets the plain 404 (see [Deception](#deception-decoy-and-alerts)). Issuance and public reads run 24/7. A trust or issuance call while the active key's delegation has lapsed or the key is root-revoked returns `503`.
+Admin rows are accepted only inside the [admin window](#admin-window-and-totp); outside it the admin key gets the plain 404. Admin routes without the admin key, bait paths, the decoy admin key, and flagged sources go to the decoy or get the plain 404 (see [Deception](#deception-decoy-and-alerts)). Issuance and public reads run 24/7. A trust or issuance call while the active key's delegation has lapsed or the key is root-revoked returns `503`.
 
 If the revocation list would exceed `CAAR_ISSUER_REVOCATION_CAP` (default 10_000), `GET /v1/revocations` returns 503 instead of a partial list.
 
@@ -734,7 +734,7 @@ Use when an issuing key may be compromised. It works at any time, outside the ad
 
 ## Admin window and TOTP
 
-Admin calls (`/v1/admin/*`, and any request carrying the real admin key, including `POST /v1/revocations`) are accepted only inside the deployment's configured admin window: a short wall-clock window with configured skew. The window follows the configured zone's wall clock, so it remains DST-aware. The start time, time zone, length, and skew are deployment settings and are not published in this repository. Outside the window those requests are routed to the decoy (or the plain 404) and alerted. CapCert issuance (`POST /v1/capcerts`), the trust document, and the revocation list are available 24/7. A root-signed revocation is accepted at any time.
+Admin calls (`/v1/admin/*`, and any request carrying the real admin key, including `POST /v1/revocations`) are accepted only inside the deployment's configured admin window: a short wall-clock window with configured skew. The window follows the configured zone's wall clock, so it remains DST-aware. The start time, time zone, length, and skew are deployment settings and are not published in this repository. Outside the window the admin key gets the plain 404 and an alert. Without the admin key, admin routes answer the same at any time, so the window cannot be found by probing. Someone who holds the real admin key can still tell. CapCert issuance (`POST /v1/capcerts`), the trust document, and the revocation list are available 24/7. A root-signed revocation is accepted at any time.
 
 Inside the window an admin call needs the admin key **and** a fresh TOTP code (RFC 6238, HMAC-SHA-1, 6 digits, 30-second steps, ±1 step) in `X-CAAR-Admin-TOTP`. A code is single-use: a code from the same or an earlier step is refused as a replay and alerted (`admin_totp_replayed`). For several calls in one window, `POST /v1/admin/session` (admin key + TOTP) returns a session token for `X-CAAR-Admin-Session`, valid until the window closes (at most 5 minutes); it still needs the admin key alongside. Sessions are kept hashed in memory (at most 8) and do not survive a restart.
 
@@ -750,10 +750,12 @@ Production refuses to start without `CAAR_ISSUER_ADMIN_TOTP_SECRET` (base32, at 
 
 Requests are routed to the decoy, and alerted, when:
 
-* an admin call or the real admin key arrives outside the admin window;
+* an admin route is requested without the real admin key, at any time of day;
 * the **decoy admin key** (`CAAR_ISSUER_DECOY_ADMIN_KEY`) is used anywhere;
 * a bait path is requested (`/admin`, `/.env`, `/.git/config`, `/.aws/credentials`, `/wp-login.php`, `/v1/admin/keys/export`, `/v1/admin/export`, `/v1/admin/root`, and others; extend with `CAAR_ISSUER_BAIT_PATHS`);
 * one source IP, or one API client, passes `CAAR_ISSUER_FAILURE_THRESHOLD` (default 10) failures within `CAAR_ISSUER_FAILURE_WINDOW_SECONDS` (600): failed API-key or admin auth, failed TOTP, or failed CapCert proof of possession. It then stays flagged for `CAAR_ISSUER_FAILURE_FLAG_SECONDS` (3600). Public reads (`/health`, `/version`, `/v1/trust`, `/v1/revocations`) keep working for flagged sources. The tracker holds at most `CAAR_ISSUER_FAILURE_MAX_TRACKED` (10,000) sources and evicts the oldest, so memory is bounded and a flood cannot lock out real users for long.
+
+The **real admin key** outside the window, on a bait path, or from a flagged source is alerted but never sent to the decoy. It gets the normal 404, so a fabricated success can never mislead the operator. Revocation requests are never sent to the decoy either. A 404 on a revocation always means nothing was revoked.
 
 Routing is a server-side proxy, never a redirect. The issuer forwards the method, path, body, and a few safe headers (`user-agent`, `accept`, `content-type`, ...) plus `x-caar-decoy-reason`, `x-caar-decoy-source-ip`, `x-caar-decoy-request-id`, `x-caar-decoy-auth-fp` (first 16 hex of SHA-256 of the presented bearer token), and `x-caar-decoy-relay` (`CAAR_ISSUER_DECOY_RELAY_TOKEN`, so the decoy can trust the forwarded IP). It never forwards `Authorization`, TOTP, session, PoP, or cookie headers. With `CAAR_ISSUER_DECOY_URL` unset, or when the decoy fails or times out, the response is exactly the normal 404 body; the alert still fires.
 
@@ -814,7 +816,7 @@ Rate limits are per process. Body size and request time are capped. A full rate-
 
 The root key is the ability to delegate issuing keys. It is in KMS, disabled at rest, usable only by an MFA'd human role during a ceremony, and auto-disabled by the safety net within five minutes. A full compromise of the issuer process or its AWS credentials yields at most the current issuing key until its delegation ends (30 days by default), and a root revocation cuts that short. It cannot extend a delegation, add a key, or remove a revocation from what verifiers accept.
 
-Admin access needs the admin key, a fresh TOTP code, and the configured admin window. Outside the window the admin key is a tripwire: its use is proxied to the decoy and alerted. Posting a root revocation needs no admin credential at all, so it works when the admin path is unavailable or compromised.
+Admin access needs the admin key, a fresh TOTP code, and the configured admin window. Outside the window the admin key is a tripwire: its use gets a 404 and is alerted. Posting a root revocation needs no admin credential at all, so it works when the admin path is unavailable or compromised.
 
 TEN must pin the root and must load the revocation lists. This service cannot push either into TEN.
 

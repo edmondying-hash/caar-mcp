@@ -271,7 +271,7 @@ The ceremony CLI (`issuer/src/ceremony.ts`) enables the KMS root, verifies it ag
 
 ### Admin window and deception
 
-Admin calls are accepted only inside the deployment's configured admin window (a short, DST-aware wall-clock window with configurable skew), with the admin key plus a single-use RFC 6238 TOTP code (or a short session opened with both). Outside the window, the decoy admin key, bait paths, and sources over a failure threshold (bounded tracker) are proxied server-side to a separate decoy service with no real keys, or get the ordinary 404, and alert an asynchronous, rate-limited Slack/Discord webhook. Issuance and public reads run 24/7. Log and report only; nothing probes back.
+Admin calls are accepted only inside the deployment's configured admin window (a short, DST-aware wall-clock window with configurable skew), with the admin key plus a single-use RFC 6238 TOTP code (or a short session opened with both). Outside the window the real admin key gets a plain 404 and an alert, never the decoy. Admin routes without the admin key (the same at any time of day), the decoy admin key, bait paths, and sources over a failure threshold (bounded tracker) are proxied server-side to a separate decoy service with no real keys, or get the ordinary 404, and alert an asynchronous, rate-limited Slack/Discord webhook. Issuance and public reads run 24/7. Log and report only; nothing probes back.
 
 ## Post-quantum upgrade path
 

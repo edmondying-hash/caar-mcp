@@ -3,11 +3,15 @@
  *
  * Routed to the decoy (server-side proxy, never a redirect), with an alert:
  *
- * - admin attempts outside the admin window;
+ * - an admin route without the real admin key, at any time of day;
  * - any use of the configured decoy admin key;
  * - bait routes (`/admin`, `/.env`, `/v1/admin/keys/export`, ...);
  * - a source (IP or API client) over the failure threshold for failed admin
  *   auth, failed API-key auth, or failed CapCert proof of possession.
+ *
+ * The real admin key outside the admin window is alerted and gets the normal
+ * 404. The decoy never answers the real admin key or a revocation, because its
+ * success would be fabricated.
  *
  * With no decoy URL configured, the response is the service's normal 404.
  * Credentials (Authorization, TOTP, PoP, cookies) are never forwarded; the

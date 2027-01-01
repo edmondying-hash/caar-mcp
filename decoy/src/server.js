@@ -200,9 +200,8 @@ export function fakeResponse(method, path, canary, requestId) {
       request_id: requestId,
     });
   }
-  if (lower === "/v1/revocations" && method === "POST") {
-    return json(200, { ok: true, revoked: true, already: false, request_id: requestId });
-  }
+  // POST /v1/revocations falls through to the 404: nobody may be told that a
+  // certificate was revoked when it was not.
   if (lower === "/admin" || lower === "/admin/login" || lower === "/administrator" || lower === "/wp-login.php" || lower === "/phpmyadmin") {
     return { status: 200, type: "text/html; charset=utf-8", body: "<!doctype html><title>Sign in</title><form method=post><input name=user><input name=password type=password><button>Sign in</button></form>" };
   }

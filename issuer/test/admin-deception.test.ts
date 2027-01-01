@@ -234,7 +234,7 @@ describe("admin gate", () => {
     expect(list.status).toBe(200);
     // A session does not work without the admin key.
     const noKey = await fetch(`${fixture.url}/v1/admin/clients`, { headers: { "x-caar-admin-session": token } });
-    expect(noKey.status).toBe(401);
+    expect(noKey.status).toBe(404);
 
     // After the window closes the same key, code and session go to the decoy.
     nowMs = start + 5 * 60_000;
@@ -261,6 +261,124 @@ describe("admin gate", () => {
     expect(revoke.status).toBe(404);
     expect(alerts.named("decoy_routed").map((item) => item.reason)).toContain("admin_outside_window");
     expect(JSON.stringify(alerts.events)).not.toContain(ADMIN_KEY);
+  });
+});
+
+/** What a caller can see, without the parts that differ on every request. */
+async function visible(response: Response): Promise<unknown> {
+  const headers = [...response.headers.entries()].filter(([name]) => !["date", "x-request-id"].includes(name)).sort();
+  return { status: response.status, headers, body: (await response.text()).replace(/"request_id":"[^"]*"/, "") };
+}
+
+describe("admin window secrecy", () => {
+  it.each(["without", "with"])("gives callers without the admin key the same answer at any time, %s a decoy", async (mode) => {
+    const inside = recentLocal("Europe/Berlin", 8, 40, 20);
+    let nowMs = inside;
+    const decoy = mode === "with" ? await startDecoy() : null;
+    const fixture = await boot({
+      adminWindow: EXAMPLE,
+      adminTotpSecret: base32Decode(TEST_TOTP_SECRET),
+      clock: () => new Date(nowMs),
+      deception: { decoyUrl: decoy?.url ?? null, failureThreshold: 1_000 },
+    });
+    const totp = totpAt(base32Decode(TEST_TOTP_SECRET), new Date(nowMs));
+    const created = await fetch(`${fixture.url}/v1/admin/clients`, {
+      method: "POST",
+      headers: adminHeaders({ "x-caar-admin-totp": totp }),
+      body: JSON.stringify({ client_id: "c1", policy: callerPolicy(generatePrivateKey()) }),
+    });
+    expect(created.status).toBe(201);
+    const clientKey = ((await created.json()) as { api_key: string }).api_key;
+
+    const json = { "content-type": "application/json" };
+    const probes: Array<[string, string, Record<string, string>]> = [];
+    for (const auth of [{}, { authorization: "Bearer wrong-key-0123456789-abcdefgh" }, { authorization: `Bearer ${clientKey}` }]) {
+      for (const extra of [{}, { "x-caar-admin-totp": totp }, { "x-caar-admin-session": "cas_guess" }]) {
+        const headers = { ...json, ...auth, ...extra } as unknown as Record<string, string>;
+        for (const path of ["/v1/admin", "/v1/admin/clients", "/v1/admin/audit", "/v1/admin/session", "/v1/admin/clients/c1/disable", "/v1/admin/nope"]) {
+          for (const method of ["GET", "POST", "DELETE"]) {
+            probes.push([method, path, headers]);
+          }
+        }
+      }
+      probes.push(["POST", "/v1/revocations", { ...json, ...auth } as unknown as Record<string, string>]);
+    }
+    const sweep = async (): Promise<unknown[]> => {
+      const seen: unknown[] = [];
+      for (const [method, path, headers] of probes) {
+        seen.push(await visible(await fetch(`${fixture.url}${path}`, { method, headers, body: method === "POST" ? "{}" : undefined })));
+      }
+      return seen;
+    };
+    const open = await sweep();
+    for (const later of [200_000, 6 * 3_600_000]) {
+      nowMs = inside + later;
+      expect(await sweep()).toEqual(open);
+    }
+  });
+
+  it("counts failed admin attempts the same way outside the window", async () => {
+    const alerts = new MemoryAlerts();
+    const nowMs = recentLocal("Europe/Berlin", 8, 40, 20) + 3_600_000;
+    const fixture = await boot({ adminWindow: EXAMPLE, clock: () => new Date(nowMs), alerts, deception: { failureThreshold: 3 } });
+    for (let i = 0; i < 3; i += 1) {
+      expect((await fetch(`${fixture.url}/v1/admin/clients`)).status).toBe(404);
+    }
+    expect(alerts.named("failure_threshold")).toHaveLength(1);
+    expect(alerts.named("decoy_routed").map((item) => item.reason)).toEqual(Array(3).fill("admin_without_key"));
+  });
+});
+
+describe("the decoy never fakes success for the operator", () => {
+  it("answers the real admin key and every revocation with a plain 404", async () => {
+    const decoy = await startDecoy();
+    const alerts = new MemoryAlerts();
+    let nowMs = recentLocal("Europe/Berlin", 8, 40, 20);
+    const fixture = await boot({
+      adminWindow: EXAMPLE,
+      clock: () => new Date(nowMs),
+      alerts,
+      deception: { decoyUrl: decoy.url, failureThreshold: 2 },
+    });
+    const revoke = (headers: Record<string, string>) =>
+      fetch(`${fixture.url}/v1/revocations`, { method: "POST", headers, body: JSON.stringify({ cert_id: "stolen" }) });
+    nowMs += 3_600_000;
+    for (const response of [
+      await revoke(adminHeaders()),
+      await fetch(`${fixture.url}/v1/admin/clients`, { headers: adminHeaders() }),
+      await fetch(`${fixture.url}/v1/admin/keys/export`, { headers: adminHeaders() }),
+    ]) {
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ ok: false, error: "not_found" });
+    }
+    expect(decoy.seen).toHaveLength(0);
+    expect(alerts.named("decoy_routed").map((item) => item.reason)).toEqual(["admin_outside_window", "admin_outside_window", "bait_path"]);
+
+    // Flag this source, then try again with and without the real key.
+    for (let i = 0; i < 2; i += 1) {
+      await fetch(`${fixture.url}/v1/admin/clients`);
+    }
+    const proxied = decoy.seen.length;
+    for (const headers of [adminHeaders(), { "content-type": "application/json", authorization: "Bearer a-client-key-0123456789" }]) {
+      const response = await revoke(headers);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ ok: false });
+    }
+    for (const path of ["/V1/Revocations", "/v1/revocations/", "/x/../v1/revocations", "/v1/%2e/revocations"]) {
+      // fetch() would tidy these, so send the raw path.
+      const status = await new Promise<number>((resolve, reject) => {
+        const { hostname, port } = new URL(fixture.url);
+        const req = http.request({ hostname, port, path, method: "POST" }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on("error", reject);
+        req.end("{}");
+      });
+      expect(status).toBe(404);
+    }
+    expect(decoy.seen).toHaveLength(proxied);
+    expect((await fetch(`${fixture.url}/v1/admin/clients`)).status).toBe(200); // a stranger still gets the decoy
   });
 });
 
@@ -313,7 +431,11 @@ describe("deception routing", () => {
     expect(decoy.seen[0]?.headers["x-caar-decoy-auth-fp"]).toMatch(/^[0-9a-f]{16}$/);
     expect(decoy.seen[0]?.headers["user-agent"]).toBe("scanner/1");
 
-    const exported = await fetch(`${fixture.url}/v1/admin/keys/export`, { method: "POST", headers: adminHeaders(), body: "{}" });
+    const exported = await fetch(`${fixture.url}/v1/admin/keys/export`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer stolen-token-0123456789" },
+      body: "{}",
+    });
     expect(exported.status).toBe(200);
     expect(decoy.seen[1]?.method).toBe("POST");
     expect(decoy.seen[1]?.body).toBe("{}");

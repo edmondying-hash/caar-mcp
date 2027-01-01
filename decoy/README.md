@@ -2,7 +2,7 @@
 
 A deception endpoint for the [CAAR issuer](../issuer/README.md). It holds **no real keys and no real data**. Every response is fabricated, and every request is logged and reported.
 
-The issuer proxies a request here (server-side, never a redirect) when it sees an admin call outside the admin window, the decoy admin key, a bait path, or a source over the failure threshold. The decoy can also be exposed on its own domain to catch scanners directly.
+The issuer proxies a request here (server-side, never a redirect) when it sees an admin route requested without the real admin key, the decoy admin key, a bait path, or a source over the failure threshold. The decoy can also be exposed on its own domain to catch scanners directly.
 
 ## What it does
 
@@ -14,6 +14,8 @@ The issuer proxies a request here (server-side, never a redirect) when it sees a
 It trusts `x-caar-decoy-source-ip` and the other `x-caar-decoy-*` headers only when `x-caar-decoy-relay` equals `DECOY_RELAY_TOKEN`; otherwise it logs the socket address (`ip_source: "socket"`) and treats the request as direct.
 
 **Log and report only.** It never scans, probes, fingerprints back, or attacks a source ("hack-back"), and it never executes anything it receives. Hand logs to the hosting platform, the AWS abuse team, or law enforcement.
+
+It never claims that a certificate was revoked, and the issuer never sends it the real admin key's requests.
 
 ## Environment
 

@@ -8,10 +8,11 @@
  *
  * Admin calls (`/v1/admin/*`, or the admin key anywhere) are accepted only
  * inside the admin window and need the admin key plus `X-CAAR-Admin-TOTP`
- * (or an `X-CAAR-Admin-Session` from `POST /v1/admin/session`). Outside the
- * window, with the decoy admin key, on bait paths, or from a source over the
- * failure threshold, the request goes to the decoy (deception.ts) and an
- * alert fires. `POST /v1/root/revocations` (break-glass) needs no credential:
+ * (or an `X-CAAR-Admin-Session` from `POST /v1/admin/session`). Without the
+ * admin key an admin route answers the same at any time. Such requests, the
+ * decoy admin key, bait paths, and sources over the failure threshold go to
+ * the decoy (deception.ts). The real admin key outside the window gets a 404.
+ * All of these alert. `POST /v1/root/revocations` (break-glass) needs no credential:
  * the body must verify under the pinned root. CapCert issuance is 24/7.
  */
 
@@ -134,6 +135,15 @@ export function createServer(runtime: Runtime): http.Server {
   });
 }
 
+/** As the decoy would read it: dot segments resolved, any letter case. */
+function isRevocationPath(raw: string): boolean {
+  try {
+    return /^\/v1\/(root\/)?revocations(\/|$)/.test(new URL(raw, "http://issuer.local").pathname.toLowerCase());
+  } catch {
+    return true;
+  }
+}
+
 async function routeToDecoy(
   runtime: Runtime,
   req: http.IncomingMessage,
@@ -144,6 +154,10 @@ async function routeToDecoy(
 ): Promise<void> {
   const bearer = requestBearer(req);
   const path = (req.url ?? "/").split("?")[0]!.slice(0, 200);
+  // A fabricated success must never reach the operator, and nobody may be told
+  // that a certificate was revoked when it was not. Those get the plain 404.
+  const honest = isAdminKey(runtime, bearer) || isRevocationPath(req.url ?? "/");
+  const deception = honest ? { ...runtime.deception, decoyUrl: null } : runtime.deception;
   runtime.logger.info("decoy_routed", { request_id: requestId, reason: route.reason, ip, path, method: req.method });
   runtime.alerts.notify("decoy_routed", {
     reason: route.reason,
@@ -152,11 +166,11 @@ async function routeToDecoy(
     path,
     user_agent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
     auth_fp: tokenFingerprint(bearer),
-    decoy: runtime.deception.decoyUrl === null ? "unset (404)" : "proxied",
+    decoy: honest ? "not used (404)" : deception.decoyUrl === null ? "unset (404)" : "proxied",
     request_id: requestId,
   });
   try {
-    await proxyToDecoy(runtime.deception, req, res, {
+    await proxyToDecoy(deception, req, res, {
       requestId,
       reason: route.reason,
       ip,
@@ -358,7 +372,7 @@ async function authenticate(
     throw new HttpError(401, "unauthorized", "unauthorized");
   }
   if (isAdminKey(runtime, token)) {
-    // handle() already sent out-of-window admin use to the decoy.
+    // handle() already refused admin use outside the window.
     requireAdminFactor(runtime, req, clientAddress(req, runtime.trustProxy), options.totpOnly === true);
     return { kind: "admin" };
   }
@@ -486,7 +500,8 @@ async function handle(
     return;
   }
   // Deception, in order: bait path, flagged source, decoy admin key, admin
-  // use outside the window.
+  // route without the admin key, admin use outside the window. The window is
+  // consulted only for the real admin key, so nobody else can detect it.
   if (isBaitPath(runtime.deception, path)) {
     throw new DecoyRoute("bait_path");
   }
@@ -499,7 +514,12 @@ async function handle(
     throw new DecoyRoute("decoy_admin_key");
   }
   const adminPath = path === "/v1/admin" || path.startsWith("/v1/admin/");
-  if ((adminPath || isAdminKey(runtime, bearer)) && !windowOpen(runtime.adminWindow, now)) {
+  const adminKey = isAdminKey(runtime, bearer);
+  if (adminPath && !adminKey) {
+    noteFailure(runtime, `ip:${ip}`, "admin_auth_failed");
+    throw new DecoyRoute("admin_without_key");
+  }
+  if (adminKey && !windowOpen(runtime.adminWindow, now)) {
     throw new DecoyRoute("admin_outside_window");
   }
 
